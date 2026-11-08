@@ -49,6 +49,15 @@ impl NameScorer {
         s
     }
 
+    /// Number of names a word occurs in.
+    pub fn df(&self, t: &str) -> u32 {
+        self.df.get(t).copied().unwrap_or(0)
+    }
+
+    pub fn docs(&self) -> u32 {
+        self.docs
+    }
+
     fn idf(&self, t: &str) -> f64 {
         let df = self.df.get(t).copied().unwrap_or(0) as f64;
         ((self.docs as f64 + 1.0) / (df + 1.0)).ln() + 1.0

@@ -1,7 +1,8 @@
 //! Command-line front end over the same core the app uses.
 //!
 //!   owm boundaries <file.pbf> [name filter]
-//!   owm match <file.pbf> <relation id> [--lang hu] [--json out.json]
+//!   owm features <file.pbf> <relation id> key=value
+//!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--json out.json]
 //!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N]
 
 use anyhow::{bail, Context, Result};
@@ -58,11 +59,26 @@ fn main() -> Result<()> {
                 ix.timestamp.as_deref().unwrap_or("?")
             );
         }
+        "features" => {
+            // owm features <pbf> <relation> key=value : objects in the area with that tag
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
+            let (k, v) = args.get(3).context("missing key=value")?.split_once('=').context("expected key=value")?;
+            let area = matcher_core::pbf::load_area(pbf, rel, &progress)?;
+            for f in matcher_core::pbf::extract_features(pbf, &area, &progress)? {
+                if f.tags.get(k).is_some_and(|x| v == "*" || x == v) {
+                    let t = |key: &str| f.tags.get(key).map(|s| s.as_str()).unwrap_or("-");
+                    println!("{}\tref={}\tname={}\twikidata={}", f.osm, t("ref"), t("name"), t("wikidata"));
+                }
+            }
+        }
         "match" | "export" => {
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
-            let opts = matcher_core::AnalyzeOptions { relation_id: rel, primary_lang: flag(&args, "--lang") };
+            let opts = matcher_core::AnalyzeOptions { relation_id: rel, primary_lang: flag(&args, "--lang"),
+                by_name: args.iter().any(|a| a == "--by-name"),
+            };
             let s = matcher_core::analyze(pbf, &ix, &cache_dir(), &opts, &progress)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for it in &s.items {
@@ -84,9 +100,10 @@ fn main() -> Result<()> {
                 for it in &s.items {
                     let best = it.candidates.first();
                     println!(
-                        "{}\t{:?}\t{}\t{}\t{}\t{}",
+                        "{}\t{:?}\t{}\t{}\t{}\t{}\t{}",
                         it.item.qid,
                         it.status,
+                        if it.item.coords.is_empty() { "nocoord" } else { "coord" },
                         it.item.label.as_deref().unwrap_or("?"),
                         it.class_labels.join(", "),
                         best.map(|c| format!("{} {:.2}", c.primary, c.score)).unwrap_or_default(),

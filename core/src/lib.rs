@@ -67,10 +67,28 @@ pub fn guess_language(area: &Area, features: &[Feature], sparql: &wikidata::Spar
         .unwrap_or_else(|| "en".to_string())
 }
 
+/// Distinct OSM names worth looking up on Wikidata: not streets (their items
+/// carry locations), not already linked, and not bare numbers or initials.
+fn lookup_names(features: &[Feature]) -> Vec<String> {
+    let mut names: Vec<String> = features
+        .iter()
+        .filter(|f| !f.tags.contains_key("wikidata") && !f.tags.contains_key("highway"))
+        .filter_map(|f| f.name())
+        .filter(|n| n.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+        .map(String::from)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub struct AnalyzeOptions {
     pub relation_id: i64,
     /// None: guess from the area.
     pub primary_lang: Option<String>,
+    /// Also look up every OSM name in the area on Wikidata, for items with no
+    /// location claims at all. Slow (a minute for a city) and low-yield.
+    pub by_name: bool,
 }
 
 pub fn analyze(
@@ -90,7 +108,7 @@ pub fn analyze(
             langs.push(l.to_string());
         }
     }
-    let wd = wikidata::fetch(&sparql, &area, &langs, progress)?;
+    let wd = wikidata::fetch(&sparql, &area, &if opts.by_name { lookup_names(&features) } else { Vec::new() }, &langs, progress)?;
     report(progress, "Matching", None);
     let settings = matching::Settings { primary_lang: lang, ..Default::default() };
     Ok(matching::build_session(area, features, &wd, index, &settings))

@@ -39,6 +39,25 @@ pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
     ("Q3305213", "painting"),
     ("Q16521", "taxon"),
     ("Q7725634", "literary work"),
+    ("Q1002697", "periodical"),
+    ("Q27020041", "sports season"),
+    ("Q15238777", "legislative term"),
+    ("Q93288", "contract"),
+    ("Q12973014", "sports team"),
+    ("Q2088357", "musical ensemble"),
+    // Chains and brands go into brand:wikidata on OSM, never wikidata.
+    ("Q431289", "brand"),
+    ("Q507619", "retail chain"),
+    ("Q167270", "trademark"),
+    ("Q4167410", "Wikimedia disambiguation page"),
+    ("Q101352", "family name"),
+    ("Q202444", "given name"),
+    ("Q2431196", "audiovisual work"),
+    ("Q482994", "album"),
+    ("Q105543609", "musical work"),
+    // Only for items found by name alone: a company of that name is the
+    // brand of the branch here, not the branch (see matching.rs).
+    ("Q43229", "organization"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,24 +114,30 @@ impl Sparql {
                 let mut attempt = 0;
                 let text = loop {
                     attempt += 1;
-                    let resp = self
+                    let sent = self
                         .client
                         .post(ep.url())
                         .header("Accept", "application/sparql-results+json")
                         .form(&[("query", q.as_str())])
                         .send()
-                        .with_context(|| format!("contacting {}", ep.url()))?;
-                    let status = resp.status();
-                    let text = resp.text()?;
-                    if status.is_success() {
-                        break text;
-                    }
-                    // Both services answer 429/503 when busy; one retry after a pause.
-                    if attempt < 2 && matches!(status.as_u16(), 429 | 502 | 503 | 504) {
-                        std::thread::sleep(Duration::from_secs(5));
+                        .and_then(|r| {
+                            let status = r.status();
+                            r.text().map(|t| (status, t))
+                        });
+                    // Both services drop connections or answer 429/5xx when busy; retry with backoff.
+                    let retry = match &sent {
+                        Ok((status, _)) => matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504),
+                        Err(_) => true,
+                    };
+                    if retry && attempt < 3 {
+                        std::thread::sleep(Duration::from_secs(4 * attempt));
                         continue;
                     }
-                    bail!("{} answered {status}: {}", ep.url(), text.chars().take(400).collect::<String>());
+                    let (status, text) = sent.with_context(|| format!("contacting {}", ep.url()))?;
+                    if !status.is_success() {
+                        bail!("{} answered {status}: {}", ep.url(), text.chars().take(400).collect::<String>());
+                    }
+                    break text;
                 };
                 if let Some(p) = &cache {
                     let _ = std::fs::create_dir_all(p.parent().unwrap());
@@ -193,6 +218,14 @@ pub struct WdItem {
     pub osm_ids: Vec<OsmRef>,
     pub heritage: bool,
     pub demolished: bool,
+    /// For items without coordinates: the item in the area Wikidata ties
+    /// them to (the settlement, a district, a building, a street...).
+    pub located_via: Option<String>,
+    /// Found only because its label equals an OSM name in the area; Wikidata
+    /// has no coordinates or location claims for it.
+    pub found_by_name: bool,
+    /// Street address (P6375), preferring the primary language.
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -201,8 +234,8 @@ pub struct WdClass {
     pub label: Option<String>,
     /// OSM tags from P1282 along the subclass chain, as "key=value" or "key".
     pub tags: Vec<String>,
-    /// Name of the excluded root class this is a subclass of.
-    pub excluded: Option<String>,
+    /// Names of the excluded root classes this is a subclass of.
+    pub excluded: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,17 +262,32 @@ pub fn country_languages(sparql: &Sparql, settlement_qid: &str) -> Result<Vec<St
     Ok(rows.iter().filter_map(|r| r.get("code").map(|v| v.value.clone())).collect())
 }
 
-pub fn fetch(sparql: &Sparql, area: &Area, langs: &[String], progress: ProgressFn) -> Result<WdData> {
-    match fetch_from(sparql, Endpoint::QLever, area, langs, progress) {
+/// `osm_names`: names of OSM objects in the area, to find Wikidata items that
+/// have no location information at all.
+pub fn fetch(
+    sparql: &Sparql,
+    area: &Area,
+    osm_names: &[String],
+    langs: &[String],
+    progress: ProgressFn,
+) -> Result<WdData> {
+    match fetch_from(sparql, Endpoint::QLever, area, osm_names, langs, progress) {
         Ok(d) => Ok(d),
         Err(e) => {
             report(progress, &format!("QLever failed ({e}); trying query.wikidata.org"), None);
-            fetch_from(sparql, Endpoint::Wdqs, area, langs, progress)
+            fetch_from(sparql, Endpoint::Wdqs, area, osm_names, langs, progress)
         }
     }
 }
 
-fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], progress: ProgressFn) -> Result<WdData> {
+fn fetch_from(
+    sparql: &Sparql,
+    ep: Endpoint,
+    area: &Area,
+    osm_names: &[String],
+    langs: &[String],
+    progress: ProgressFn,
+) -> Result<WdData> {
     let b = area.bbox;
     report(progress, "Finding Wikidata items in the area", None);
     let body = match ep {
@@ -268,11 +316,63 @@ fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], prog
             it.coords.push(c);
         }
     }
+    // Items with no coordinates of their own that Wikidata still places here:
+    // located in, at, on a street of, part of, or headquartered in the
+    // settlement or anything inside it.
+    const LINKS: &str = "wdt:P131|wdt:P276|wdt:P361|wdt:P669|wdt:P159";
+    if let Some(area_q) = area.tags.get("wikidata").filter(|q| q.starts_with('Q')) {
+        report(progress, "Finding Wikidata items without coordinates", None);
+        let body = format!(
+            "SELECT DISTINCT ?item ?x WHERE {{ ?x wdt:P131* wd:{area_q} . ?item {LINKS} ?x . \
+             FILTER NOT EXISTS {{ ?item wdt:P625 ?c }} }}"
+        );
+        for row in sparql.query(ep, &body)? {
+            let (Some(q), Some(x)) = (row.get("item").and_then(qid), row.get("x").and_then(qid)) else { continue };
+            items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, located_via: Some(x), ..Default::default() });
+        }
+    }
+    // ... or that belong to something here which has coordinates but no P131.
+    let located: Vec<String> = items.values().filter(|i| !i.coords.is_empty()).map(|i| i.qid.clone()).collect();
+    for chunk in located.chunks(400) {
+        let body = format!(
+            "SELECT DISTINCT ?item ?x WHERE {{ VALUES ?x {{ {} }} ?item {LINKS} ?x . \
+             FILTER NOT EXISTS {{ ?item wdt:P625 ?c }} }}",
+            values(chunk)
+        );
+        for row in sparql.query(ep, &body)? {
+            let (Some(q), Some(x)) = (row.get("item").and_then(qid), row.get("x").and_then(qid)) else { continue };
+            items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, located_via: Some(x), ..Default::default() });
+        }
+    }
+    // Items with no location claims at all, whose label equals an OSM name
+    // here. Most are homonyms (people, brands); class checks weed them out.
+    // Empty unless the caller asked for this (slow) search.
+    let lang = langs.first().cloned().unwrap_or_else(|| "en".into());
+    let chunks: Vec<&[String]> = osm_names.chunks(500).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        report(progress, "Looking up OSM names on Wikidata", Some(i as f32 / chunks.len() as f32));
+        let labels = chunk
+            .iter()
+            .flat_map(|n| {
+                let lit = serde_json::to_string(n).unwrap_or_default();
+                [format!("{lit}@{lang}"), format!("{lit}@mul")]
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = format!(
+            "SELECT DISTINCT ?item WHERE {{ VALUES ?l {{ {labels} }} ?item rdfs:label ?l . \
+             FILTER NOT EXISTS {{ ?item wdt:P625|wdt:P131|wdt:P276|wdt:P361|wdt:P669|wdt:P159 ?z }} }}"
+        );
+        for row in sparql.query(ep, &body)? {
+            let Some(q) = row.get("item").and_then(qid) else { continue };
+            items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, found_by_name: true, ..Default::default() });
+        }
+    }
     let ids: Vec<String> = items.keys().cloned().collect();
     // The official service times out on big VALUES blocks; QLever does not.
     let (item_chunk, class_chunk) = match ep {
         Endpoint::QLever => (400, 300),
-        Endpoint::Wdqs => (100, 25),
+        Endpoint::Wdqs => (100, 8),
     };
     let chunks: Vec<&[String]> = ids.chunks(item_chunk).collect();
     let ll = lang_list(langs);
@@ -350,7 +450,7 @@ fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], prog
             ep,
             &format!(
                 "SELECT ?item ?p ?v WHERE {{ VALUES ?item {{ {v} }} \
-                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 }} \
+                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 wdt:P6375 }} \
                  ?item ?p ?v }}"
             ),
         )?;
@@ -380,6 +480,12 @@ fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], prog
                     }
                 }
                 "P1435" => it.heritage = true,
+                "P6375" => {
+                    let primary = val.lang.as_deref() == langs.first().map(|s| s.as_str());
+                    if it.address.is_none() || primary {
+                        it.address = Some(val.value.clone());
+                    }
+                }
                 "P576" => it.demolished = true,
                 _ => {}
             }
@@ -433,7 +539,9 @@ fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], prog
         for r in rows {
             if let (Some(c), Some(ex)) = (r.get("c").and_then(qid), r.get("ex").and_then(qid)) {
                 let name = EXCLUDED_ROOTS.iter().find(|(q, _)| *q == ex).map(|(_, n)| n.to_string());
-                classes.get_mut(&c).unwrap().excluded = name;
+                if let Some(n) = name {
+                    push_unique(&mut classes.get_mut(&c).unwrap().excluded, &n);
+                }
             }
         }
     }

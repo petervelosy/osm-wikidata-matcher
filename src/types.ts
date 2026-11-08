@@ -54,13 +54,18 @@ export interface WdItem {
   osm_ids: OsmRef[];
   heritage: boolean;
   demolished: boolean;
+  /** For items without coordinates: the item in the area Wikidata ties them to. */
+  located_via: string | null;
+  address: string | null;
+  /** Found only because its label equals an OSM name here. */
+  found_by_name: boolean;
 }
 
 export interface Candidate {
   primary: OsmRef;
   members: OsmRef[];
   score: number;
-  distance_m: number;
+  distance_m: number | null;
   name_score: number;
   matched_name: string | null;
   type_score: number;
@@ -117,7 +122,7 @@ export interface StartInfo {
   last_pbf: string | null;
   last_relation: number | null;
   decisions: Record<string, Decision>;
-  autorun: boolean;
+  autorun: string | null;
 }
 
 export interface Skipped {

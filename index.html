@@ -17,6 +17,9 @@
       <label class="lang" title="Wikipedia language for the wikipedia tag; empty = the country's language">
         Lang <input id="lang-input" type="text" size="4" placeholder="auto" />
       </label>
+      <label class="lang" title="Also look up every OSM name in the area on Wikidata, to find items that have no location at all. Takes about a minute and finds few real matches.">
+        <input id="byname-input" type="checkbox" /> Search by name
+      </label>
       <button id="analyze-btn" class="btn primary" disabled>Find matches</button>
       <div class="spacer"></div>
       <button id="export-btn" class="btn primary" disabled>Export for JOSM…</button>
@@ -26,9 +29,14 @@
       <aside class="sidebar">
         <div class="filters">
           <div class="tabs" id="tabs"></div>
+          <input id="search-input" type="search" placeholder="Filter by name, Q-id, class" />
           <div class="filter-row">
-            <input id="search-input" type="search" placeholder="Filter by name, Q-id, class" />
             <select id="class-select"><option value="">All classes</option></select>
+            <select id="loc-select" title="Items with or without coordinates on Wikidata">
+              <option value="">Any location</option>
+              <option value="coords">With coordinates</option>
+              <option value="nocoords">No coordinates</option>
+            </select>
           </div>
           <div class="summary" id="summary"></div>
         </div>

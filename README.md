@@ -30,22 +30,51 @@ and survive restarts. Once a decision is exported, it isn't offered for export a
 
 ## How matching works
 
-- **Wikidata side:** every item whose coordinates fall inside the boundary.
-  For each item the app fetches its labels and aliases, classes (P31), Wikipedia
-  sitelinks, Commons category (P373), image (P18), heritage designation (P1435),
-  demolition date (P576), and any OSM IDs (P402/P10689/P11693). Each class's OSM
-  tags come from P1282, read along the P279 subclass chain.
+Wikidata items are collected three ways. The first two always run:
+
+1. **With coordinates:** every item whose coordinates fall inside the boundary.
+2. **Without coordinates, but placed here:** items Wikidata links to the
+   settlement, or to anything in it (a district, a building, a street). The
+   links are located in (P131), location (P276), part of (P361), located on
+   street (P669) and headquarters (P159). Bus lines, quarters, companies and
+   rooms of a building arrive this way.
+3. **By name only** (optional, the *Search by name* box or `--by-name`): every
+   OSM name in the area is looked up on Wikidata, to find items with no location
+   claims at all. This takes about a minute per town. In Sopron and Pécs it found
+   only homonyms (films, people, companies), all of which the rules below
+   discard.
+
+For each item the app fetches its labels and aliases, classes (P31), Wikipedia
+sitelinks, Commons category (P373), image (P18), street address (P6375),
+heritage designation (P1435), demolition date (P576), and any OSM IDs
+(P402/P10689/P11693). Each class's OSM tags come from P1282, read along the P279
+subclass chain.
+
 - **Items set aside:** an item is shown as *Linked* when its Q-id is already
-  tagged on any element in the extract. It goes under *Other* when it is a
-  person, event, painting and the like, or is recorded as demolished.
-- **Candidates:** OSM objects within 300 m (1.5 km for rivers, forests and
-  parks) that don't already carry a `wikidata` tag. Each is scored on:
-  - name similarity, where words that are common in the area count for less;
-  - whether the object's tags fit the item's class tags;
-  - distance;
-  - a strong bonus for a matching `wikipedia` tag or an OSM ID on Wikidata.
-- **Streets and rivers:** the connected pieces that share a name are grouped,
-  so one acceptance tags all of them.
+  tagged on any element in the extract.
+- **Excluded items:** these go under *Other*:
+  - people, paintings, films and other works;
+  - teams, periodicals, seasons and terms;
+  - brands and retail chains, which go into `brand:wikidata` on OSM;
+  - names and disambiguation pages;
+  - items recorded as demolished.
+- **Events:** Wikidata files services such as bus routes under "occurrence"
+  (event). A class that has OSM tags (P1282) is treated as mappable anyway.
+- **Candidates for items with coordinates:** objects within 300 m (1.5 km for
+  rivers, forests and parks), scored on name, type fit and distance.
+- **Candidates for items without coordinates:** objects anywhere in the area
+  that share a rare name word, a `ref`, or the street address. They are scored
+  on name, type fit and address, and need a closer name match.
+- **Candidates for name-only items:** the name must be identical and the class
+  must fit the object's tags specifically. These are never auto-suggested, and
+  organizations are not matched this way.
+- **Scoring:** names are compared with words weighted by rarity in the area. A
+  matching `wikipedia` tag or an OSM ID on Wikidata gives a strong bonus. Objects
+  that already have a `wikidata` tag are never candidates.
+- **Lines:** a line on Wikidata (`route=bus`) is matched to its `route_master`.
+  Where OSM has no master, the line's direction routes (same `route` and `ref`)
+  are offered together. A `ref` that appears in the item's name counts as a name
+  match. Same-named connected street and river pieces are grouped too.
 - **Wikipedia language:** the country's official language whose `name:xx` most
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language
@@ -59,7 +88,8 @@ and survive restarts. Once a decision is exported, it isn't offered for export a
 ```
 cargo build --release -p matcher-cli
 ./target/release/owm boundaries hungary-latest.osm.pbf sopron
-./target/release/owm match hungary-latest.osm.pbf 1491393 [--lang hu] [--json out.json]
+./target/release/owm match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
+./target/release/owm features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
 ./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
 ```
 

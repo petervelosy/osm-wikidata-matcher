@@ -3,7 +3,7 @@
 use crate::geom;
 use crate::model::*;
 use crate::pbf::FileIndex;
-use crate::text::NameScorer;
+use crate::text::{normalize, NameScorer};
 use crate::wikidata::{WdClass, WdData, WdItem};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -30,7 +30,8 @@ pub struct Candidate {
     pub primary: OsmRef,
     pub members: Vec<OsmRef>,
     pub score: f64,
-    pub distance_m: f64,
+    /// None for items without coordinates.
+    pub distance_m: Option<f64>,
     pub name_score: f64,
     pub matched_name: Option<String>,
     pub type_score: f64,
@@ -153,10 +154,14 @@ fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
             Some((k, v)) => (k, Some(v)),
             None => (t.as_str(), None),
         };
-        let Some(fv) = f.tags.get(k) else { continue };
+        // A line on Wikidata (route=bus) is the route_master in OSM.
+        let fv = f.tags.get(k).or_else(|| if k == "route" { f.tags.get("route_master") } else { None });
+        let Some(fv) = fv else { continue };
         let v = match v {
             // Wikidata says hill where OSM maps the top as a peak.
             Some("hill") if k == "natural" && fv == "peak" => Some("peak"),
+            // quarter / suburb / neighbourhood follow local convention, not Wikidata's class.
+            Some(_) if k == "place" => Some(fv.as_str()),
             v => v,
         };
         let hit = match v {
@@ -206,6 +211,15 @@ fn chain_key(f: &Feature) -> Option<&'static str> {
 
 struct Chains {
     by_name: HashMap<(&'static str, String), Vec<usize>>,
+    /// (route, ref) -> the direction routes of one line.
+    routes: HashMap<(String, String), Vec<usize>>,
+}
+
+fn route_key(f: &Feature) -> Option<(String, String)> {
+    if f.tags.get("type").map(|s| s.as_str()) != Some("route") {
+        return None;
+    }
+    Some((f.tags.get("route")?.clone(), f.tags.get("ref")?.clone()))
 }
 
 impl Chains {
@@ -218,12 +232,23 @@ impl Chains {
                 }
             }
         }
-        Chains { by_name }
+        let mut routes: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (i, f) in features.iter().enumerate() {
+            if let Some(k) = route_key(f) {
+                routes.entry(k).or_default().push(i);
+            }
+        }
+        Chains { by_name, routes }
     }
 
     /// The connected run of same-named ways that contains feature `i`.
     fn chain(&self, features: &[Feature], i: usize) -> Vec<usize> {
         let f = &features[i];
+        if let Some(key) = route_key(f) {
+            if let Some(v) = self.routes.get(&key) {
+                return v.clone();
+            }
+        }
         let (Some(k), Some(n)) = (chain_key(f), f.name()) else { return vec![i] };
         let Some(group) = self.by_name.get(&(k, n.to_string())) else { return vec![i] };
         let mut seen: HashSet<usize> = HashSet::from([i]);
@@ -306,11 +331,25 @@ pub fn build_session(
             .chain(wd.items.iter().filter_map(|i| i.label.as_deref())),
     );
 
+    let names = NameIndex::new(&features);
+    let addresses = AddressIndex::new(&features);
+
     for item in &wd.items {
         let classes: Vec<&WdClass> = item.classes.iter().filter_map(|c| wd.classes.get(c)).collect();
         let class_labels = classes.iter().map(|c| c.label.clone().unwrap_or_else(|| c.qid.clone())).collect();
         let class_tags: Vec<String> = classes.iter().flat_map(|c| c.tags.iter().cloned()).collect();
-        let excluded_because = classes.iter().find_map(|c| c.excluded.clone());
+        // Wikidata files services under "occurrence" ("bus route" is one);
+        // there a class with OSM tags (P1282) wins. Paintings, people etc. stay out.
+        let excluded_because = classes.iter().find_map(|c| {
+            c.excluded
+                .iter()
+                .find(|e| match e.as_str() {
+                    "occurrence" => c.tags.is_empty(),
+                    "organization" => item.found_by_name,
+                    _ => true,
+                })
+                .cloned()
+        });
         let linked: Vec<OsmRef> = index.wikidata.get(&item.qid).cloned().unwrap_or_default();
         for r in &linked {
             if let Some(&i) = by_ref.get(r) {
@@ -319,21 +358,36 @@ pub fn build_session(
         }
 
         let radius = if is_big(&class_tags) { settings.big_radius_m } else { settings.radius_m };
-        let mut search = geom::bbox_of(item.coords.iter());
-        search = search.buffered(radius);
+        let located = !item.coords.is_empty();
+        // With coordinates: everything nearby. Without: anything in the area
+        // sharing a rare name word or the street address.
+        let pool: Vec<usize> = if located {
+            grid.near(geom::bbox_of(item.coords.iter()).buffered(radius))
+        } else {
+            let mut v = names.lookup(&item.names, &scorer);
+            if let Some(a) = &item.address {
+                v.extend(addresses.lookup(a));
+            }
+            v.extend(item.osm_ids.iter().filter_map(|r| by_ref.get(r).copied()));
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         let mut cands: Vec<Candidate> = Vec::new();
         if linked.is_empty() && excluded_because.is_none() {
-            for i in grid.near(search) {
+            for i in pool {
                 let f = &features[i];
                 // Already linked to some other item: not ours to change.
                 if f.tags.contains_key("wikidata") {
                     continue;
                 }
-                let d = item.coords.iter().map(|c| geom::distance_m(&f.geom, *c)).fold(f64::INFINITY, f64::min);
+                let d = located
+                    .then(|| item.coords.iter().map(|c| geom::distance_m(&f.geom, *c)).fold(f64::INFINITY, f64::min));
                 let pointed = item.osm_ids.contains(&f.osm);
-                if d > radius && !pointed {
+                if d.is_some_and(|d| d > radius) && !pointed {
                     continue;
                 }
+                let addr = item.address.as_deref().is_some_and(|a| address_matches(a, f));
                 let mut best_name = (0.0, None);
                 for n in feature_names(f) {
                     for wn in &item.names {
@@ -344,12 +398,31 @@ pub fn build_session(
                     }
                 }
                 let (ts, tag_hit) = type_score(&class_tags, f);
+                // "13-as busz" on Wikidata, ref=13 on the route: a ref is only
+                // meaningful together with a fitting type.
+                let ref_hit = ts >= 1.0 && ref_matches(&item.names, f);
+                if ref_hit && best_name.0 < 0.85 {
+                    best_name = (0.85, f.tags.get("ref").cloned());
+                }
                 let wiki = wikipedia_matches(f, item);
-                if !(pointed || wiki || best_name.0 >= 0.6 || (ts >= 1.0 && d <= 30.0)) {
+                let plausible = match d {
+                    Some(d) => best_name.0 >= 0.6 || (ts >= 1.0 && d <= 30.0) || addr,
+                    // Known only by its label: the name must be equal and the class must
+                    // fit the object specifically, or every "Ady Endre" would match.
+                    None if item.found_by_name => best_name.0 >= 0.95 && ts >= 1.0,
+                    // No distance to lean on: the name or the address has to carry it.
+                    None => best_name.0 >= 0.7 || (addr && ts >= 0.6),
+                };
+                if !(pointed || wiki || plausible) {
                     continue;
                 }
-                let dist_score = if d <= 0.0 { 1.0 } else { (-d / 80.0).exp() };
-                let mut score = 0.55 * best_name.0 + 0.25 * ts + 0.20 * dist_score;
+                let mut score = match d {
+                    Some(d) => {
+                        let dist_score = if d <= 0.0 { 1.0 } else { (-d / 80.0).exp() };
+                        0.55 * best_name.0 + 0.25 * ts + 0.20 * dist_score
+                    }
+                    None => 0.6 * best_name.0 + 0.25 * ts + if addr { 0.15 } else { 0.0 },
+                };
                 let mut reasons = Vec::new();
                 if pointed {
                     score = 1.0;
@@ -367,7 +440,18 @@ pub fn build_session(
                 if best_name.0 > 0.0 {
                     reasons.push(format!("name {:.0}%", best_name.0 * 100.0));
                 }
-                reasons.push(if d <= 0.0 { "point is inside".to_string() } else { format!("{d:.0} m away") });
+                if addr {
+                    reasons.push("same street address".to_string());
+                }
+                if ref_hit {
+                    reasons.push(format!("ref {} in the name", f.tags.get("ref").map(|s| s.as_str()).unwrap_or("")));
+                }
+                reasons.push(match d {
+                    Some(d) if d <= 0.0 => "point is inside".to_string(),
+                    Some(d) => format!("{d:.0} m away"),
+                    None if item.found_by_name => "same name; no location on Wikidata".to_string(),
+                    None => "no coordinates on Wikidata".to_string(),
+                });
                 let members: Vec<OsmRef> = chains
                     .chain(&features, i)
                     .into_iter()
@@ -386,7 +470,12 @@ pub fn build_session(
                 });
             }
         }
-        cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.distance_m.total_cmp(&b.distance_m)));
+        cands.sort_by(|a, b| {
+            let da = a.distance_m.unwrap_or(f64::INFINITY);
+            let db = b.distance_m.unwrap_or(f64::INFINITY);
+            b.score.total_cmp(&a.score).then(da.total_cmp(&db))
+        });
+        drop_routes_under_masters(&mut cands, &features, &by_ref);
         // Pieces of one street show up once, under their best piece.
         let mut seen_members: HashSet<OsmRef> = HashSet::new();
         cands.retain(|c| {
@@ -414,12 +503,17 @@ pub fn build_session(
         } else {
             let best = cands[0].score;
             let second = cands.get(1).map(|c| c.score).unwrap_or(0.0);
-            if best >= 0.7 && best - second >= 0.12 {
+            // A match on the name alone is never more than a lead.
+            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name {
                 ItemStatus::Suggested
             } else {
                 ItemStatus::Ambiguous
             }
         };
+        // A same-named item with nothing fitting here is just a homonym.
+        if item.found_by_name && cands.is_empty() {
+            continue;
+        }
         items.push(MatchItem {
             proposed: proposed_tags(item, &settings.primary_lang),
             item: item.clone(),
@@ -469,5 +563,142 @@ fn demote_shared_suggestions(items: &mut [MatchItem]) {
         for &i in &idx[keep..] {
             items[i].status = ItemStatus::Ambiguous;
         }
+    }
+}
+
+fn ref_matches(names: &[String], f: &Feature) -> bool {
+    let Some(r) = f.tags.get("ref") else { return false };
+    r.split(';').map(normalize).filter(|r| !r.is_empty()).any(|r| {
+        let r = format!(" {r} ");
+        names.iter().any(|n| format!(" {} ", normalize(n)).contains(&r))
+    })
+}
+
+/// A line's direction routes are members of its route_master; when the
+/// master is a candidate, the routes are only noise.
+fn drop_routes_under_masters(cands: &mut Vec<Candidate>, features: &[Feature], by_ref: &HashMap<OsmRef, usize>) {
+    let tag = |c: &Candidate, k: &str| features[by_ref[&c.primary]].tags.get(k).cloned();
+    let masters: Vec<(Option<String>, Option<String>)> = cands
+        .iter()
+        .filter(|c| tag(c, "type").as_deref() == Some("route_master"))
+        .map(|c| (tag(c, "route_master"), tag(c, "ref")))
+        .collect();
+    if masters.is_empty() {
+        return;
+    }
+    cands.retain(|c| {
+        tag(c, "type").as_deref() != Some("route") || !masters.contains(&(tag(c, "route"), tag(c, "ref")))
+    });
+}
+
+/// Word -> features whose names contain it, for items without coordinates.
+struct NameIndex {
+    words: HashMap<String, Vec<usize>>,
+}
+
+impl NameIndex {
+    fn new(features: &[Feature]) -> Self {
+        let mut words: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, f) in features.iter().enumerate() {
+            for n in feature_names(f).chain(f.tags.get("ref").map(|s| s.as_str())) {
+                for w in normalize(n).split(' ').filter(|w| !w.is_empty()) {
+                    let v = words.entry(w.to_string()).or_default();
+                    if v.last() != Some(&i) {
+                        v.push(i);
+                    }
+                }
+            }
+        }
+        NameIndex { words }
+    }
+
+    /// Features sharing a rare word with any of the names. Common words
+    /// ("utca", "templom") would pull in half the town, so each name
+    /// contributes only its rarest words.
+    fn lookup(&self, names: &[String], scorer: &NameScorer) -> Vec<usize> {
+        let common = (scorer.docs() / 100).max(25);
+        let mut out = Vec::new();
+        for n in names {
+            let mut ws: Vec<String> = normalize(n).split(' ').filter(|w| w.len() > 1 || w.chars().all(|c| c.is_ascii_digit())).map(String::from).collect();
+            ws.sort_by_key(|w| scorer.df(w));
+            ws.dedup();
+            for (k, w) in ws.iter().enumerate() {
+                // Every uncommon word, and at least the rarest one.
+                if k > 0 && scorer.df(w) > common {
+                    continue;
+                }
+                if let Some(v) = self.words.get(w) {
+                    out.extend(v.iter().copied().take(500));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Normalised addr:street -> features with that street and a house number.
+struct AddressIndex {
+    streets: HashMap<String, Vec<usize>>,
+}
+
+impl AddressIndex {
+    fn new(features: &[Feature]) -> Self {
+        let mut streets: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, f) in features.iter().enumerate() {
+            if let (Some(st), true) = (f.tags.get("addr:street"), f.tags.contains_key("addr:housenumber")) {
+                streets.entry(normalize(st)).or_default().push(i);
+            }
+        }
+        AddressIndex { streets }
+    }
+
+    fn lookup(&self, address: &str) -> Vec<usize> {
+        let a = format!(" {} ", normalize(address));
+        self.streets
+            .iter()
+            .filter(|(st, _)| a.contains(&format!(" {st} ")))
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect()
+    }
+}
+
+/// "9400 Sopron, Fő tér 8." matches addr:street=Fő tér + addr:housenumber=8.
+fn address_matches(address: &str, f: &Feature) -> bool {
+    let (Some(st), Some(hn)) = (f.tags.get("addr:street"), f.tags.get("addr:housenumber")) else { return false };
+    let a = format!(" {} ", normalize(address));
+    let (st, hn) = (normalize(st), normalize(hn));
+    if st.is_empty() || hn.is_empty() {
+        return false;
+    }
+    match a.find(&format!(" {st} ")) {
+        Some(pos) => a[pos + st.len() + 1..].starts_with(&format!(" {hn} ")),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feature(tags: &[(&str, &str)]) -> Feature {
+        Feature {
+            osm: OsmRef::node(1),
+            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            center: [0.0, 0.0],
+            bbox: BBox::empty(),
+            geom: Geometry::Point([0.0, 0.0]),
+            ends: None,
+        }
+    }
+
+    #[test]
+    fn addresses() {
+        let f = feature(&[("addr:street", "Fő tér"), ("addr:housenumber", "8")]);
+        assert!(address_matches("9400 Sopron, Fő tér 8.", &f));
+        assert!(address_matches("Fő tér 8", &f));
+        assert!(!address_matches("Fő tér 18", &f));
+        assert!(!address_matches("Új Fő tér 9", &f));
+        let g = feature(&[("addr:street", "Fő tér"), ("addr:housenumber", "8/A")]);
+        assert!(address_matches("Fő tér 8/a", &g));
     }
 }

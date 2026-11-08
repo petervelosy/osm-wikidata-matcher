@@ -59,8 +59,9 @@ struct StartInfo {
     last_pbf: Option<String>,
     last_relation: Option<i64>,
     decisions: std::collections::BTreeMap<String, Decision>,
-    /// OWM_AUTORUN=1 re-runs the last area on start (for testing).
-    autorun: bool,
+    /// OWM_AUTORUN=1 re-runs the last area on start (for testing);
+    /// OWM_AUTORUN=nocoords also shows only items without coordinates.
+    autorun: Option<String>,
 }
 
 #[tauri::command]
@@ -71,7 +72,7 @@ fn start_info(state: State<Shared>) -> StartInfo {
         last_pbf: st.last_pbf,
         last_relation: st.last_relation,
         decisions: s.decisions.items.clone(),
-        autorun: std::env::var_os("OWM_AUTORUN").is_some(),
+        autorun: std::env::var("OWM_AUTORUN").ok(),
     }
 }
 
@@ -107,7 +108,7 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
 }
 
 #[tauri::command]
-async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>) -> Result<Session, String> {
+async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>, by_name: bool) -> Result<Session, String> {
     let (pbf, index, cache_dir) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
@@ -115,7 +116,7 @@ async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>) -> Resu
         (s.pbf.clone().ok_or_else(none)?, s.index.clone().ok_or_else(none)?, s.cache_dir.clone())
     };
     let progress = emitter(&app);
-    let opts = matcher_core::AnalyzeOptions { relation_id, primary_lang: lang.filter(|l| !l.is_empty()) };
+    let opts = matcher_core::AnalyzeOptions { relation_id, primary_lang: lang.filter(|l| !l.is_empty()), by_name };
     let session = tauri::async_runtime::spawn_blocking(move || {
         matcher_core::analyze(&pbf, &index, &cache_dir, &opts, &progress)
     })

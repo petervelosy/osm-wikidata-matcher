@@ -320,6 +320,7 @@ struct RelInfo {
     tags: Tags,
     ways: Vec<(i64, String)>,
     nodes: Vec<i64>,
+    rels: Vec<i64>,
 }
 
 #[derive(Default)]
@@ -349,25 +350,17 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
                 if !meaningful(&tags) {
                     return;
                 }
-                // Public transport routes are huge and never what a Wikidata item means.
-                if tags.get("type").map(|s| s.as_str()) == Some("route")
-                    && matches!(
-                        tags.get("route").map(|s| s.as_str()),
-                        Some("bus" | "trolleybus" | "tram" | "train" | "subway" | "light_rail" | "share_taxi" | "minibus")
-                    )
-                {
-                    return;
-                }
                 let mut ways = Vec::new();
                 let mut nodes = Vec::new();
+                let mut rels = Vec::new();
                 for m in r.members() {
                     match m.member_type {
                         RelMemberType::Way => ways.push((m.member_id, m.role().unwrap_or("").to_string())),
                         RelMemberType::Node => nodes.push(m.member_id),
-                        RelMemberType::Relation => {}
+                        RelMemberType::Relation => rels.push(m.member_id),
                     }
                 }
-                acc.push((r.id(), RelInfo { tags, ways, nodes }));
+                acc.push((r.id(), RelInfo { tags, ways, nodes, rels }));
             }
         },
         |mut a, b| {
@@ -448,7 +441,15 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
         .collect();
     features.extend(ways.features);
 
+    // Geometry of each relation as lines, for parents made only of relations
+    // (route_master over its routes, superroutes, sites).
+    let mut rel_lines: HashMap<i64, Vec<Vec<Coord>>> = HashMap::new();
+    let mut parents: Vec<(i64, RelInfo)> = Vec::new();
     for (id, r) in rels {
+        if r.ways.is_empty() && r.nodes.is_empty() && !r.rels.is_empty() {
+            parents.push((id, r));
+            continue;
+        }
         let parts: Vec<Vec<(i64, Coord)>> = r.ways.iter().filter_map(|(w, _)| ways.members.get(w).cloned()).collect();
         let pts: Vec<Coord> = r.nodes.iter().filter_map(|n| coords.get(n).copied()).collect();
         if parts.is_empty() && pts.is_empty() {
@@ -475,12 +476,35 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
         } else {
             Geometry::Lines(vec![pts])
         };
+        rel_lines.insert(id, as_lines(&g));
         features.push(make_feature(OsmRef::relation(id), r.tags, g, None));
+    }
+    // Two rounds reach a route_master inside a superroute.
+    for _ in 0..2 {
+        let mut waiting = Vec::new();
+        for (id, r) in parents {
+            let lines: Vec<Vec<Coord>> = r.rels.iter().filter_map(|c| rel_lines.get(c)).flatten().cloned().collect();
+            if lines.is_empty() {
+                waiting.push((id, r));
+                continue;
+            }
+            rel_lines.insert(id, lines.clone());
+            features.push(make_feature(OsmRef::relation(id), r.tags, Geometry::Lines(lines), None));
+        }
+        parents = waiting;
     }
 
     report(progress, "Clipping to the boundary", None);
     features.retain(|f| touches_area(f, area));
     Ok(features)
+}
+
+fn as_lines(g: &Geometry) -> Vec<Vec<Coord>> {
+    match g {
+        Geometry::Point(c) => vec![vec![*c]],
+        Geometry::Line(l) => vec![l.clone()],
+        Geometry::Polygon(rs) | Geometry::Lines(rs) => rs.clone(),
+    }
 }
 
 fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)>) -> Feature {

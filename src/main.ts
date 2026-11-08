@@ -44,6 +44,7 @@ const state = {
   tab: "review",
   search: "",
   classFilter: "",
+  locFilter: "",
   visible: [] as MatchItem[],
   selected: null as MatchItem | null,
   candidateIdx: 0,
@@ -330,6 +331,8 @@ function fitItem(it: MatchItem) {
       b.extend([f.bbox.max_lon, f.bbox.max_lat]);
     }
   }
+  // Items without coordinates and without candidates leave nothing to show.
+  if (b.isEmpty()) return;
   map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
 }
 
@@ -411,7 +414,11 @@ async function analyze() {
   if (!state.boundary) return;
   const lang = ($("lang-input") as HTMLInputElement).value.trim() || null;
   const s = await busy(`Matching ${state.boundary.name}`, () =>
-    invoke<Session>("analyze", { relationId: state.boundary!.id, lang }),
+    invoke<Session>("analyze", {
+      relationId: state.boundary!.id,
+      lang,
+      byName: ($("byname-input") as HTMLInputElement).checked,
+    }),
   );
   if (!s) return;
   state.session = s;
@@ -467,6 +474,9 @@ function renderList() {
   state.visible = s.items.filter((it) => {
     if (!tab.states.includes(viewState(it))) return false;
     if (state.classFilter && !it.class_labels.includes(state.classFilter)) return false;
+    const hasCoords = it.item.coords.length > 0;
+    if (state.locFilter === "coords" && !hasCoords) return false;
+    if (state.locFilter === "nocoords" && hasCoords) return false;
     if (q) {
       const hay = normalize([it.item.qid, ...it.item.names, ...it.class_labels].join(" "));
       if (!hay.includes(q)) return false;
@@ -483,7 +493,13 @@ function renderList() {
       return `<li data-i="${i}" class="${state.selected === it ? "sel" : ""}">
         <i class="dot ${v}"></i>
         <div class="main">
-          <div class="title">${esc(itemLabel(it))}${it.item.heritage ? ` <span class="badge">heritage</span>` : ""}</div>
+          <div class="title">${esc(itemLabel(it))}${it.item.heritage ? ` <span class="badge">heritage</span>` : ""}${
+            it.item.found_by_name
+              ? ` <span class="badge nocoord">name only</span>`
+              : it.item.coords.length
+                ? ""
+                : ` <span class="badge nocoord">no coords</span>`
+          }</div>
           <div class="sub">${esc(it.class_labels.slice(0, 2).join(", ") || it.item.description || "")}</div>
           ${f ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}</div>` : ""}
         </div>
@@ -500,6 +516,10 @@ function renderList() {
 
 $("search-input").addEventListener("input", (e) => {
   state.search = (e.target as HTMLInputElement).value;
+  renderList();
+});
+$("loc-select").addEventListener("change", (e) => {
+  state.locFilter = (e.target as HTMLSelectElement).value;
   renderList();
 });
 $("class-select").addEventListener("change", (e) => {
@@ -572,7 +592,8 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
         .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`)
         .join("")
     : "";
-  const more = c.members.length > 1 ? ` <span class="badge">${c.members.length} ways</span>` : "";
+  const parts = c.primary.startsWith("r") ? "routes" : "ways";
+  const more = c.members.length > 1 ? ` <span class="badge">${c.members.length} ${parts}</span>` : "";
   return `<div class="cand ${chosen ? "chosen" : ""} ${accepted ? "accepted" : ""}" data-i="${i}">
     <div class="cand-head">
       <span class="num">${i + 1}</span>
@@ -647,6 +668,16 @@ function renderDetail() {
       <div class="classes">${it.class_labels.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}
         ${w.heritage ? `<span class="chip heritage">heritage</span>` : ""}</div>
       <div class="links">${links.join(" · ")}</div>
+      ${
+        w.found_by_name
+          ? `<div class="nocoord-note">Wikidata has no location for this item. It is listed only because its name equals an OSM name here; check that it is the same thing.</div>`
+          : w.coords.length
+          ? ""
+          : `<div class="nocoord-note">No coordinates on Wikidata. Placed here through ${
+              w.located_via ? link(`https://www.wikidata.org/wiki/${w.located_via}`, w.located_via) : "the settlement"
+            }; candidates are found by name${w.address ? " and address" : ""} anywhere in the area.</div>`
+      }
+      ${w.address ? `<div class="desc">Address: ${esc(w.address)}</div>` : ""}
     </div>
     <h3>Tags to add</h3>
     <div class="tagbox">${tagRows}</div>
@@ -860,6 +891,11 @@ document.addEventListener("keydown", (e) => {
       chooseBoundary(b);
       if (info.autorun) {
         await analyze();
+        if (info.autorun === "nocoords") {
+          state.locFilter = "nocoords";
+          ($("loc-select") as HTMLSelectElement).value = "nocoords";
+          renderList();
+        }
         if (state.visible[0]) select(state.visible[0], true);
       }
     }
