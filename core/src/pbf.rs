@@ -1,0 +1,519 @@
+//! Reading a local .osm.pbf extract. Every pass decodes the whole file in
+//! parallel; a town takes three passes (relations, nodes, ways).
+
+use crate::geom;
+use crate::model::*;
+use anyhow::{bail, Context, Result};
+use osmpbf::{BlobDecode, BlobReader, Element, RelMemberType};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+struct Counting<R> {
+    inner: R,
+    n: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n.fetch_add(k as u64, Ordering::Relaxed);
+        Ok(k)
+    }
+}
+
+/// Decodes every block of the file in parallel, folding elements into `T`.
+fn par_scan<T, I, F, M>(path: &Path, progress: ProgressFn, stage: &str, init: I, f: F, merge: M) -> Result<T>
+where
+    T: Send,
+    I: Fn() -> T + Sync + Send,
+    F: Fn(&mut T, Element) + Sync + Send,
+    M: Fn(T, T) -> T + Sync + Send,
+{
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let total = file.metadata()?.len().max(1);
+    let read = Arc::new(AtomicU64::new(0));
+    let reader = BlobReader::new(BufReader::with_capacity(1 << 20, Counting { inner: file, n: read.clone() }));
+    let last_pct = AtomicU32::new(0);
+    report(progress, stage, Some(0.0));
+    let out = reader
+        .par_bridge()
+        .map(|blob| -> Result<T> {
+            let blob = blob?;
+            let mut acc = init();
+            if let BlobDecode::OsmData(block) = blob.decode()? {
+                block.for_each_element(|e| f(&mut acc, e));
+            }
+            let pct = (read.load(Ordering::Relaxed) * 100 / total) as u32;
+            if pct > last_pct.fetch_max(pct, Ordering::Relaxed) {
+                report(progress, stage, Some(pct as f32 / 100.0));
+            }
+            Ok(acc)
+        })
+        .try_reduce(&init, |a, b| Ok(merge(a, b)))?;
+    report(progress, stage, Some(1.0));
+    Ok(out)
+}
+
+fn tags_of(e: &Element) -> Tags {
+    match e {
+        Element::Node(n) => n.tags().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        Element::DenseNode(n) => n.tags().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        Element::Way(w) => w.tags().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        Element::Relation(r) => r.tags().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+    }
+}
+
+fn find_tag<'a>(mut it: impl Iterator<Item = (&'a str, &'a str)>, key: &str) -> Option<&'a str> {
+    it.find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+/// Tags that say nothing about what the object is.
+fn is_meta_key(k: &str) -> bool {
+    matches!(k, "created_by" | "source" | "note" | "fixme" | "FIXME" | "attribution" | "type")
+        || k.starts_with("source:")
+        || k.starts_with("note:")
+}
+
+fn meaningful(tags: &Tags) -> bool {
+    tags.keys().any(|k| !is_meta_key(k))
+}
+
+// ---------------------------------------------------------------------------
+// File index: boundaries to choose from, and every wikidata tag in the file.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileIndex {
+    pub path: String,
+    pub size: u64,
+    pub modified: u64,
+    pub boundaries: Vec<BoundaryInfo>,
+    /// Q-id -> elements carrying wikidata=Q-id anywhere in the file.
+    pub wikidata: HashMap<String, Vec<OsmRef>>,
+    /// Timestamp of the extract (osmosis_replication_timestamp), if present.
+    pub timestamp: Option<String>,
+}
+
+pub fn file_stamp(path: &Path) -> Result<(u64, u64)> {
+    let m = std::fs::metadata(path)?;
+    let modified = m
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok((m.len(), modified))
+}
+
+fn header_timestamp(path: &Path) -> Option<String> {
+    let mut reader = BlobReader::from_path(path).ok()?;
+    let blob = reader.next()?.ok()?;
+    if let Ok(BlobDecode::OsmHeader(h)) = blob.decode() {
+        let ts = h.osmosis_replication_timestamp()?;
+        let secs = ts;
+        return Some(format_unix(secs));
+    }
+    None
+}
+
+fn format_unix(secs: i64) -> String {
+    // Civil-from-days (Howard Hinnant), enough for a UTC date-time label.
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, (rem % 3600) / 60)
+}
+
+#[derive(Default)]
+struct IndexAcc {
+    boundaries: Vec<BoundaryInfo>,
+    wikidata: Vec<(String, OsmRef)>,
+}
+
+pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
+    let (size, modified) = file_stamp(path)?;
+    let acc = par_scan(
+        path,
+        progress,
+        "Indexing boundaries and wikidata tags",
+        IndexAcc::default,
+        |acc, e| {
+            let (r, wd) = match &e {
+                Element::Node(n) => (OsmRef::node(n.id()), find_tag(n.tags(), "wikidata")),
+                Element::DenseNode(n) => (OsmRef::node(n.id()), find_tag(n.tags(), "wikidata")),
+                Element::Way(w) => (OsmRef::way(w.id()), find_tag(w.tags(), "wikidata")),
+                Element::Relation(rel) => (OsmRef::relation(rel.id()), find_tag(rel.tags(), "wikidata")),
+            };
+            if let Some(v) = wd {
+                for q in v.split(';') {
+                    let q = q.trim();
+                    if q.starts_with('Q') {
+                        acc.wikidata.push((q.to_string(), r));
+                    }
+                }
+            }
+            if let Element::Relation(rel) = &e {
+                let boundary = find_tag(rel.tags(), "boundary");
+                let place = find_tag(rel.tags(), "place");
+                let ty = find_tag(rel.tags(), "type");
+                let is_area = matches!(ty, Some("boundary") | Some("multipolygon"));
+                if is_area && (boundary == Some("administrative") || place.is_some()) {
+                    if let Some(name) = find_tag(rel.tags(), "name") {
+                        acc.boundaries.push(BoundaryInfo {
+                            id: rel.id(),
+                            name: name.to_string(),
+                            admin_level: find_tag(rel.tags(), "admin_level").map(String::from),
+                            boundary: boundary.map(String::from),
+                            place: place.map(String::from),
+                            wikidata: wd.map(String::from),
+                            name_en: find_tag(rel.tags(), "name:en").map(String::from),
+                        });
+                    }
+                }
+            }
+        },
+        |mut a, b| {
+            a.boundaries.extend(b.boundaries);
+            a.wikidata.extend(b.wikidata);
+            a
+        },
+    )?;
+    let mut wikidata: HashMap<String, Vec<OsmRef>> = HashMap::new();
+    for (q, r) in acc.wikidata {
+        wikidata.entry(q).or_default().push(r);
+    }
+    let mut boundaries = acc.boundaries;
+    boundaries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    Ok(FileIndex {
+        path: path.display().to_string(),
+        size,
+        modified,
+        boundaries,
+        wikidata,
+        timestamp: header_timestamp(path),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Area boundary geometry.
+
+pub fn load_area(path: &Path, relation_id: i64, progress: ProgressFn) -> Result<Area> {
+    type Rel = Option<(Tags, Vec<(i64, String)>)>;
+    let rel: Rel = par_scan(
+        path,
+        progress,
+        "Reading the boundary relation",
+        || None,
+        |acc: &mut Rel, e| {
+            if let Element::Relation(r) = &e {
+                if r.id() == relation_id {
+                    let members = r
+                        .members()
+                        .filter(|m| m.member_type == RelMemberType::Way)
+                        .map(|m| (m.member_id, m.role().unwrap_or("").to_string()))
+                        .collect();
+                    *acc = Some((tags_of(&e), members));
+                }
+            }
+        },
+        |a, b| a.or(b),
+    )?;
+    let Some((tags, members)) = rel else { bail!("relation {relation_id} is not in the file") };
+    let way_ids: HashSet<i64> = members.iter().map(|m| m.0).collect();
+
+    let ways: HashMap<i64, Vec<i64>> = par_scan(
+        path,
+        progress,
+        "Reading boundary ways",
+        HashMap::new,
+        |acc: &mut HashMap<i64, Vec<i64>>, e| {
+            if let Element::Way(w) = &e {
+                if way_ids.contains(&w.id()) {
+                    acc.insert(w.id(), w.refs().collect());
+                }
+            }
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    )?;
+    let node_ids: HashSet<i64> = ways.values().flatten().copied().collect();
+    let nodes = read_node_coords(path, progress, "Reading boundary nodes", |id, _| node_ids.contains(&id))?;
+
+    let mut outer_parts = Vec::new();
+    let mut inner_parts = Vec::new();
+    for (wid, role) in &members {
+        let Some(refs) = ways.get(wid) else { continue };
+        let part: Vec<(i64, Coord)> = refs.iter().filter_map(|n| nodes.get(n).map(|c| (*n, *c))).collect();
+        if role == "inner" {
+            inner_parts.push(part);
+        } else if role == "outer" || role.is_empty() {
+            outer_parts.push(part);
+        }
+    }
+    let (outers, open) = geom::assemble_rings(outer_parts);
+    let (inners, _) = geom::assemble_rings(inner_parts);
+    if outers.is_empty() {
+        bail!(
+            "relation {relation_id} has no closed outer ring in this extract ({} open pieces); \
+             the extract may cut through the boundary",
+            open.len()
+        );
+    }
+    let bbox = geom::bbox_of(outers.iter().flatten());
+    Ok(Area {
+        relation_id,
+        name: tags.get("name").cloned().unwrap_or_default(),
+        tags,
+        outers,
+        inners,
+        bbox,
+    })
+}
+
+fn read_node_coords(
+    path: &Path,
+    progress: ProgressFn,
+    stage: &str,
+    keep: impl Fn(i64, Coord) -> bool + Sync + Send,
+) -> Result<HashMap<i64, Coord>> {
+    par_scan(
+        path,
+        progress,
+        stage,
+        HashMap::new,
+        |acc: &mut HashMap<i64, Coord>, e| {
+            let (id, c) = match &e {
+                Element::Node(n) => (n.id(), [n.lon(), n.lat()]),
+                Element::DenseNode(n) => (n.id(), [n.lon(), n.lat()]),
+                _ => return,
+            };
+            if keep(id, c) {
+                acc.insert(id, c);
+            }
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Features inside the area.
+
+struct RelInfo {
+    tags: Tags,
+    ways: Vec<(i64, String)>,
+    nodes: Vec<i64>,
+}
+
+#[derive(Default)]
+struct NodeAcc {
+    coords: HashMap<i64, Coord>,
+    tagged: Vec<(i64, Coord, Tags)>,
+}
+
+#[derive(Default)]
+struct WayAcc {
+    features: Vec<Feature>,
+    members: HashMap<i64, Vec<(i64, Coord)>>,
+}
+
+/// Every meaningfully tagged node, way and relation that touches the area.
+pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Result<Vec<Feature>> {
+    let bbox = area.bbox.buffered(500.0);
+
+    let rels: Vec<(i64, RelInfo)> = par_scan(
+        path,
+        progress,
+        "Reading relations",
+        Vec::new,
+        |acc: &mut Vec<(i64, RelInfo)>, e| {
+            if let Element::Relation(r) = &e {
+                let tags = tags_of(&e);
+                if !meaningful(&tags) {
+                    return;
+                }
+                // Public transport routes are huge and never what a Wikidata item means.
+                if tags.get("type").map(|s| s.as_str()) == Some("route")
+                    && matches!(
+                        tags.get("route").map(|s| s.as_str()),
+                        Some("bus" | "trolleybus" | "tram" | "train" | "subway" | "light_rail" | "share_taxi" | "minibus")
+                    )
+                {
+                    return;
+                }
+                let mut ways = Vec::new();
+                let mut nodes = Vec::new();
+                for m in r.members() {
+                    match m.member_type {
+                        RelMemberType::Way => ways.push((m.member_id, m.role().unwrap_or("").to_string())),
+                        RelMemberType::Node => nodes.push(m.member_id),
+                        RelMemberType::Relation => {}
+                    }
+                }
+                acc.push((r.id(), RelInfo { tags, ways, nodes }));
+            }
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    )?;
+    let member_ways: HashSet<i64> = rels.iter().flat_map(|(_, r)| r.ways.iter().map(|w| w.0)).collect();
+
+    let nodes: NodeAcc = par_scan(
+        path,
+        progress,
+        "Reading nodes",
+        NodeAcc::default,
+        |acc: &mut NodeAcc, e| {
+            let (id, c, has_tags) = match &e {
+                Element::Node(n) => (n.id(), [n.lon(), n.lat()], n.tags().next().is_some()),
+                Element::DenseNode(n) => (n.id(), [n.lon(), n.lat()], n.tags().next().is_some()),
+                _ => return,
+            };
+            if !bbox.contains(c) {
+                return;
+            }
+            acc.coords.insert(id, c);
+            if has_tags {
+                let t = tags_of(&e);
+                if meaningful(&t) {
+                    acc.tagged.push((id, c, t));
+                }
+            }
+        },
+        |mut a, b| {
+            a.coords.extend(b.coords);
+            a.tagged.extend(b.tagged);
+            a
+        },
+    )?;
+    let coords = &nodes.coords;
+
+    let ways: WayAcc = par_scan(
+        path,
+        progress,
+        "Reading ways",
+        WayAcc::default,
+        |acc: &mut WayAcc, e| {
+            let Element::Way(w) = &e else { return };
+            let refs: Vec<i64> = w.refs().collect();
+            if !refs.iter().any(|r| coords.contains_key(r)) {
+                return;
+            }
+            let pts: Vec<(i64, Coord)> = refs.iter().filter_map(|r| coords.get(r).map(|c| (*r, *c))).collect();
+            if member_ways.contains(&w.id()) {
+                acc.members.insert(w.id(), pts.clone());
+            }
+            let tags = tags_of(&e);
+            if !meaningful(&tags) || pts.len() < 2 {
+                return;
+            }
+            let line: Vec<Coord> = pts.iter().map(|p| p.1).collect();
+            let closed = refs.len() >= 4 && refs.first() == refs.last() && pts.len() == refs.len();
+            let linear = tags.contains_key("highway") || tags.contains_key("barrier") || tags.contains_key("railway");
+            let area_yes = tags.get("area").map(|s| s.as_str()) == Some("yes");
+            let g = if closed && (!linear || area_yes) { Geometry::Polygon(vec![line]) } else { Geometry::Line(line) };
+            acc.features.push(make_feature(OsmRef::way(w.id()), tags, g, Some((refs[0], *refs.last().unwrap()))));
+        },
+        |mut a, b| {
+            a.features.extend(b.features);
+            a.members.extend(b.members);
+            a
+        },
+    )?;
+
+    report(progress, "Assembling relations", None);
+    let mut features: Vec<Feature> = nodes
+        .tagged
+        .into_iter()
+        .map(|(id, c, tags)| make_feature(OsmRef::node(id), tags, Geometry::Point(c), None))
+        .collect();
+    features.extend(ways.features);
+
+    for (id, r) in rels {
+        let parts: Vec<Vec<(i64, Coord)>> = r.ways.iter().filter_map(|(w, _)| ways.members.get(w).cloned()).collect();
+        let pts: Vec<Coord> = r.nodes.iter().filter_map(|n| coords.get(n).copied()).collect();
+        if parts.is_empty() && pts.is_empty() {
+            continue;
+        }
+        let is_mp = matches!(r.tags.get("type").map(|s| s.as_str()), Some("multipolygon" | "boundary"));
+        let g = if is_mp {
+            let outer: Vec<Vec<(i64, Coord)>> = r
+                .ways
+                .iter()
+                .filter(|(_, role)| role != "inner")
+                .filter_map(|(w, _)| ways.members.get(w).cloned())
+                .collect();
+            let (rings, open) = geom::assemble_rings(outer);
+            if !rings.is_empty() && open.is_empty() {
+                Geometry::Polygon(rings)
+            } else {
+                Geometry::Lines(parts.iter().map(|p| p.iter().map(|c| c.1).collect()).collect())
+            }
+        } else if !parts.is_empty() {
+            Geometry::Lines(parts.iter().map(|p| p.iter().map(|c| c.1).collect()).collect())
+        } else if pts.len() == 1 {
+            Geometry::Point(pts[0])
+        } else {
+            Geometry::Lines(vec![pts])
+        };
+        features.push(make_feature(OsmRef::relation(id), r.tags, g, None));
+    }
+
+    report(progress, "Clipping to the boundary", None);
+    features.retain(|f| touches_area(f, area));
+    Ok(features)
+}
+
+fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)>) -> Feature {
+    let bbox = match &geom {
+        Geometry::Point(c) => geom::bbox_of([c]),
+        Geometry::Line(l) => geom::bbox_of(l.iter()),
+        Geometry::Polygon(rs) | Geometry::Lines(rs) => geom::bbox_of(rs.iter().flatten()),
+    };
+    let center = geom::center_of(&geom);
+    Feature { osm, tags, center, bbox, geom, ends }
+}
+
+fn touches_area(f: &Feature, area: &Area) -> bool {
+    let inside = |c: Coord| geom::polygon_contains(&area.outers, &area.inners, c);
+    if inside(f.center) {
+        return true;
+    }
+    let check = |cs: &[Coord]| {
+        let step = (cs.len() / 50).max(1);
+        cs.iter().step_by(step).any(|c| inside(*c))
+    };
+    match &f.geom {
+        Geometry::Point(c) => inside(*c),
+        Geometry::Line(l) => check(l),
+        Geometry::Polygon(rs) | Geometry::Lines(rs) => rs.iter().any(|r| check(r)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats_unix_time() {
+        assert_eq!(super::format_unix(0), "1970-01-01 00:00 UTC");
+        assert_eq!(super::format_unix(1_762_617_600), "2025-11-08 16:00 UTC");
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "matcher-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "owm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+matcher-core = { path = "../core" }
+serde_json = "1"

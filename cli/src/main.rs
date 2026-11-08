@@ -1,0 +1,130 @@
+//! Command-line front end over the same core the app uses.
+//!
+//!   owm boundaries <file.pbf> [name filter]
+//!   owm match <file.pbf> <relation id> [--lang hu] [--json out.json]
+//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N]
+
+use anyhow::{bail, Context, Result};
+use matcher_core::matching::ItemStatus;
+use matcher_core::model::Progress;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn cache_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Library/Caches/com.basilical.osmwikidatamatcher")
+}
+
+fn progress(p: Progress) {
+    match p.fraction {
+        Some(f) if f > 0.0 && f < 1.0 => {}
+        Some(f) => eprintln!("  {} {:.0}%", p.stage, f * 100.0),
+        None => eprintln!("  {}", p.stage),
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    let t0 = Instant::now();
+    match cmd {
+        "boundaries" => {
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
+            let filter = args.get(2).map(|s| matcher_core::text::normalize(s));
+            for b in &ix.boundaries {
+                if let Some(f) = &filter {
+                    if !matcher_core::text::normalize(&b.name).contains(f.as_str()) {
+                        continue;
+                    }
+                }
+                println!(
+                    "r{}\t{}\tadmin_level={}\t{}",
+                    b.id,
+                    b.name,
+                    b.admin_level.as_deref().unwrap_or("-"),
+                    b.wikidata.as_deref().unwrap_or("-")
+                );
+            }
+            eprintln!(
+                "{} boundaries, {} wikidata tags in file, extract {}",
+                ix.boundaries.len(),
+                ix.wikidata.len(),
+                ix.timestamp.as_deref().unwrap_or("?")
+            );
+        }
+        "match" | "export" => {
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
+            let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
+            let opts = matcher_core::AnalyzeOptions { relation_id: rel, primary_lang: flag(&args, "--lang") };
+            let s = matcher_core::analyze(pbf, &ix, &cache_dir(), &opts, &progress)?;
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for it in &s.items {
+                *counts.entry(format!("{:?}", it.status)).or_default() += 1;
+            }
+            eprintln!(
+                "{}: {} OSM features, {} Wikidata items, language {}: {:?} ({:.1}s)",
+                s.area.name,
+                s.feature_count,
+                s.items.len(),
+                s.primary_lang,
+                counts,
+                t0.elapsed().as_secs_f32()
+            );
+            if let Some(out) = flag(&args, "--json") {
+                std::fs::write(&out, serde_json::to_vec_pretty(&s)?)?;
+            }
+            if cmd == "match" {
+                for it in &s.items {
+                    let best = it.candidates.first();
+                    println!(
+                        "{}\t{:?}\t{}\t{}\t{}\t{}",
+                        it.item.qid,
+                        it.status,
+                        it.item.label.as_deref().unwrap_or("?"),
+                        it.class_labels.join(", "),
+                        best.map(|c| format!("{} {:.2}", c.primary, c.score)).unwrap_or_default(),
+                        best.and_then(|c| s.features.get(&c.primary))
+                            .and_then(|f| f.name())
+                            .unwrap_or("")
+                    );
+                }
+            } else {
+                let out = PathBuf::from(args.get(3).context("missing output path")?);
+                let min: f64 = flag(&args, "--min-score").map(|s| s.parse()).transpose()?.unwrap_or(0.85);
+                let limit: usize = flag(&args, "--limit").map(|s| s.parse()).transpose()?.unwrap_or(usize::MAX);
+                let edits: Vec<_> = s
+                    .items
+                    .iter()
+                    .filter(|i| i.status == ItemStatus::Suggested && i.candidates[0].score >= min)
+                    .take(limit)
+                    .map(|i| matcher_core::export::Edit {
+                        qid: i.item.qid.clone(),
+                        members: i.candidates[0].members.clone(),
+                        tags: i.proposed.iter().filter(|p| p.default_on).map(|p| (p.key.clone(), p.value.clone())).collect(),
+                    })
+                    .collect();
+                if edits.is_empty() {
+                    bail!("no suggestion reaches score {min}");
+                }
+                let r = matcher_core::export::export_josm(&edits, &out, &s.area.name, &progress)?;
+                eprintln!("wrote {} modified elements to {}", r.modified, r.path);
+                for k in &r.kept {
+                    eprintln!("  kept: {} {} {}", k.qid, k.osm, k.reason);
+                }
+                for k in &r.skipped {
+                    eprintln!("  skipped: {} {} {}", k.qid, k.osm, k.reason);
+                }
+                eprintln!("changeset comment: {}", r.changeset_comment);
+            }
+        }
+        _ => bail!("usage: owm boundaries <pbf> [filter] | owm match <pbf> <relation> | owm export <pbf> <relation> <out.osm>"),
+    }
+    Ok(())
+}

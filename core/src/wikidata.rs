@@ -1,0 +1,488 @@
+//! Wikidata candidates via SPARQL: QLever first (fast, no timeouts on geo
+//! filters), the official query service as a fallback.
+
+use crate::geom;
+use crate::model::*;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+pub const USER_AGENT: &str = concat!(
+    "BasilicalOsmWikidataMatcher/",
+    env!("CARGO_PKG_VERSION"),
+    " (desktop tool matching OSM objects to Wikidata items)"
+);
+
+const PREFIXES: &str = "PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX schema: <http://schema.org/>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+";
+
+const ENTITY: &str = "http://www.wikidata.org/entity/";
+
+/// Classes whose instances are never a mappable thing on the ground.
+pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
+    ("Q5", "human"),
+    ("Q1190554", "occurrence"),
+    ("Q4167836", "Wikimedia category"),
+    ("Q13406463", "Wikimedia list article"),
+    ("Q17442446", "Wikimedia internal item"),
+    ("Q3305213", "painting"),
+    ("Q16521", "taxon"),
+    ("Q7725634", "literary work"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Endpoint {
+    QLever,
+    Wdqs,
+}
+
+impl Endpoint {
+    fn url(self) -> &'static str {
+        match self {
+            Endpoint::QLever => "https://qlever.dev/api/wikidata",
+            Endpoint::Wdqs => "https://query.wikidata.org/sparql",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Value {
+    pub value: String,
+    pub lang: Option<String>,
+}
+
+type Row = HashMap<String, Value>;
+
+pub struct Sparql {
+    client: reqwest::blocking::Client,
+    cache_dir: Option<PathBuf>,
+    /// Cached responses younger than this are reused.
+    pub max_age: Duration,
+}
+
+impl Sparql {
+    pub fn new(cache_dir: Option<PathBuf>) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(180))
+            .build()?;
+        Ok(Sparql { client, cache_dir, max_age: Duration::from_secs(24 * 3600) })
+    }
+
+    fn cache_path(&self, ep: Endpoint, q: &str) -> Option<PathBuf> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (ep.url(), q).hash(&mut h);
+        self.cache_dir.as_ref().map(|d| d.join("sparql").join(format!("{:016x}.json", h.finish())))
+    }
+
+    pub fn query(&self, ep: Endpoint, body: &str) -> Result<Vec<Row>> {
+        let q = format!("{PREFIXES}{body}");
+        let cache = self.cache_path(ep, &q);
+        let text = match cache.as_ref().and_then(|p| read_fresh(p, self.max_age)) {
+            Some(t) => t,
+            None => {
+                let mut attempt = 0;
+                let text = loop {
+                    attempt += 1;
+                    let resp = self
+                        .client
+                        .post(ep.url())
+                        .header("Accept", "application/sparql-results+json")
+                        .form(&[("query", q.as_str())])
+                        .send()
+                        .with_context(|| format!("contacting {}", ep.url()))?;
+                    let status = resp.status();
+                    let text = resp.text()?;
+                    if status.is_success() {
+                        break text;
+                    }
+                    // Both services answer 429/503 when busy; one retry after a pause.
+                    if attempt < 2 && matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+                        std::thread::sleep(Duration::from_secs(5));
+                        continue;
+                    }
+                    bail!("{} answered {status}: {}", ep.url(), text.chars().take(400).collect::<String>());
+                };
+                if let Some(p) = &cache {
+                    let _ = std::fs::create_dir_all(p.parent().unwrap());
+                    let _ = std::fs::write(p, &text);
+                }
+                text
+            }
+        };
+        parse_results(&text)
+    }
+}
+
+fn read_fresh(p: &PathBuf, max_age: Duration) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    let age = SystemTime::now().duration_since(m.modified().ok()?).ok()?;
+    if age > max_age {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
+fn parse_results(text: &str) -> Result<Vec<Row>> {
+    #[derive(Deserialize)]
+    struct Resp {
+        results: Results,
+    }
+    #[derive(Deserialize)]
+    struct Results {
+        bindings: Vec<HashMap<String, Binding>>,
+    }
+    #[derive(Deserialize)]
+    struct Binding {
+        value: String,
+        #[serde(rename = "xml:lang")]
+        lang: Option<String>,
+    }
+    let r: Resp = serde_json::from_str(text).map_err(|e| {
+        anyhow!("unexpected SPARQL response ({e}): {}", text.chars().take(300).collect::<String>())
+    })?;
+    Ok(r.results
+        .bindings
+        .into_iter()
+        .map(|b| b.into_iter().map(|(k, v)| (k, Value { value: v.value, lang: v.lang })).collect())
+        .collect())
+}
+
+fn qid(v: &Value) -> Option<String> {
+    v.value.strip_prefix(ENTITY).filter(|s| s.starts_with('Q')).map(String::from)
+}
+
+/// Parses "Point(lon lat)"; rejects coordinates on other globes.
+pub fn parse_point(wkt: &str) -> Option<Coord> {
+    let s = wkt.trim();
+    if s.starts_with('<') && !s.starts_with("<http://www.wikidata.org/entity/Q2>") {
+        return None;
+    }
+    let s = &s[s.find('(')? + 1..s.rfind(')')?];
+    let mut it = s.split_whitespace();
+    let lon: f64 = it.next()?.parse().ok()?;
+    let lat: f64 = it.next()?.parse().ok()?;
+    Some([lon, lat])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WdItem {
+    pub qid: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    /// Labels and aliases in the languages of interest, for name matching.
+    pub names: Vec<String>,
+    pub coords: Vec<Coord>,
+    pub classes: Vec<String>,
+    /// Wikipedia language code (subdomain) -> article title.
+    pub sitelinks: BTreeMap<String, String>,
+    pub commons_category: Option<String>,
+    pub image: Option<String>,
+    /// OSM elements Wikidata itself points at (P402, P10689, P11693).
+    pub osm_ids: Vec<OsmRef>,
+    pub heritage: bool,
+    pub demolished: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WdClass {
+    pub qid: String,
+    pub label: Option<String>,
+    /// OSM tags from P1282 along the subclass chain, as "key=value" or "key".
+    pub tags: Vec<String>,
+    /// Name of the excluded root class this is a subclass of.
+    pub excluded: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WdData {
+    pub items: Vec<WdItem>,
+    pub classes: HashMap<String, WdClass>,
+    pub endpoint: Endpoint,
+}
+
+fn values(ids: &[String]) -> String {
+    ids.iter().map(|q| format!("wd:{q}")).collect::<Vec<_>>().join(" ")
+}
+
+fn lang_list(langs: &[String]) -> String {
+    langs.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(",")
+}
+
+/// The Wikimedia language codes of the official languages of the item's country.
+pub fn country_languages(sparql: &Sparql, settlement_qid: &str) -> Result<Vec<String>> {
+    let body = format!(
+        "SELECT DISTINCT ?code WHERE {{ wd:{settlement_qid} wdt:P17 ?c . ?c wdt:P37 ?l . ?l wdt:P424 ?code }}"
+    );
+    let rows = sparql.query(Endpoint::QLever, &body).or_else(|_| sparql.query(Endpoint::Wdqs, &body))?;
+    Ok(rows.iter().filter_map(|r| r.get("code").map(|v| v.value.clone())).collect())
+}
+
+pub fn fetch(sparql: &Sparql, area: &Area, langs: &[String], progress: ProgressFn) -> Result<WdData> {
+    match fetch_from(sparql, Endpoint::QLever, area, langs, progress) {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            report(progress, &format!("QLever failed ({e}); trying query.wikidata.org"), None);
+            fetch_from(sparql, Endpoint::Wdqs, area, langs, progress)
+        }
+    }
+}
+
+fn fetch_from(sparql: &Sparql, ep: Endpoint, area: &Area, langs: &[String], progress: ProgressFn) -> Result<WdData> {
+    let b = area.bbox;
+    report(progress, "Finding Wikidata items in the area", None);
+    let body = match ep {
+        Endpoint::QLever => format!(
+            "SELECT ?item ?loc WHERE {{ ?item wdt:P625 ?loc . \
+             FILTER(geof:latitude(?loc) >= {} && geof:latitude(?loc) <= {} && \
+             geof:longitude(?loc) >= {} && geof:longitude(?loc) <= {}) }}",
+            b.min_lat, b.max_lat, b.min_lon, b.max_lon
+        ),
+        Endpoint::Wdqs => format!(
+            "SELECT ?item ?loc WHERE {{ SERVICE wikibase:box {{ ?item wdt:P625 ?loc . \
+             bd:serviceParam wikibase:cornerSouthWest \"Point({} {})\"^^geo:wktLiteral . \
+             bd:serviceParam wikibase:cornerNorthEast \"Point({} {})\"^^geo:wktLiteral . }} }}",
+            b.min_lon, b.min_lat, b.max_lon, b.max_lat
+        ),
+    };
+    let mut items: BTreeMap<String, WdItem> = BTreeMap::new();
+    for row in sparql.query(ep, &body)? {
+        let (Some(q), Some(loc)) = (row.get("item").and_then(qid), row.get("loc")) else { continue };
+        let Some(c) = parse_point(&loc.value) else { continue };
+        if !geom::polygon_contains(&area.outers, &area.inners, c) {
+            continue;
+        }
+        let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, ..Default::default() });
+        if !it.coords.contains(&c) {
+            it.coords.push(c);
+        }
+    }
+    let ids: Vec<String> = items.keys().cloned().collect();
+    // The official service times out on big VALUES blocks; QLever does not.
+    let (item_chunk, class_chunk) = match ep {
+        Endpoint::QLever => (400, 300),
+        Endpoint::Wdqs => (100, 25),
+    };
+    let chunks: Vec<&[String]> = ids.chunks(item_chunk).collect();
+    let ll = lang_list(langs);
+
+    for (i, chunk) in chunks.iter().enumerate() {
+        report(progress, "Fetching item details", Some(i as f32 / chunks.len() as f32));
+        let v = values(chunk);
+
+        // One query per kind: a UNION of the three is ten times slower on QLever.
+        let mut labels: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut descs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (kind, pred) in [("label", "rdfs:label"), ("alias", "skos:altLabel"), ("desc", "schema:description")] {
+            let rows = sparql.query(
+                ep,
+                &format!(
+                    "SELECT ?item ?l WHERE {{ VALUES ?item {{ {v} }} ?item {pred} ?l . \
+                     FILTER(LANG(?l) IN ({ll},\"mul\")) }}"
+                ),
+            )?;
+            for r in rows {
+                let (Some(q), Some(l)) = (r.get("item").and_then(qid), r.get("l")) else { continue };
+                let lang = l.lang.clone().unwrap_or_default();
+                let Some(it) = items.get_mut(&q) else { continue };
+                match kind {
+                    "desc" => descs.entry(q).or_default().push((lang, l.value.clone())),
+                    "label" => {
+                        labels.entry(q).or_default().push((lang, l.value.clone()));
+                        push_unique(&mut it.names, &l.value);
+                    }
+                    _ => push_unique(&mut it.names, &l.value),
+                }
+            }
+        }
+        // Bot-made items (GeoNames hills and streams) often have labels only in sv/ceb/nl.
+        let unlabelled: Vec<String> = chunk.iter().filter(|q| !labels.contains_key(*q)).cloned().collect();
+        if !unlabelled.is_empty() {
+            let rows = sparql.query(
+                ep,
+                &format!("SELECT ?item ?l WHERE {{ VALUES ?item {{ {} }} ?item rdfs:label ?l }}", values(&unlabelled)),
+            )?;
+            for r in rows {
+                let (Some(q), Some(l)) = (r.get("item").and_then(qid), r.get("l")) else { continue };
+                let lang = l.lang.clone().unwrap_or_default();
+                if let Some(it) = items.get_mut(&q) {
+                    push_unique(&mut it.names, &l.value);
+                    labels.entry(q).or_default().push((lang, l.value.clone()));
+                }
+            }
+        }
+        for (q, ls) in labels {
+            items.get_mut(&q).unwrap().label = pick_lang(&ls, langs);
+        }
+        for (q, ds) in descs {
+            items.get_mut(&q).unwrap().description = pick_lang(&ds, langs);
+        }
+
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT ?item ?w ?t WHERE {{ VALUES ?item {{ {v} }} \
+                 ?a schema:about ?item ; schema:isPartOf ?w ; schema:name ?t . \
+                 FILTER(CONTAINS(STR(?w), \".wikipedia.org/\")) }}"
+            ),
+        )?;
+        for r in rows {
+            let (Some(q), Some(w), Some(t)) = (r.get("item").and_then(qid), r.get("w"), r.get("t")) else { continue };
+            let host = w.value.trim_start_matches("https://").trim_start_matches("http://");
+            let code = host.split(".wikipedia.org").next().unwrap_or("").to_string();
+            if let Some(it) = items.get_mut(&q) {
+                it.sitelinks.insert(code, t.value.clone());
+            }
+        }
+
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT ?item ?p ?v WHERE {{ VALUES ?item {{ {v} }} \
+                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 }} \
+                 ?item ?p ?v }}"
+            ),
+        )?;
+        for r in rows {
+            let (Some(q), Some(p), Some(val)) = (r.get("item").and_then(qid), r.get("p"), r.get("v")) else { continue };
+            let Some(it) = items.get_mut(&q) else { continue };
+            let p = p.value.rsplit('/').next().unwrap_or("");
+            match p {
+                "P31" => {
+                    if let Some(c) = qid(val) {
+                        push_unique(&mut it.classes, &c);
+                    }
+                }
+                "P373" => it.commons_category = Some(val.value.clone()),
+                "P18" => {
+                    if it.image.is_none() {
+                        it.image = commons_file_name(&val.value);
+                    }
+                }
+                "P402" | "P10689" | "P11693" => {
+                    if let Ok(id) = val.value.trim().parse::<i64>() {
+                        it.osm_ids.push(match p {
+                            "P402" => OsmRef::relation(id),
+                            "P10689" => OsmRef::way(id),
+                            _ => OsmRef::node(id),
+                        });
+                    }
+                }
+                "P1435" => it.heritage = true,
+                "P576" => it.demolished = true,
+                _ => {}
+            }
+        }
+    }
+
+    report(progress, "Fetching class information", None);
+    let class_ids: Vec<String> = items
+        .values()
+        .flat_map(|i| i.classes.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut classes: HashMap<String, WdClass> =
+        class_ids.iter().map(|q| (q.clone(), WdClass { qid: q.clone(), ..Default::default() })).collect();
+    let excluded_values = EXCLUDED_ROOTS.iter().map(|(q, _)| format!("wd:{q}")).collect::<Vec<_>>().join(" ");
+    for chunk in class_ids.chunks(class_chunk) {
+        let v = values(chunk);
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT ?c ?l WHERE {{ VALUES ?c {{ {v} }} ?c rdfs:label ?l . FILTER(LANG(?l) IN ({ll},\"mul\")) }}"
+            ),
+        )?;
+        let mut labels: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for r in rows {
+            if let (Some(c), Some(l)) = (r.get("c").and_then(qid), r.get("l")) {
+                labels.entry(c).or_default().push((l.lang.clone().unwrap_or_default(), l.value.clone()));
+            }
+        }
+        // Class names read best in English for most mappers; fall back to the local language.
+        let en_first: Vec<String> = std::iter::once("en".to_string()).chain(langs.iter().cloned()).collect();
+        for (c, ls) in labels {
+            classes.get_mut(&c).unwrap().label = pick_lang(&ls, &en_first);
+        }
+        let rows = sparql.query(
+            ep,
+            &format!("SELECT DISTINCT ?c ?tag WHERE {{ VALUES ?c {{ {v} }} ?c wdt:P279* ?s . ?s wdt:P1282 ?tag }}"),
+        )?;
+        for r in rows {
+            if let (Some(c), Some(t)) = (r.get("c").and_then(qid), r.get("tag")) {
+                let t = t.value.trim_start_matches("Tag:").trim_start_matches("Key:").to_string();
+                let cl = classes.get_mut(&c).unwrap();
+                push_unique(&mut cl.tags, &t);
+            }
+        }
+        let rows = sparql.query(
+            ep,
+            &format!("SELECT DISTINCT ?c ?ex WHERE {{ VALUES ?c {{ {v} }} VALUES ?ex {{ {excluded_values} }} ?c wdt:P279* ?ex }}"),
+        )?;
+        for r in rows {
+            if let (Some(c), Some(ex)) = (r.get("c").and_then(qid), r.get("ex").and_then(qid)) {
+                let name = EXCLUDED_ROOTS.iter().find(|(q, _)| *q == ex).map(|(_, n)| n.to_string());
+                classes.get_mut(&c).unwrap().excluded = name;
+            }
+        }
+    }
+
+    Ok(WdData { items: items.into_values().collect(), classes, endpoint: ep })
+}
+
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+fn pick_lang(options: &[(String, String)], langs: &[String]) -> Option<String> {
+    for l in langs.iter().map(|s| s.as_str()).chain(["mul"]) {
+        if let Some((_, v)) = options.iter().find(|(ol, _)| ol == l) {
+            return Some(v.clone());
+        }
+    }
+    options.first().map(|(_, v)| v.clone())
+}
+
+/// "http://commons.wikimedia.org/wiki/Special:FilePath/A%20b.jpg" -> "A b.jpg"
+fn commons_file_name(url: &str) -> Option<String> {
+    let name = url.rsplit("Special:FilePath/").next()?;
+    let name = urlencoding::decode(name).ok()?.replace('_', " ");
+    if name.is_empty() || name.contains("://") {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_points() {
+        assert_eq!(parse_point("POINT(16.590349 47.689924)"), Some([16.590349, 47.689924]));
+        assert_eq!(parse_point("Point(1 2)"), Some([1.0, 2.0]));
+        assert_eq!(parse_point("<http://www.wikidata.org/entity/Q405> Point(1 2)"), None);
+    }
+
+    #[test]
+    fn commons_names() {
+        assert_eq!(
+            commons_file_name("http://commons.wikimedia.org/wiki/Special:FilePath/Sopron%20T%C5%B1zorony.jpg").as_deref(),
+            Some("Sopron Tűzorony.jpg")
+        );
+    }
+}
