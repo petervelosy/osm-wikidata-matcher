@@ -1,0 +1,140 @@
+// Mirrors the serde output of matcher-core.
+
+export type Coord = [number, number];
+export type OsmRef = string; // "n123", "w45", "r6"
+
+export interface BBox {
+  min_lon: number;
+  min_lat: number;
+  max_lon: number;
+  max_lat: number;
+}
+
+export interface BoundaryInfo {
+  id: number;
+  name: string;
+  admin_level: string | null;
+  boundary: string | null;
+  place: string | null;
+  wikidata: string | null;
+  name_en: string | null;
+}
+
+export interface OpenedFile {
+  path: string;
+  boundaries: BoundaryInfo[];
+  timestamp: string | null;
+  linked_items: number;
+}
+
+export type Geometry =
+  | { type: "point"; coords: Coord }
+  | { type: "line"; coords: Coord[] }
+  | { type: "polygon"; coords: Coord[][] }
+  | { type: "lines"; coords: Coord[][] };
+
+export interface Feature {
+  osm: OsmRef;
+  tags: Record<string, string>;
+  center: Coord;
+  bbox: BBox;
+  geom: Geometry;
+}
+
+export interface WdItem {
+  qid: string;
+  label: string | null;
+  description: string | null;
+  names: string[];
+  coords: Coord[];
+  classes: string[];
+  sitelinks: Record<string, string>;
+  commons_category: string | null;
+  image: string | null;
+  osm_ids: OsmRef[];
+  heritage: boolean;
+  demolished: boolean;
+}
+
+export interface Candidate {
+  primary: OsmRef;
+  members: OsmRef[];
+  score: number;
+  distance_m: number;
+  name_score: number;
+  matched_name: string | null;
+  type_score: number;
+  reasons: string[];
+}
+
+export interface ProposedTag {
+  key: string;
+  value: string;
+  alternatives: string[];
+  default_on: boolean;
+}
+
+export type ItemStatus = "linked" | "suggested" | "ambiguous" | "no_candidate" | "excluded" | "demolished";
+
+export interface MatchItem {
+  item: WdItem;
+  class_labels: string[];
+  status: ItemStatus;
+  excluded_because: string | null;
+  linked: OsmRef[];
+  candidates: Candidate[];
+  proposed: ProposedTag[];
+}
+
+export interface Area {
+  relation_id: number;
+  name: string;
+  tags: Record<string, string>;
+  outers: Coord[][];
+  inners: Coord[][];
+  bbox: BBox;
+}
+
+export interface Session {
+  area: Area;
+  primary_lang: string;
+  items: MatchItem[];
+  features: Record<OsmRef, Feature>;
+  feature_count: number;
+  extract_timestamp: string | null;
+}
+
+export type DecisionKind = "accepted" | "rejected" | "exported";
+
+export interface Decision {
+  kind: DecisionKind;
+  members: OsmRef[];
+  tags: Record<string, string>;
+  at: number;
+}
+
+export interface StartInfo {
+  last_pbf: string | null;
+  last_relation: number | null;
+  decisions: Record<string, Decision>;
+  autorun: boolean;
+}
+
+export interface Skipped {
+  qid: string;
+  osm: OsmRef;
+  reason: string;
+}
+
+export interface ExportReport {
+  path: string;
+  modified: number;
+  kept: Skipped[];
+  skipped: Skipped[];
+  changeset_comment: string;
+}
+
+export interface Progress {
+  stage: string;
+  fraction: number | null;
+}

@@ -1,22 +1,867 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import maplibregl, { GeoJSONSource, LngLatBounds } from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
+import type * as GeoJSON from "geojson";
+import "./styles.css";
+import type {
+  BoundaryInfo,
+  Candidate,
+  Decision,
+  ExportReport,
+  Feature,
+  MatchItem,
+  OpenedFile,
+  Progress,
+  Session,
+  StartInfo,
+} from "./types";
 
-let greetInputEl: HTMLInputElement | null;
-let greetMsgEl: HTMLElement | null;
+// ---------------------------------------------------------------------------
+// State
 
-async function greet() {
-  if (greetMsgEl && greetInputEl) {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    greetMsgEl.textContent = await invoke("greet", {
-      name: greetInputEl.value,
-    });
+type ViewState = "suggested" | "ambiguous" | "no_candidate" | "linked" | "accepted" | "rejected" | "other";
+
+const TABS: { id: string; label: string; states: ViewState[] }[] = [
+  { id: "review", label: "To review", states: ["suggested", "ambiguous"] },
+  { id: "suggested", label: "Suggested", states: ["suggested"] },
+  { id: "ambiguous", label: "Unsure", states: ["ambiguous"] },
+  { id: "accepted", label: "Accepted", states: ["accepted"] },
+  { id: "rejected", label: "Rejected", states: ["rejected"] },
+  { id: "no_candidate", label: "No match", states: ["no_candidate"] },
+  { id: "linked", label: "Linked", states: ["linked"] },
+  { id: "other", label: "Other", states: ["other"] },
+  { id: "all", label: "All", states: ["suggested", "ambiguous", "no_candidate", "linked", "accepted", "rejected", "other"] },
+];
+
+const state = {
+  file: null as OpenedFile | null,
+  boundary: null as BoundaryInfo | null,
+  session: null as Session | null,
+  decisions: {} as Record<string, Decision>,
+  tab: "review",
+  search: "",
+  classFilter: "",
+  visible: [] as MatchItem[],
+  selected: null as MatchItem | null,
+  candidateIdx: 0,
+  // Per item: which proposed tags are switched on and their chosen value.
+  tagChoice: {} as Record<string, Record<string, { on: boolean; value: string }>>,
+};
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function viewState(it: MatchItem): ViewState {
+  const d = state.decisions[it.item.qid];
+  if (d) return d.kind === "rejected" ? "rejected" : "accepted";
+  if (it.status === "excluded" || it.status === "demolished") return "other";
+  return it.status;
+}
+
+function itemLabel(it: MatchItem) {
+  return it.item.label ?? it.item.qid;
+}
+
+function featureName(f: Feature | undefined) {
+  if (!f) return "";
+  return f.tags.name ?? f.tags["addr:street"] ?? f.tags.ref ?? "";
+}
+
+/// The tags that say what an object is, for a one-line summary.
+const TYPE_KEYS = [
+  "amenity", "building", "historic", "tourism", "leisure", "man_made", "natural", "shop", "office",
+  "place", "highway", "railway", "waterway", "landuse", "boundary", "heritage", "memorial", "artwork_type",
+  "religion", "denomination", "sport", "water", "craft", "healthcare", "public_transport", "type",
+];
+
+function typeSummary(f: Feature) {
+  return TYPE_KEYS.filter((k) => f.tags[k]).map((k) => `${k}=${f.tags[k]}`).slice(0, 4).join(" · ");
+}
+
+function esc(s: string) {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+function normalize(s: string) {
+  return s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+function osmUrl(ref: string) {
+  const t = { n: "node", w: "way", r: "relation" }[ref[0]];
+  return `https://www.openstreetmap.org/${t}/${ref.slice(1)}`;
+}
+
+function toast(msg: string, error = false) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = error ? "toast error" : "toast";
+  t.hidden = false;
+  clearTimeout((toast as any).timer);
+  (toast as any).timer = setTimeout(() => (t.hidden = true), error ? 8000 : 3000);
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+
+listen<Progress>("progress", (e) => {
+  $("progress-stage").textContent = e.payload.stage;
+  const bar = $("progress-bar");
+  if (e.payload.fraction == null) {
+    bar.classList.add("indeterminate");
+  } else {
+    bar.classList.remove("indeterminate");
+    bar.style.width = `${Math.round(e.payload.fraction * 100)}%`;
+  }
+});
+
+async function busy<T>(label: string, f: () => Promise<T>): Promise<T | undefined> {
+  $("progress-stage").textContent = label;
+  $("progress-bar").style.width = "0%";
+  $("progress").hidden = false;
+  try {
+    return await f();
+  } catch (e) {
+    toast(String(e), true);
+    return undefined;
+  } finally {
+    $("progress").hidden = true;
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  greetInputEl = document.querySelector("#greet-input");
-  greetMsgEl = document.querySelector("#greet-msg");
-  document.querySelector("#greet-form")?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    greet();
-  });
+// ---------------------------------------------------------------------------
+// Map
+
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://tiles.openfreemap.org/styles/positron",
+  center: [16.6, 47.68],
+  zoom: 4,
+  attributionControl: { compact: true },
 });
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-right");
+
+const STATE_COLORS: Record<ViewState, string> = {
+  suggested: "#1f9d55",
+  ambiguous: "#e0a100",
+  no_candidate: "#9aa0a6",
+  linked: "#3b82f6",
+  accepted: "#0f766e",
+  rejected: "#c2410c",
+  other: "#c4c4c4",
+};
+
+const empty = { type: "FeatureCollection", features: [] } as GeoJSON.FeatureCollection;
+let mapReady = false;
+
+map.on("load", () => {
+  map.addSource("area", { type: "geojson", data: empty });
+  map.addSource("items", { type: "geojson", data: empty });
+  map.addSource("cands", { type: "geojson", data: empty });
+  map.addSource("sel", { type: "geojson", data: empty });
+
+  map.addLayer({ id: "area-fill", type: "fill", source: "area", paint: { "fill-color": "#3b82f6", "fill-opacity": 0.03 } });
+  map.addLayer({
+    id: "area-line", type: "line", source: "area",
+    paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
+  });
+
+  const candColor: maplibregl.ExpressionSpecification = [
+    "case", ["get", "chosen"], "#d946ef", ["get", "linked"], "#3b82f6", "#f97316",
+  ];
+  map.addLayer({
+    id: "cand-fill", type: "fill", source: "cands", filter: ["==", ["geometry-type"], "Polygon"],
+    paint: { "fill-color": candColor, "fill-opacity": ["case", ["get", "chosen"], 0.35, 0.15] },
+  });
+  map.addLayer({
+    id: "cand-line", type: "line", source: "cands", filter: ["!=", ["geometry-type"], "Point"],
+    paint: { "line-color": candColor, "line-width": ["case", ["get", "chosen"], 4, 2] },
+  });
+  map.addLayer({
+    id: "cand-point", type: "circle", source: "cands", filter: ["==", ["geometry-type"], "Point"],
+    paint: {
+      "circle-radius": ["case", ["get", "chosen"], 9, 7],
+      "circle-color": candColor, "circle-stroke-color": "#fff", "circle-stroke-width": 2,
+    },
+  });
+  map.addLayer({
+    id: "cand-label", type: "symbol", source: "cands", filter: ["has", "n"],
+    layout: {
+      "text-field": ["to-string", ["get", "n"]], "text-size": 13, "text-font": ["Noto Sans Bold"],
+      "text-offset": [0, -1.3], "text-allow-overlap": true, "symbol-placement": "point",
+    },
+    paint: { "text-color": "#7c2d12", "text-halo-color": "#fff", "text-halo-width": 2 },
+  });
+
+  map.addLayer({
+    id: "items", type: "circle", source: "items",
+    paint: {
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 16, 6],
+      "circle-color": ["get", "color"], "circle-stroke-color": "#fff", "circle-stroke-width": 1,
+    },
+  });
+  map.addLayer({
+    id: "sel", type: "circle", source: "sel",
+    paint: {
+      "circle-radius": 10, "circle-color": "rgba(0,0,0,0)",
+      "circle-stroke-color": "#111827", "circle-stroke-width": 3,
+    },
+  });
+
+  map.on("click", "items", (e) => {
+    const qid = e.features?.[0]?.properties?.qid as string | undefined;
+    const it = state.session?.items.find((i) => i.item.qid === qid);
+    if (it) select(it, true);
+  });
+  map.on("click", (e) => {
+    // Clicking a candidate shape picks it.
+    const hits = map.queryRenderedFeatures(e.point, { layers: ["cand-point", "cand-line", "cand-fill"] });
+    const idx = hits.find((h) => h.properties?.idx != null)?.properties?.idx;
+    if (idx != null) pickCandidate(Number(idx));
+  });
+  for (const l of ["items", "cand-point", "cand-line", "cand-fill"]) {
+    map.on("mouseenter", l, () => (map.getCanvas().style.cursor = "pointer"));
+    map.on("mouseleave", l, () => (map.getCanvas().style.cursor = ""));
+  }
+  mapReady = true;
+  refreshMap();
+});
+
+function geomToGeoJSON(f: Feature): GeoJSON.Geometry {
+  const g = f.geom;
+  switch (g.type) {
+    case "point":
+      return { type: "Point", coordinates: g.coords };
+    case "line":
+      return { type: "LineString", coordinates: g.coords };
+    case "polygon":
+      return { type: "MultiPolygon", coordinates: g.coords.map((r) => [r]) };
+    case "lines":
+      return { type: "MultiLineString", coordinates: g.coords };
+  }
+}
+
+function src(id: string) {
+  return map.getSource(id) as GeoJSONSource | undefined;
+}
+
+function refreshMap() {
+  if (!mapReady) return;
+  const s = state.session;
+  if (!s) return;
+  src("area")?.setData({
+    type: "Feature", properties: {},
+    geometry: { type: "Polygon", coordinates: [...s.area.outers, ...s.area.inners] },
+  });
+  src("items")?.setData({
+    type: "FeatureCollection",
+    features: state.visible.flatMap((it) =>
+      it.item.coords.map((c) => ({
+        type: "Feature" as const,
+        properties: { qid: it.item.qid, color: STATE_COLORS[viewState(it)] },
+        geometry: { type: "Point" as const, coordinates: c },
+      })),
+    ),
+  });
+  refreshSelection();
+}
+
+function chosenMembers(it: MatchItem): Set<string> {
+  const d = state.decisions[it.item.qid];
+  if (d && d.kind !== "rejected") return new Set(d.members);
+  const c = it.candidates[state.candidateIdx];
+  return new Set(c ? c.members : []);
+}
+
+function refreshSelection() {
+  if (!mapReady || !state.session) return;
+  const it = state.selected;
+  if (!it) {
+    src("cands")?.setData(empty);
+    src("sel")?.setData(empty);
+    return;
+  }
+  const feats: GeoJSON.Feature[] = [];
+  const chosen = chosenMembers(it);
+  it.candidates.forEach((c, idx) => {
+    for (const m of c.members) {
+      const f = state.session!.features[m];
+      if (!f) continue;
+      feats.push({
+        type: "Feature",
+        properties: { idx, chosen: chosen.has(m), linked: false },
+        geometry: geomToGeoJSON(f),
+      });
+    }
+    const pf = state.session!.features[c.primary];
+    if (pf) {
+      feats.push({
+        type: "Feature",
+        properties: { idx, n: idx + 1, chosen: chosen.has(c.primary), linked: false },
+        geometry: { type: "Point", coordinates: pf.center },
+      });
+    }
+  });
+  for (const r of it.linked) {
+    const f = state.session.features[r];
+    if (f) feats.push({ type: "Feature", properties: { linked: true, chosen: false }, geometry: geomToGeoJSON(f) });
+  }
+  src("cands")?.setData({ type: "FeatureCollection", features: feats });
+  src("sel")?.setData({
+    type: "FeatureCollection",
+    features: it.item.coords.map((c) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: c } })),
+  });
+}
+
+function fitItem(it: MatchItem) {
+  const b = new LngLatBounds();
+  it.item.coords.forEach((c) => b.extend(c));
+  const refs = [...it.candidates.slice(0, 4).flatMap((c) => [c.primary]), ...it.linked];
+  for (const r of refs) {
+    const f = state.session?.features[r];
+    if (!f) continue;
+    // Do not zoom out to a whole river for one item.
+    const big = f.bbox.max_lon - f.bbox.min_lon > 0.05 || f.bbox.max_lat - f.bbox.min_lat > 0.05;
+    if (big) b.extend(f.center);
+    else {
+      b.extend([f.bbox.min_lon, f.bbox.min_lat]);
+      b.extend([f.bbox.max_lon, f.bbox.max_lat]);
+    }
+  }
+  map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar: file and area
+
+async function openFile(path: string) {
+  const f = await busy("Indexing the extract", () => invoke<OpenedFile>("open_pbf", { path }));
+  if (!f) return false;
+  state.file = f;
+  const name = path.split(/[\\/]/).pop();
+  $("file-info").innerHTML =
+    `<b>${esc(name ?? path)}</b><span>${f.timestamp ? `data from ${esc(f.timestamp)}` : ""} · ` +
+    `${f.boundaries.length} boundaries · ${f.linked_items.toLocaleString()} items already linked</span>`;
+  $("file-info").title = path;
+  ($("area-input") as HTMLInputElement).disabled = false;
+  return true;
+}
+
+$("open-btn").addEventListener("click", async () => {
+  const path = await openDialog({
+    multiple: false, directory: false,
+    filters: [{ name: "OSM PBF", extensions: ["pbf"] }],
+  });
+  if (typeof path === "string") await openFile(path);
+});
+
+const areaInput = $("area-input") as HTMLInputElement;
+const areaResults = $("area-results");
+
+function chooseBoundary(b: BoundaryInfo) {
+  state.boundary = b;
+  areaInput.value = b.name;
+  areaResults.hidden = true;
+  ($("analyze-btn") as HTMLButtonElement).disabled = false;
+}
+
+areaInput.addEventListener("input", () => {
+  const q = normalize(areaInput.value.trim());
+  const all = state.file?.boundaries ?? [];
+  if (!q) {
+    areaResults.hidden = true;
+    return;
+  }
+  const hits = all
+    .filter((b) => normalize(b.name).includes(q) || (b.name_en && normalize(b.name_en).includes(q)))
+    .sort((a, b) => {
+      const sa = normalize(a.name).startsWith(q) ? 0 : 1;
+      const sb = normalize(b.name).startsWith(q) ? 0 : 1;
+      return sa - sb || a.name.length - b.name.length;
+    })
+    .slice(0, 40);
+  areaResults.innerHTML = hits
+    .map(
+      (b, i) =>
+        `<li data-i="${i}"><b>${esc(b.name)}</b><span>${b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
+        ` · r${b.id}${b.wikidata ? ` · ${esc(b.wikidata)}` : ""}</span></li>`,
+    )
+    .join("") || `<li class="none">No boundary with that name</li>`;
+  areaResults.hidden = false;
+  areaResults.querySelectorAll<HTMLLIElement>("li[data-i]").forEach((li) =>
+    li.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      chooseBoundary(hits[Number(li.dataset.i)]);
+    }),
+  );
+});
+areaInput.addEventListener("blur", () => setTimeout(() => (areaResults.hidden = true), 100));
+areaInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const first = areaResults.querySelector<HTMLLIElement>("li[data-i]");
+    first?.dispatchEvent(new MouseEvent("mousedown"));
+  }
+});
+
+$("analyze-btn").addEventListener("click", () => analyze());
+
+async function analyze() {
+  if (!state.boundary) return;
+  const lang = ($("lang-input") as HTMLInputElement).value.trim() || null;
+  const s = await busy(`Matching ${state.boundary.name}`, () =>
+    invoke<Session>("analyze", { relationId: state.boundary!.id, lang }),
+  );
+  if (!s) return;
+  state.session = s;
+  state.selected = null;
+  ($("lang-input") as HTMLInputElement).placeholder = s.primary_lang;
+  const classes = new Map<string, number>();
+  for (const it of s.items) for (const c of it.class_labels) classes.set(c, (classes.get(c) ?? 0) + 1);
+  ($("class-select") as HTMLSelectElement).innerHTML =
+    `<option value="">All classes</option>` +
+    [...classes.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([c, n]) => `<option value="${esc(c)}">${esc(c)} (${n})</option>`)
+      .join("");
+  state.classFilter = "";
+  const b = s.area.bbox;
+  map.fitBounds([[b.min_lon, b.min_lat], [b.max_lon, b.max_lat]], { padding: 40, duration: 0 });
+  renderList();
+  renderDetail();
+  updateExportButton();
+}
+
+// ---------------------------------------------------------------------------
+// List
+
+function renderTabs() {
+  const counts: Record<string, number> = {};
+  for (const t of TABS) counts[t.id] = 0;
+  for (const it of state.session?.items ?? []) {
+    const v = viewState(it);
+    for (const t of TABS) if (t.states.includes(v)) counts[t.id]++;
+  }
+  $("tabs").innerHTML = TABS.map(
+    (t) => `<button class="tab ${t.id === state.tab ? "on" : ""}" data-tab="${t.id}">${t.label}<span>${counts[t.id]}</span></button>`,
+  ).join("");
+  $("tabs").querySelectorAll<HTMLButtonElement>("button").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.tab = b.dataset.tab!;
+      renderList();
+    }),
+  );
+}
+
+function renderList() {
+  renderTabs();
+  const s = state.session;
+  const list = $("item-list");
+  if (!s) {
+    list.innerHTML = "";
+    return;
+  }
+  const tab = TABS.find((t) => t.id === state.tab)!;
+  const q = normalize(state.search);
+  state.visible = s.items.filter((it) => {
+    if (!tab.states.includes(viewState(it))) return false;
+    if (state.classFilter && !it.class_labels.includes(state.classFilter)) return false;
+    if (q) {
+      const hay = normalize([it.item.qid, ...it.item.names, ...it.class_labels].join(" "));
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  // Best suggestions first, so the easy ones go quickly.
+  state.visible.sort((a, b) => (b.candidates[0]?.score ?? -1) - (a.candidates[0]?.score ?? -1));
+  list.innerHTML = state.visible
+    .map((it, i) => {
+      const v = viewState(it);
+      const best = it.candidates[0];
+      const f = best ? s.features[best.primary] : undefined;
+      return `<li data-i="${i}" class="${state.selected === it ? "sel" : ""}">
+        <i class="dot ${v}"></i>
+        <div class="main">
+          <div class="title">${esc(itemLabel(it))}${it.item.heritage ? ` <span class="badge">heritage</span>` : ""}</div>
+          <div class="sub">${esc(it.class_labels.slice(0, 2).join(", ") || it.item.description || "")}</div>
+          ${f ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}</div>` : ""}
+        </div>
+        ${best ? `<div class="score">${Math.round(best.score * 100)}</div>` : ""}
+      </li>`;
+    })
+    .join("");
+  list.querySelectorAll<HTMLLIElement>("li").forEach((li) =>
+    li.addEventListener("click", () => select(state.visible[Number(li.dataset.i)], true)),
+  );
+  $("summary").textContent = `${state.visible.length} of ${s.items.length} items · ${s.area.name} · ${s.feature_count.toLocaleString()} OSM objects`;
+  refreshMap();
+}
+
+$("search-input").addEventListener("input", (e) => {
+  state.search = (e.target as HTMLInputElement).value;
+  renderList();
+});
+$("class-select").addEventListener("change", (e) => {
+  state.classFilter = (e.target as HTMLSelectElement).value;
+  renderList();
+});
+
+function select(it: MatchItem | null, fit: boolean) {
+  state.selected = it;
+  state.candidateIdx = 0;
+  if (it) {
+    // Show the accepted candidate when coming back to a decided item.
+    const d = state.decisions[it.item.qid];
+    if (d && d.kind !== "rejected") {
+      const i = it.candidates.findIndex((c) => d.members.includes(c.primary));
+      if (i >= 0) state.candidateIdx = i;
+    }
+  }
+  document.querySelectorAll("#item-list li").forEach((li) => {
+    const sel = state.visible[Number((li as HTMLElement).dataset.i)] === it;
+    li.classList.toggle("sel", sel);
+    if (sel) li.scrollIntoView({ block: "nearest" });
+  });
+  renderDetail();
+  $("detail").scrollTop = 0;
+  refreshSelection();
+  if (it && fit) fitItem(it);
+}
+
+function pickCandidate(i: number) {
+  const it = state.selected;
+  if (!it || i < 0 || i >= it.candidates.length) return;
+  state.candidateIdx = i;
+  renderDetail();
+  refreshSelection();
+}
+
+function move(delta: number) {
+  if (!state.visible.length) return;
+  const i = state.selected ? state.visible.indexOf(state.selected) : -1;
+  const j = Math.max(0, Math.min(state.visible.length - 1, i + delta));
+  select(state.visible[j], true);
+}
+
+// ---------------------------------------------------------------------------
+// Detail panel
+
+function tagChoices(it: MatchItem) {
+  let c = state.tagChoice[it.item.qid];
+  if (!c) {
+    c = {};
+    for (const p of it.proposed) c[p.key] = { on: p.default_on, value: p.value };
+    state.tagChoice[it.item.qid] = c;
+  }
+  return c;
+}
+
+function link(url: string, text: string) {
+  return `<a href="#" data-url="${esc(url)}">${esc(text)}</a>`;
+}
+
+function renderCandidate(c: Candidate, i: number, it: MatchItem) {
+  const s = state.session!;
+  const f = s.features[c.primary];
+  const chosen = i === state.candidateIdx;
+  const d = state.decisions[it.item.qid];
+  const accepted = d && d.kind !== "rejected" && d.members.includes(c.primary);
+  const tags = f
+    ? Object.entries(f.tags)
+        .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`)
+        .join("")
+    : "";
+  const more = c.members.length > 1 ? ` <span class="badge">${c.members.length} ways</span>` : "";
+  return `<div class="cand ${chosen ? "chosen" : ""} ${accepted ? "accepted" : ""}" data-i="${i}">
+    <div class="cand-head">
+      <span class="num">${i + 1}</span>
+      <div class="cand-title">
+        <b>${esc(featureName(f) || "(no name)")}</b>${more}
+        <div class="sub">${f ? esc(typeSummary(f)) : ""}</div>
+      </div>
+      <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
+    </div>
+    <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
+    <div class="cand-actions">
+      ${link(osmUrl(c.primary), c.primary)}
+      <button class="btn small" data-josm="${i}">Load in JOSM</button>
+      <button class="btn small primary" data-accept="${i}">${accepted ? "Accepted ✓" : "Accept"}</button>
+    </div>
+    ${chosen ? `<details><summary>All tags</summary><table class="tags">${tags}</table></details>` : ""}
+  </div>`;
+}
+
+function renderDetail() {
+  const el = $("detail");
+  const it = state.selected;
+  if (!it || !state.session) {
+    if (state.session) el.innerHTML = `<div class="empty"><p>Select an item from the list or the map.</p></div>`;
+    return;
+  }
+  const w = it.item;
+  const d = state.decisions[w.qid];
+  const choices = tagChoices(it);
+  const img = w.image
+    ? `<img class="thumb" loading="lazy" src="https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(w.image)}?width=360" alt="">`
+    : "";
+  const links = [
+    link(`https://www.wikidata.org/wiki/${w.qid}`, w.qid),
+    ...Object.entries(w.sitelinks)
+      .filter(([l]) => l === state.session!.primary_lang || l === "en" || l === "de")
+      .map(([l, t]) => link(`https://${l}.wikipedia.org/wiki/${encodeURIComponent(t.replace(/ /g, "_"))}`, `${l}: ${t}`)),
+  ];
+  const status = d
+    ? `<div class="banner ${d.kind}">${d.kind === "rejected" ? "Rejected" : d.kind === "exported" ? "Exported" : "Accepted"} · <a href="#" id="undo">undo</a></div>`
+    : it.status === "linked"
+      ? `<div class="banner linked">Already linked in OSM: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</div>`
+      : it.status === "excluded"
+        ? `<div class="banner other">Not a mappable thing (${esc(it.excluded_because ?? "")})</div>`
+        : it.status === "demolished"
+          ? `<div class="banner other">Wikidata records it as demolished or dissolved</div>`
+          : "";
+  const tagRows = it.proposed
+    .map((p) => {
+      const ch = choices[p.key];
+      const values = [p.value, ...p.alternatives];
+      const valueUi =
+        values.length > 1
+          ? `<select data-tagval="${esc(p.key)}">${values
+              .map((v) => `<option ${v === ch.value ? "selected" : ""}>${esc(v)}</option>`)
+              .join("")}</select>`
+          : `<code>${esc(p.value)}</code>`;
+      return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
+        <span class="k">${esc(p.key)}</span>${valueUi}</label>`;
+    })
+    .join("");
+  const cands = it.candidates.length
+    ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
+    : `<p class="muted">No OSM object nearby looks like this item.</p>`;
+
+  el.innerHTML = `
+    ${status}
+    <div class="item-head">
+      ${img}
+      <h2>${esc(itemLabel(it))}</h2>
+      <div class="desc">${esc(w.description ?? "")}</div>
+      <div class="classes">${it.class_labels.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}
+        ${w.heritage ? `<span class="chip heritage">heritage</span>` : ""}</div>
+      <div class="links">${links.join(" · ")}</div>
+    </div>
+    <h3>Tags to add</h3>
+    <div class="tagbox">${tagRows}</div>
+    <h3>Candidates</h3>
+    <div class="cands">${cands}</div>
+    <div class="item-actions">
+      <button class="btn" id="reject-btn">Reject (X)</button>
+      <button class="btn" id="next-btn">Next ↓</button>
+    </div>`;
+
+  el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      openUrl(a.dataset.url!);
+    }),
+  );
+  el.querySelectorAll<HTMLDivElement>(".cand").forEach((c) =>
+    c.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("button,a,details")) return;
+      pickCandidate(Number(c.dataset.i));
+    }),
+  );
+  el.querySelectorAll<HTMLButtonElement>("[data-accept]").forEach((b) =>
+    b.addEventListener("click", () => accept(Number(b.dataset.accept))),
+  );
+  el.querySelectorAll<HTMLButtonElement>("[data-josm]").forEach((b) =>
+    b.addEventListener("click", () => loadInJosm(it.candidates[Number(b.dataset.josm)])),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-tagon]").forEach((cb) =>
+    cb.addEventListener("change", () => {
+      choices[cb.dataset.tagon!].on = cb.checked;
+    }),
+  );
+  el.querySelectorAll<HTMLSelectElement>("[data-tagval]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      choices[sel.dataset.tagval!].value = sel.value;
+      choices[sel.dataset.tagval!].on = true;
+      renderDetail();
+    }),
+  );
+  el.querySelector("#reject-btn")?.addEventListener("click", reject);
+  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+  el.querySelector("#undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    undo();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Decisions
+
+async function setDecision(qid: string, decision: Decision | null) {
+  await invoke("set_decision", { qid, decision });
+  if (decision) state.decisions[qid] = decision;
+  else delete state.decisions[qid];
+}
+
+/// After a decision, step to the next item of the list as it was before.
+async function decideAndAdvance(qid: string, decision: Decision | null) {
+  const before = state.visible.slice();
+  const i = state.selected ? before.indexOf(state.selected) : -1;
+  try {
+    await setDecision(qid, decision);
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  updateExportButton();
+  const next = before.slice(i + 1).find((x) => state.visible.includes(x)) ?? before[i];
+  if (next && state.visible.includes(next) && next !== state.selected) select(next, true);
+  else select(state.selected, false);
+}
+
+function accept(i: number) {
+  const it = state.selected;
+  if (!it) return;
+  const c = it.candidates[i];
+  if (!c) return;
+  const tags: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on) tags[k] = v.value;
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: c.members, tags, at: 0 });
+}
+
+function reject() {
+  const it = state.selected;
+  if (!it) return;
+  decideAndAdvance(it.item.qid, { kind: "rejected", members: [], tags: {}, at: 0 });
+}
+
+async function undo() {
+  const it = state.selected;
+  if (!it || !state.decisions[it.item.qid]) return;
+  await setDecision(it.item.qid, null);
+  renderList();
+  updateExportButton();
+  select(it, false);
+}
+
+async function loadInJosm(c: Candidate | undefined) {
+  if (!c) return;
+  try {
+    await invoke("josm_load", { objects: c.members });
+    toast("Loaded in JOSM");
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+
+function pendingCount() {
+  return Object.values(state.decisions).filter((d) => d.kind === "accepted").length;
+}
+
+function updateExportButton() {
+  const n = pendingCount();
+  const b = $("export-btn") as HTMLButtonElement;
+  b.disabled = n === 0;
+  b.textContent = n ? `Export ${n} for JOSM…` : "Export for JOSM…";
+}
+
+$("export-btn").addEventListener("click", async () => {
+  const area = state.session?.area.name ?? "osm";
+  const date = new Date().toISOString().slice(0, 10);
+  const path = await saveDialog({
+    defaultPath: `${area.replace(/[^\p{L}\p{N}]+/gu, "-")}-wikidata-${date}.osm`,
+    filters: [{ name: "JOSM file", extensions: ["osm"] }],
+  });
+  if (!path) return;
+  const r = await busy("Exporting", () => invoke<ExportReport>("export", { path, areaName: area }));
+  if (!r) return;
+  for (const d of Object.values(state.decisions)) if (d.kind === "accepted") d.kind = "exported";
+  updateExportButton();
+  renderList();
+  showReport(r);
+});
+
+function showReport(r: ExportReport) {
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  const rows = (xs: { qid: string; osm: string; reason: string }[]) =>
+    xs.map((x) => `<li><code>${esc(x.qid)}</code> ${esc(x.osm)}: ${esc(x.reason)}</li>`).join("");
+  dlg.innerHTML = `
+    <h2>Export written</h2>
+    <p><b>${r.modified}</b> objects changed in <code>${esc(r.path)}</code>.</p>
+    ${r.skipped.length ? `<h3>Skipped</h3><ul>${rows(r.skipped)}</ul>` : ""}
+    ${r.kept.length ? `<h3>Existing values kept</h3><ul>${rows(r.kept)}</ul>` : ""}
+    <h3>Changeset comment</h3>
+    <textarea readonly rows="3">${esc(r.changeset_comment)}</textarea>
+    <p class="muted">Suggested changeset source: <code>Wikidata; OpenStreetMap</code></p>
+    <div class="dlg-actions">
+      <button class="btn" id="copy-comment">Copy comment</button>
+      <button class="btn" id="josm-open">Open in JOSM</button>
+      <button class="btn primary" id="close-dlg">Close</button>
+    </div>`;
+  dlg.querySelector("#copy-comment")!.addEventListener("click", () => {
+    navigator.clipboard.writeText(r.changeset_comment);
+    toast("Copied");
+  });
+  dlg.querySelector("#josm-open")!.addEventListener("click", async () => {
+    try {
+      await invoke("josm_open_file", { path: r.path });
+      toast("Opened in JOSM");
+    } catch (e) {
+      toast(String(e), true);
+    }
+  });
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  dlg.showModal();
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard
+
+document.addEventListener("keydown", (e) => {
+  const t = e.target as HTMLElement;
+  if (t.closest("input, select, textarea") || ($("report-dialog") as HTMLDialogElement).open) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "arrowdown") {
+    e.preventDefault();
+    move(1);
+  } else if (k === "arrowup") {
+    e.preventDefault();
+    move(-1);
+  } else if (/^[1-8]$/.test(k)) {
+    pickCandidate(Number(k) - 1);
+  } else if (k === "a" || k === "enter") {
+    accept(state.candidateIdx);
+  } else if (k === "x") {
+    reject();
+  } else if (k === "u" || k === "backspace") {
+    undo();
+  } else if (k === "j") {
+    loadInJosm(state.selected?.candidates[state.candidateIdx]);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Start
+
+(async () => {
+  renderTabs();
+  const info = await invoke<StartInfo>("start_info");
+  state.decisions = info.decisions;
+  updateExportButton();
+  if (info.last_pbf && (await openFile(info.last_pbf))) {
+    const b = state.file?.boundaries.find((x) => x.id === info.last_relation);
+    if (b) {
+      chooseBoundary(b);
+      if (info.autorun) {
+        await analyze();
+        if (state.visible[0]) select(state.visible[0], true);
+      }
+    }
+  }
+})();

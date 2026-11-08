@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "basilical_osm_wikidata_matcher",
+  "productName": "OSM Wikidata Matcher",
   "version": "0.1.0",
   "identifier": "com.basilical.osmwikidatamatcher",
   "build": {
@@ -10,12 +10,14 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
-        "title": "basilical_osm_wikidata_matcher",
-        "width": 800,
-        "height": 600
+        "title": "OSM Wikidata Matcher",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1000,
+        "minHeight": 640
       }
     ],
     "security": {
@@ -31,6 +33,8 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "category": "Utility",
+    "shortDescription": "Match OpenStreetMap objects with Wikidata items"
   }
 }

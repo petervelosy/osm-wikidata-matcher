@@ -323,3 +323,17 @@ mod tests {
         assert_eq!(super::esc("a'b&<c>\"\n"), "a&apos;b&amp;&lt;c&gt;&quot;&#10;");
     }
 }
+
+/// Sends a JOSM remote-control command (JOSM must run with remote control on).
+pub fn josm_remote(command: &str, params: &[(&str, String)]) -> Result<()> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let resp = client
+        .get(format!("http://127.0.0.1:8111/{command}"))
+        .query(params)
+        .send()
+        .context("JOSM is not reachable on port 8111; start it and enable Remote Control in its preferences")?;
+    if !resp.status().is_success() {
+        bail!("JOSM answered {}: {}", resp.status(), resp.text().unwrap_or_default());
+    }
+    Ok(())
+}

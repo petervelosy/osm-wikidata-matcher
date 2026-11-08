@@ -2,42 +2,75 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tauri App</title>
-    <script type="module" src="/src/main.ts" defer></script>
+    <title>OSM Wikidata Matcher</title>
+    <script type="module" src="/src/main.ts"></script>
   </head>
-
   <body>
-    <main class="container">
-      <h1>Welcome to Tauri</h1>
-
-      <div class="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/src/assets/vite.svg" class="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img
-            src="/src/assets/tauri.svg"
-            class="logo tauri"
-            alt="Tauri logo"
-          />
-        </a>
-        <a href="https://www.typescriptlang.org/docs" target="_blank">
-          <img
-            src="/src/assets/typescript.svg"
-            class="logo typescript"
-            alt="typescript logo"
-          />
-        </a>
+    <header class="toolbar">
+      <button id="open-btn" class="btn">Open extract…</button>
+      <div class="file-info" id="file-info">No extract opened</div>
+      <div class="area-picker">
+        <input id="area-input" type="search" placeholder="Settlement or area name" autocomplete="off" disabled />
+        <ul id="area-results" class="dropdown" hidden></ul>
       </div>
-      <p>Click on the Tauri logo to learn more about the framework</p>
+      <label class="lang" title="Wikipedia language for the wikipedia tag; empty = the country's language">
+        Lang <input id="lang-input" type="text" size="4" placeholder="auto" />
+      </label>
+      <button id="analyze-btn" class="btn primary" disabled>Find matches</button>
+      <div class="spacer"></div>
+      <button id="export-btn" class="btn primary" disabled>Export for JOSM…</button>
+    </header>
 
-      <form class="row" id="greet-form">
-        <input id="greet-input" placeholder="Enter a name..." />
-        <button type="submit">Greet</button>
-      </form>
-      <p id="greet-msg"></p>
+    <main class="layout">
+      <aside class="sidebar">
+        <div class="filters">
+          <div class="tabs" id="tabs"></div>
+          <div class="filter-row">
+            <input id="search-input" type="search" placeholder="Filter by name, Q-id, class" />
+            <select id="class-select"><option value="">All classes</option></select>
+          </div>
+          <div class="summary" id="summary"></div>
+        </div>
+        <ul class="item-list" id="item-list"></ul>
+      </aside>
+
+      <section class="map-wrap">
+        <div id="map"></div>
+        <div class="legend">
+          <span><i class="dot suggested"></i>suggested</span>
+          <span><i class="dot ambiguous"></i>unsure</span>
+          <span><i class="dot no_candidate"></i>no match</span>
+          <span><i class="dot accepted"></i>accepted</span>
+          <span><i class="dot linked"></i>already linked</span>
+        </div>
+      </section>
+
+      <aside class="detail" id="detail">
+        <div class="empty">
+          <h2>Match Wikidata items to OpenStreetMap</h2>
+          <ol>
+            <li>Open a local <code>.osm.pbf</code> extract (Geofabrik or planet).</li>
+            <li>Pick a settlement by its boundary and press <b>Find matches</b>.</li>
+            <li>Review each item: accept a candidate or reject it.</li>
+            <li>Export a JOSM file, check it in JOSM and upload from there.</li>
+          </ol>
+          <p class="keys">
+            <kbd>↓</kbd><kbd>↑</kbd> next / previous · <kbd>1</kbd>–<kbd>8</kbd> pick candidate ·
+            <kbd>A</kbd> accept · <kbd>X</kbd> reject · <kbd>U</kbd> undo · <kbd>J</kbd> load in JOSM
+          </p>
+        </div>
+      </aside>
     </main>
+
+    <div class="overlay" id="progress" hidden>
+      <div class="progress-box">
+        <div id="progress-stage">Working…</div>
+        <div class="bar"><div id="progress-bar"></div></div>
+      </div>
+    </div>
+
+    <dialog id="report-dialog"></dialog>
+    <div class="toast" id="toast" hidden></div>
   </body>
 </html>

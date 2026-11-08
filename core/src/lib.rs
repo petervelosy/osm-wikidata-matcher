@@ -32,26 +32,39 @@ pub fn load_index(pbf: &Path, cache_dir: &Path, progress: ProgressFn) -> Result<
     Ok(ix)
 }
 
-/// Picks the Wikipedia language for the area: the country's official
-/// language from Wikidata, else the language whose name:xx equals name.
-pub fn guess_language(area: &Area, sparql: &wikidata::Sparql) -> String {
-    if let Some(q) = area.tags.get("wikidata") {
-        if let Ok(langs) = wikidata::country_languages(sparql, q) {
-            if let Some(l) = langs.into_iter().next() {
-                return l;
-            }
-        }
-    }
-    if let Some(name) = area.tags.get("name") {
-        for (k, v) in &area.tags {
+/// Picks the Wikipedia language for the area: among the official languages
+/// of its country (Wikidata lists minority languages too, e.g. German for
+/// Hungary) the one whose name:xx most often equals name on the area's
+/// objects; without country data, simply the most frequent such language.
+pub fn guess_language(area: &Area, features: &[Feature], sparql: &wikidata::Sparql) -> String {
+    let country: Vec<String> = area
+        .tags
+        .get("wikidata")
+        .and_then(|q| wikidata::country_languages(sparql, q).ok())
+        .unwrap_or_default();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for tags in features.iter().map(|f| &f.tags).chain([&area.tags]) {
+        let Some(name) = tags.get("name") else { continue };
+        for (k, v) in tags {
             if let Some(l) = k.strip_prefix("name:") {
-                if v == name && l != "en" && l.len() <= 3 {
-                    return l.to_string();
+                if v == name && l.len() <= 3 && l != "en" {
+                    *counts.entry(l).or_default() += 1;
                 }
             }
         }
     }
-    "en".to_string()
+    let count = |l: &str| counts.get(l).copied().unwrap_or(0);
+    if let Some(l) = country.iter().max_by_key(|l| count(l)) {
+        if count(l) > 0 || country.len() == 1 {
+            return l.clone();
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(l, _)| l.to_string())
+        .or_else(|| country.first().cloned())
+        .unwrap_or_else(|| "en".to_string())
 }
 
 pub struct AnalyzeOptions {
@@ -70,7 +83,7 @@ pub fn analyze(
     let area = pbf::load_area(pbf_path, opts.relation_id, progress)?;
     let features = pbf::extract_features(pbf_path, &area, progress)?;
     let sparql = wikidata::Sparql::new(Some(cache_dir.to_path_buf()))?;
-    let lang = opts.primary_lang.clone().unwrap_or_else(|| guess_language(&area, &sparql));
+    let lang = opts.primary_lang.clone().unwrap_or_else(|| guess_language(&area, &features, &sparql));
     let mut langs = vec![lang.clone()];
     for l in ["en", "de"] {
         if !langs.iter().any(|x| x == l) {
