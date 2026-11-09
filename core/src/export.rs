@@ -368,3 +368,21 @@ pub fn josm_remote(command: &str, params: &[(&str, String)]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Current tags of the given elements from the OSM API; None when deleted.
+pub fn current_tags(refs: &[OsmRef], progress: ProgressFn) -> Result<HashMap<OsmRef, Option<Tags>>> {
+    let api = OsmApi::new()?;
+    let mut out: HashMap<OsmRef, Option<Tags>> = refs.iter().map(|r| (*r, None)).collect();
+    for t in [OsmType::Node, OsmType::Way, OsmType::Relation] {
+        let ids: Vec<i64> = refs.iter().filter(|r| r.t == t).map(|r| r.id).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        for el in api.fetch(t, &ids, progress)? {
+            if let Some(r) = el.osm() {
+                out.insert(r, Some(el.tags));
+            }
+        }
+    }
+    Ok(out)
+}

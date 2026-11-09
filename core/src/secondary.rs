@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    /// The object already carries the tag (Linked tab).
+    Existing,
+    /// Copied from other ways of the same street.
+    Street,
     /// A name:etymology=* text tag.
     EtymologyTag,
     /// The full name of a person inside the object's name.
@@ -36,7 +40,7 @@ pub struct Entity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagSuggestion {
-    /// "<key>|<from_tag>|<text>", also the decision key.
+    /// "<primary>|<key>|<text>", also the decision key.
     pub id: String,
     pub key: String,
     pub primary: OsmRef,
@@ -49,6 +53,8 @@ pub struct TagSuggestion {
     pub candidates: Vec<Entity>,
     /// One candidate clearly stands out.
     pub confident: bool,
+    /// The objects already carry this tag on OSM; the candidate is its value.
+    pub linked: bool,
 }
 
 /// Words that make a name a street (or square, park...) name.
@@ -103,6 +109,26 @@ fn borrowed_name(f: &Feature) -> bool {
         || t("highway").is_some()
         || t("railway").is_some_and(|r| matches!(r, "stop" | "station" | "halt" | "tram_stop" | "platform"))
         || f.tags.contains_key("addr:street") && f.name() == f.tags.get("addr:street").map(|s| s.as_str())
+        || f.name().is_some_and(names_a_street)
+}
+
+/// Hungarian adjectives of street words: "Kodály Zoltán Utcai Óvoda" is the
+/// kindergarten of Kodály Zoltán Street.
+const STREET_ADJECTIVES: &[&str] =
+    &["utcai", "úti", "téri", "közi", "sori", "sétányi", "körúti", "rakparti", "fasori", "lakótelepi"];
+
+/// Words naming a road, not a park or bridge that may have its own namesake.
+const ROAD_WORDS: &[&str] = &[
+    "utca", "út", "útja", "tér", "tere", "köz", "sor", "sétány", "körút", "rakpart", "fasor", "lakótelep",
+    "straße", "strasse", "gasse", "platz", "allee", "street", "road", "avenue", "square",
+];
+
+/// The name mentions a street, so a person in it is the street's namesake.
+fn names_a_street(name: &str) -> bool {
+    name.split(|c: char| c.is_whitespace() || c == '-').any(|w| {
+        let w = w.to_lowercase();
+        STREET_ADJECTIVES.contains(&w.as_str()) || ROAD_WORDS.contains(&w.as_str())
+    })
 }
 
 /// The key a person's name in this object's name implies.
@@ -208,7 +234,22 @@ struct Want {
     text: String,
     source: Source,
     from_tag: String,
+    /// Already on OSM: shown under Linked, nothing to look up.
+    existing: Option<String>,
+    /// Other ways of the same street carry this value already.
+    sibling: Option<String>,
 }
+
+/// The secondary keys this module proposes.
+const KEYS: &[&str] = &[
+    "name:etymology:wikidata",
+    "architect:wikidata",
+    "artist:wikidata",
+    "subject:wikidata",
+    "buried:wikidata",
+    "operator:wikidata",
+    "owner:wikidata",
+];
 
 pub fn find(
     features: &[Feature],
@@ -281,6 +322,14 @@ pub fn find(
     }
 
     report(progress, "Fetching details of people and organisations", None);
+    // Values already on OSM need names too.
+    for w in &wants {
+        for v in w.existing.iter().chain(w.sibling.iter()) {
+            for q in v.split(';').map(str::trim).filter(|q| q.starts_with('Q')) {
+                info.entry(q.to_string()).or_insert_with(|| Info { label: q.to_string(), ..Default::default() });
+            }
+        }
+    }
     let ids: Vec<String> = info.keys().cloned().collect();
     let country = area_country(sparql, area);
     let ll = lang_list(langs);
@@ -351,6 +400,44 @@ pub fn find(
 
     let mut out = Vec::new();
     for w in wants {
+        if let Some(v) = w.existing.as_ref().or(w.sibling.as_ref()) {
+            let linked = w.existing.is_some();
+            let candidates: Vec<Entity> = v
+                .split(';')
+                .map(str::trim)
+                .filter(|q| q.starts_with('Q'))
+                .map(|q| {
+                    let i = info.get(q).cloned().unwrap_or_default();
+                    Entity {
+                        qid: q.to_string(),
+                        label: if i.label.is_empty() { q.to_string() } else { i.label },
+                        description: i.description,
+                        sitelinks: i.sitelinks,
+                        born: i.born,
+                        died: i.died,
+                        human: i.human,
+                        score: 1.0,
+                        reasons: vec![if linked { "already on OSM" } else { "other parts of this street have it" }.into()],
+                    }
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            out.push(TagSuggestion {
+                id: format!("{}|{}|{}", w.primary, w.key, w.text),
+                key: w.key.to_string(),
+                primary: w.primary,
+                members: w.members,
+                text: w.text,
+                source: w.source,
+                from_tag: w.from_tag,
+                candidates,
+                confident: true,
+                linked,
+            });
+            continue;
+        }
         let lookup = if w.source == Source::Surname { format!("surname:{}", w.text) } else { w.text.clone() };
         let Some(hits) = by_text.get(&lookup) else { continue };
         let mut cands: Vec<Entity> = hits
@@ -368,7 +455,7 @@ pub fn find(
         let confident =
             w.source != Source::Surname && cands[0].score >= 0.55 && (cands.len() == 1 || lead >= 0.15);
         out.push(TagSuggestion {
-            id: format!("{}|{}|{}", w.key, w.from_tag, w.text),
+            id: format!("{}|{}|{}", w.primary, w.key, w.text),
             key: w.key.to_string(),
             primary: w.primary,
             members: w.members,
@@ -377,6 +464,7 @@ pub fn find(
             from_tag: w.from_tag,
             candidates: cands,
             confident,
+            linked: false,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -397,6 +485,8 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
         return None;
     }
     let mut s = match w.source {
+        // Never scored: these rows carry a known value.
+        Source::Existing | Source::Street => 1.0,
         Source::EtymologyTag | Source::TextTag => 0.55,
         Source::Name => 0.45,
         Source::Surname => 0.25,
@@ -471,6 +561,28 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
             }
             continue;
         }
+        for key in KEYS {
+            if let Some(v) = f.tags.get(*key) {
+                // Show the text the tag stands for: architect=*, or the name.
+                let text = TEXT_TAGS
+                    .iter()
+                    .find(|(_, k)| k == key)
+                    .and_then(|(t, _)| f.tags.get(*t))
+                    .or_else(|| f.tags.get("name"))
+                    .cloned()
+                    .unwrap_or_default();
+                out.push(Want {
+                    key,
+                    primary: f.osm,
+                    members: vec![f.osm],
+                    text,
+                    source: Source::Existing,
+                    from_tag: key.to_string(),
+                    existing: Some(v.clone()),
+                    sibling: None,
+                });
+            }
+        }
         for (tag, key) in TEXT_TAGS {
             let Some(v) = f.tags.get(*tag) else { continue };
             if f.tags.contains_key(*key) {
@@ -485,6 +597,8 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
                     text: part.to_string(),
                     source: if *tag == "name:etymology" { Source::EtymologyTag } else { Source::TextTag },
                     from_tag: tag.to_string(),
+                    existing: None,
+                    sibling: None,
                 });
             }
         }
@@ -494,18 +608,62 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
         }
         if let Some(n) = f.name() {
             for (text, source) in name_lookups(n, false) {
-                out.push(Want { key, primary: f.osm, members: vec![f.osm], text, source, from_tag: "name".into() });
+                out.push(Want {
+                    key,
+                    primary: f.osm,
+                    members: vec![f.osm],
+                    text,
+                    source,
+                    from_tag: "name".into(),
+                    existing: None,
+                    sibling: None,
+                });
             }
         }
     }
+    // A street is the connected run of same-named ways: two separate
+    // "Kossuth utca" in merged villages may honour different people.
+    let mut runs: Vec<(String, Vec<&Feature>)> = Vec::new();
     for (name, ways) in streets {
-        let todo: Vec<&Feature> =
-            ways.iter().copied().filter(|f| !f.tags.contains_key("name:etymology:wikidata")).collect();
+        for run in connected_runs(ways) {
+            runs.push((name.clone(), run));
+        }
+    }
+    for (name, ways) in runs {
+        let (done, todo): (Vec<&Feature>, Vec<&Feature>) =
+            ways.iter().copied().partition(|f| f.tags.contains_key("name:etymology:wikidata"));
+        let have = done.first().map(|f| f.tags["name:etymology:wikidata"].clone());
+        if let Some(v) = &have {
+            out.push(Want {
+                key: "name:etymology:wikidata",
+                primary: done[0].osm,
+                members: done.iter().map(|f| f.osm).collect(),
+                text: name.clone(),
+                source: Source::Existing,
+                from_tag: "name:etymology:wikidata".into(),
+                existing: Some(v.clone()),
+                sibling: None,
+            });
+        }
         if todo.is_empty() {
             continue;
         }
         let members: Vec<OsmRef> = todo.iter().map(|f| f.osm).collect();
         let primary = members[0];
+        // Part of the street is tagged: the rest is the same street.
+        if let Some(v) = have {
+            out.push(Want {
+                key: "name:etymology:wikidata",
+                primary,
+                members,
+                text: name.clone(),
+                source: Source::Street,
+                from_tag: "name:etymology:wikidata".into(),
+                existing: None,
+                sibling: Some(v),
+            });
+            continue;
+        }
         // An explicit name:etymology on any piece beats parsing the name.
         let etym = todo.iter().find_map(|f| f.tags.get("name:etymology"));
         let lookups = match etym {
@@ -520,28 +678,47 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
                 text,
                 source,
                 from_tag: if source == Source::EtymologyTag { "name:etymology".into() } else { "name".into() },
+                existing: None,
+                sibling: None,
             });
         }
     }
-    // One row per (key, text, source): operator=Volánbusz on 274 bus stops is
-    // one decision, not 274.
-    let mut grouped: BTreeMap<(&'static str, String, String), Want> = BTreeMap::new();
-    for w in out {
-        match grouped.entry((w.key, w.text.clone(), w.from_tag.clone())) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(w);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let g = e.get_mut();
-                for m in w.members {
-                    if !g.members.contains(&m) {
-                        g.members.push(m);
-                    }
-                }
+    // One row per object (a street counts as one object): each is checked on its own.
+    let mut seen: HashSet<(OsmRef, &'static str, String)> = HashSet::new();
+    out.retain(|w| seen.insert((w.primary, w.key, w.text.clone())));
+    out
+}
+
+/// Splits same-named ways into groups lying within ~60 m of each other.
+/// Shared end nodes are not enough: dual carriageways and unnamed roundabout
+/// pieces break the chain of one street.
+fn connected_runs(ways: Vec<&Feature>) -> Vec<Vec<&Feature>> {
+    let n = ways.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let boxes: Vec<BBox> = ways.iter().map(|f| f.bbox.buffered(30.0)).collect();
+    let overlap = |a: &BBox, b: &BBox| {
+        a.min_lon <= b.max_lon && b.min_lon <= a.max_lon && a.min_lat <= b.max_lat && b.min_lat <= a.max_lat
+    };
+    for i in 0..n {
+        for j in i + 1..n {
+            if overlap(&boxes[i], &boxes[j]) {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                parent[ri] = rj;
             }
         }
     }
-    grouped.into_values().collect()
+    let mut groups: BTreeMap<usize, Vec<&Feature>> = BTreeMap::new();
+    for (i, f) in ways.into_iter().enumerate() {
+        groups.entry(root(&mut parent, i)).or_default().push(f);
+    }
+    groups.into_values().collect()
 }
 
 #[cfg(test)]
@@ -567,5 +744,8 @@ mod tests {
     fn names_inside_other_names() {
         let l = name_lookups("Petőfi Sándor Általános Iskola", false);
         assert!(l.contains(&("Petőfi Sándor".into(), Source::Name)));
+        assert!(names_a_street("Kodály Zoltán Utcai Óvoda"));
+        assert!(names_a_street("Széchenyi téri kút"));
+        assert!(!names_a_street("Kodály Zoltán Gimnázium"));
     }
 }

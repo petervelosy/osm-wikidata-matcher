@@ -4,6 +4,7 @@ pub mod matching;
 pub mod model;
 pub mod pbf;
 pub mod secondary;
+pub mod status;
 pub mod text;
 pub mod wikidata;
 
@@ -100,7 +101,14 @@ pub fn analyze(
     progress: ProgressFn,
 ) -> Result<matching::Session> {
     let area = pbf::load_area(pbf_path, opts.relation_id, progress)?;
-    let features = pbf::extract_features(pbf_path, &area, progress)?;
+    let mut features = pbf::extract_features(pbf_path, &area, progress)?;
+    // Edits made on OSM since the extract (Update status from OSM).
+    let mut index = index.clone();
+    if let Some(st) = status::load(pbf_path) {
+        status::apply_to_index(&mut index, &st);
+        status::apply_to_features(&mut features, &st);
+    }
+    let index = &index;
     let sparql = wikidata::Sparql::new(Some(cache_dir.to_path_buf()))?;
     let lang = opts.primary_lang.clone().unwrap_or_else(|| guess_language(&area, &features, &sparql));
     let mut langs = vec![lang.clone()];

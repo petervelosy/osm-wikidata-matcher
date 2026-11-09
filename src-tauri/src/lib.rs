@@ -81,6 +81,8 @@ struct OpenedFile {
     path: String,
     boundaries: Vec<BoundaryInfo>,
     timestamp: Option<String>,
+    /// Data time of the last update from OSM (status file), if any.
+    status_timestamp: Option<String>,
     linked_items: usize,
 }
 
@@ -97,6 +99,7 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
         path: path.clone(),
         boundaries: index.boundaries.clone(),
         timestamp: index.timestamp.clone(),
+        status_timestamp: matcher_core::status::load(Path::new(&path)).and_then(|s| s.data_timestamp),
         linked_items: index.wikidata.len(),
     };
     let state = app.state::<Shared>();
@@ -188,6 +191,32 @@ async fn export(app: AppHandle, path: String, area_name: String) -> Result<Expor
     Ok(report)
 }
 
+/// Reads OSM changes since the extract into the status file next to it and
+/// checks the objects exported from here on the OSM API.
+#[tauri::command]
+async fn update_status(app: AppHandle) -> Result<matcher_core::status::UpdateReport, String> {
+    let (pbf, index, check) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        let none = || "open an extract first".to_string();
+        let check: Vec<OsmRef> = s
+            .decisions
+            .items
+            .values()
+            .filter(|d| d.kind == DecisionKind::Exported)
+            .flat_map(|d| d.members.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (s.pbf.clone().ok_or_else(none)?, s.index.clone().ok_or_else(none)?, check)
+    };
+    let progress = emitter(&app);
+    tauri::async_runtime::spawn_blocking(move || matcher_core::status::update(&pbf, &index, &check, &progress))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 #[tauri::command]
 async fn josm_open_file(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || matcher_core::export::josm_remote("open_file", &[("filename", path)]))
@@ -228,6 +257,7 @@ pub fn run() {
             analyze,
             set_decision,
             export,
+            update_status,
             josm_open_file,
             josm_load
         ])

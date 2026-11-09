@@ -18,6 +18,7 @@ import type {
   Progress,
   Session,
   StartInfo,
+  StatusReport,
 } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -69,7 +70,9 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 
 function viewState(it: MatchItem): ViewState {
   const d = state.decisions[it.item.qid];
-  if (d) return d.kind === "rejected" ? "rejected" : "accepted";
+  // Exported and since seen linked on OSM: show it as linked.
+  const done = d?.kind === "exported" && it.status === "linked";
+  if (d && !done) return d.kind === "rejected" ? "rejected" : "accepted";
   if (it.status === "excluded" || it.status === "demolished") return "other";
   // Linked already, but the linked object lacks tags we could add.
   if (it.status === "linked" && it.missing.length) return "enrich";
@@ -362,10 +365,13 @@ async function openFile(path: string) {
   state.file = f;
   const name = path.split(/[\\/]/).pop();
   $("file-info").innerHTML =
-    `<b>${esc(name ?? path)}</b><span>${f.timestamp ? `data from ${esc(f.timestamp)}` : ""} · ` +
+    `<b>${esc(name ?? path)}</b><span>${f.timestamp ? `data from ${esc(f.timestamp)}` : ""}${
+      f.status_timestamp ? `, OSM edits to ${esc(f.status_timestamp.replace("T", " ").replace(":00Z", " UTC"))}` : ""
+    } · ` +
     `${f.boundaries.length} boundaries · ${f.linked_items.toLocaleString()} items already linked</span>`;
   $("file-info").title = path;
   ($("area-input") as HTMLInputElement).disabled = false;
+  ($("status-btn") as HTMLButtonElement).disabled = false;
   return true;
 }
 
@@ -981,16 +987,25 @@ document.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------------------
 // Secondary tags from OSM names and text tags
 
+const open_ = (t: TagSuggestion) => !t.linked && !state.decisions[t.id];
 const TAG_TABS: { id: string; label: string; test: (t: TagSuggestion) => boolean }[] = [
-  { id: "review", label: "To review", test: (t) => !state.decisions[t.id] },
-  { id: "sure", label: "Sure", test: (t) => !state.decisions[t.id] && t.confident },
-  { id: "unsure", label: "Unsure", test: (t) => !state.decisions[t.id] && !t.confident },
-  { id: "accepted", label: "Accepted", test: (t) => !!state.decisions[t.id] && state.decisions[t.id].kind !== "rejected" },
-  { id: "rejected", label: "Rejected", test: (t) => state.decisions[t.id]?.kind === "rejected" },
+  { id: "review", label: "To review", test: open_ },
+  { id: "sure", label: "Sure", test: (t) => open_(t) && t.confident },
+  { id: "unsure", label: "Unsure", test: (t) => open_(t) && !t.confident },
+  {
+    id: "accepted",
+    label: "Accepted",
+    test: (t) => !t.linked && !!state.decisions[t.id] && state.decisions[t.id].kind !== "rejected",
+  },
+  { id: "rejected", label: "Rejected", test: (t) => !t.linked && state.decisions[t.id]?.kind === "rejected" },
+  // Already on OSM, in the extract or since (Update status from OSM).
+  { id: "linked", label: "Linked", test: (t) => t.linked },
   { id: "all", label: "All", test: () => true },
 ];
 
 const SOURCE_LABEL: Record<string, string> = {
+  existing: "OSM",
+  street: "other parts of this street",
   etymology_tag: "name:etymology",
   name: "name",
   surname: "surname in the name",
@@ -1061,7 +1076,15 @@ function renderTagList() {
   list.innerHTML = state.tagVisible
     .map((t, i) => {
       const d = state.decisions[t.id];
-      const dot = d ? (d.kind === "rejected" ? "rejected" : "accepted") : t.confident ? "suggested" : "ambiguous";
+      const dot = t.linked
+        ? "linked"
+        : d
+          ? d.kind === "rejected"
+            ? "rejected"
+            : "accepted"
+          : t.confident
+            ? "suggested"
+            : "ambiguous";
       const c = t.candidates[0];
       const n = t.members.length;
       return `<li data-i="${i}" class="${state.tagSelected === t ? "sel" : ""}">
@@ -1147,7 +1170,9 @@ function renderTagDetail() {
     return;
   }
   const d = state.decisions[t.id];
-  const banner = d
+  const banner = t.linked
+    ? `<div class="banner linked">Already on OSM: ${esc(t.key)}=${esc(t.candidates.map((c) => c.qid).join(";"))}</div>`
+    : d
     ? `<div class="banner ${d.kind}">${d.kind === "rejected" ? "Rejected" : d.kind === "exported" ? "Exported" : "Accepted"}: ${esc(
         t.key,
       )}=${esc(d.tags[t.key] ?? "")} · <a href="#" id="undo">undo</a></div>`
@@ -1168,7 +1193,7 @@ function renderTagDetail() {
         </div>
         <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
         <div class="cand-actions">${link(`https://www.wikidata.org/wiki/${c.qid}`, c.qid)}
-          <button class="btn small primary" data-accept="${i}">Accept</button></div>
+          ${t.linked ? "" : `<button class="btn small primary" data-accept="${i}">Accept</button>`}</div>
       </div>`;
     })
     .join("");
@@ -1183,10 +1208,10 @@ function renderTagDetail() {
     </div>
     <h3>${t.members.length} object${t.members.length > 1 ? "s" : ""}</h3>
     <ul class="members">${members}${t.members.length > 40 ? `<li>… and ${t.members.length - 40} more</li>` : ""}</ul>
-    <h3>Who or what is meant</h3>
+    <h3>${t.linked ? "On OSM" : "Who or what is meant"}</h3>
     <div class="cands">${ents}</div>
     <div class="item-actions">
-      <button class="btn" id="reject-btn">Reject (X)</button>
+      ${t.linked ? "" : `<button class="btn" id="reject-btn">Reject (X)</button>`}
       <button class="btn" id="next-btn">Next ↓</button>
     </div>`;
   el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
@@ -1221,7 +1246,7 @@ function acceptTag() {
 
 async function decideTag(kind: "accepted" | "rejected") {
   const t = state.tagSelected;
-  if (!t) return;
+  if (!t || t.linked) return;
   const c = t.candidates[state.entityIdx];
   const decision: Decision =
     kind === "accepted"
@@ -1250,3 +1275,29 @@ async function undoTag() {
   updateExportButton();
   selectTag(t, false);
 }
+
+// ---------------------------------------------------------------------------
+// Update status from OSM
+
+$("status-btn").addEventListener("click", async () => {
+  const r = await busy("Reading OSM changes", () => invoke<StatusReport>("update_status"));
+  if (!r) return;
+  toast(
+    `${r.diffs_applied} day${r.diffs_applied === 1 ? "" : "s"} of OSM changes read` +
+      (r.data_timestamp ? ` (to ${r.data_timestamp.replace("T", " ").replace(":00Z", " UTC")})` : "") +
+      (r.api_checked ? `, ${r.api_checked} exported objects checked` : ""),
+  );
+  if (state.file) await openFile(state.file.path);
+  // Re-run the area so newly linked items and tags show as done.
+  if (state.session && state.boundary) {
+    const keep = state.mode === "tags" ? state.tagSelected?.id : state.selected?.item.qid;
+    await analyze();
+    if (state.mode === "items") {
+      const it = state.session?.items.find((i) => i.item.qid === keep);
+      if (it) select(it, false);
+    } else {
+      const t = state.session?.tag_suggestions.find((x) => x.id === keep);
+      if (t) selectTag(t, false);
+    }
+  }
+});

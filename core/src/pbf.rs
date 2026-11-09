@@ -109,6 +109,18 @@ pub fn file_stamp(path: &Path) -> Result<(u64, u64)> {
     Ok((m.len(), modified))
 }
 
+/// Replication feed recorded in the header: (base URL, sequence number).
+pub fn header_replication(path: &Path) -> Option<(String, u64)> {
+    let mut reader = BlobReader::from_path(path).ok()?;
+    let blob = reader.next()?.ok()?;
+    if let Ok(BlobDecode::OsmHeader(h)) = blob.decode() {
+        let url = h.osmosis_replication_base_url()?.to_string();
+        let seq = h.osmosis_replication_sequence_number()?;
+        return Some((url, seq as u64));
+    }
+    None
+}
+
 fn header_timestamp(path: &Path) -> Option<String> {
     let mut reader = BlobReader::from_path(path).ok()?;
     let blob = reader.next()?.ok()?;
@@ -120,7 +132,7 @@ fn header_timestamp(path: &Path) -> Option<String> {
     None
 }
 
-fn format_unix(secs: i64) -> String {
+pub fn format_unix(secs: i64) -> String {
     // Civil-from-days (Howard Hinnant), enough for a UTC date-time label.
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);

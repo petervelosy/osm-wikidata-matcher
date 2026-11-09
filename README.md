@@ -109,10 +109,28 @@ subclass chain.
     are ranked by fitting occupation (architect, artist), citizenship of the
     area's country, being dead (for namesakes) and the number of Wikipedia
     articles.
-  - **Grouping:** suggestions with the same key and text are one decision for
-    every object they cover (e.g. `operator=Volánbusz` on 274 bus stops).
+  - **One decision per object:** the same text can mean different things on
+    different objects (not every Schmiedgasse honours a Mr Schmied). A street
+    counts as one object: its same-named ways within about 60 m of each other.
+    When part of a street already has `name:etymology:wikidata`, the rest are
+    offered the same value.
+  - **Names borrowed from a street are skipped:** "Kodály Zoltán Utcai Óvoda"
+    is the kindergarten of Kodály Zoltán Street.
+  - **Linked tab:** objects that already carry one of these keys, with the
+    value's name.
   - **Export:** all ticks from both modes go into the same file. An object
     getting both a `wikidata` match and an `operator:wikidata` gets both.
+- **Update status from OSM:** reads the edits made since the extract was cut
+  and saves them next to the `.pbf` (`hungary-latest.osm.pbf` →
+  `hungary-latest.status.json`). Every analysis of that extract then applies
+  them: newly linked items show as Linked, removed links reopen, and deleted
+  objects disappear.
+  - **Update feed:** the extract's own update feed (named in the `.pbf`
+    header; Geofabrik publishes one change file a day), covering every mapper's
+    edits. It runs about a day behind.
+  - **Your own exports:** the OSM API is asked about the objects you exported
+    from this app, so your uploads show at once.
+  - `owm status <pbf>` does the same from the command line.
 - **Wikipedia language:** the country's official language whose `name:xx` most
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language

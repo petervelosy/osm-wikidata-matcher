@@ -1,6 +1,7 @@
 //! Command-line front end over the same core the app uses.
 //!
 //!   owm boundaries <file.pbf> [name filter]
+//!   owm status <file.pbf>
 //!   owm features <file.pbf> <relation id> key=value
 //!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
 //!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
@@ -57,6 +58,19 @@ fn main() -> Result<()> {
                 ix.boundaries.len(),
                 ix.wikidata.len(),
                 ix.timestamp.as_deref().unwrap_or("?")
+            );
+        }
+        "status" => {
+            // owm status <pbf> : fetch OSM changes since the extract into <name>.status.json
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
+            let r = matcher_core::status::update(pbf, &ix, &[], &progress)?;
+            eprintln!(
+                "{} diffs applied, data up to {}, {} changed elements tracked in {}",
+                r.diffs_applied,
+                r.data_timestamp.as_deref().unwrap_or("?"),
+                r.changed_elements,
+                matcher_core::status::status_path(pbf).display()
             );
         }
         "features" => {

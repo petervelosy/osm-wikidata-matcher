@@ -24,6 +24,7 @@ export interface OpenedFile {
   path: string;
   boundaries: BoundaryInfo[];
   timestamp: string | null;
+  status_timestamp: string | null;
   linked_items: number;
 }
 
@@ -113,7 +114,7 @@ export interface Session {
   tag_suggestions: TagSuggestion[];
 }
 
-export type TagSource = "etymology_tag" | "name" | "surname" | "text_tag";
+export type TagSource = "existing" | "street" | "etymology_tag" | "name" | "surname" | "text_tag";
 
 export interface Entity {
   qid: string;
@@ -138,6 +139,8 @@ export interface TagSuggestion {
   from_tag: string;
   candidates: Entity[];
   confident: boolean;
+  /** Already on OSM; the candidate is the value. */
+  linked: boolean;
 }
 
 export type DecisionKind = "accepted" | "rejected" | "exported";
@@ -173,4 +176,11 @@ export interface ExportReport {
 export interface Progress {
   stage: string;
   fraction: number | null;
+}
+
+export interface StatusReport {
+  diffs_applied: number;
+  data_timestamp: string | null;
+  api_checked: number;
+  changed_elements: number;
 }
