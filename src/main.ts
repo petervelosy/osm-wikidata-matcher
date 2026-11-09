@@ -22,18 +22,23 @@ import type {
 // ---------------------------------------------------------------------------
 // State
 
-type ViewState = "suggested" | "ambiguous" | "no_candidate" | "linked" | "accepted" | "rejected" | "other";
+type ViewState = "suggested" | "ambiguous" | "no_candidate" | "linked" | "enrich" | "accepted" | "rejected" | "other";
 
 const TABS: { id: string; label: string; states: ViewState[] }[] = [
   { id: "review", label: "To review", states: ["suggested", "ambiguous"] },
   { id: "suggested", label: "Suggested", states: ["suggested"] },
   { id: "ambiguous", label: "Unsure", states: ["ambiguous"] },
+  { id: "enrich", label: "Add tags", states: ["enrich"] },
   { id: "accepted", label: "Accepted", states: ["accepted"] },
   { id: "rejected", label: "Rejected", states: ["rejected"] },
   { id: "no_candidate", label: "No match", states: ["no_candidate"] },
   { id: "linked", label: "Linked", states: ["linked"] },
   { id: "other", label: "Other", states: ["other"] },
-  { id: "all", label: "All", states: ["suggested", "ambiguous", "no_candidate", "linked", "accepted", "rejected", "other"] },
+  {
+    id: "all",
+    label: "All",
+    states: ["suggested", "ambiguous", "no_candidate", "linked", "enrich", "accepted", "rejected", "other"],
+  },
 ];
 
 const state = {
@@ -58,6 +63,8 @@ function viewState(it: MatchItem): ViewState {
   const d = state.decisions[it.item.qid];
   if (d) return d.kind === "rejected" ? "rejected" : "accepted";
   if (it.status === "excluded" || it.status === "demolished") return "other";
+  // Linked already, but the linked object lacks tags we could add.
+  if (it.status === "linked" && it.missing.length) return "enrich";
   return it.status;
 }
 
@@ -149,6 +156,7 @@ const STATE_COLORS: Record<ViewState, string> = {
   ambiguous: "#e0a100",
   no_candidate: "#9aa0a6",
   linked: "#3b82f6",
+  enrich: "#7c3aed",
   accepted: "#0f766e",
   rejected: "#c2410c",
   other: "#c4c4c4",
@@ -571,10 +579,23 @@ function tagChoices(it: MatchItem) {
   let c = state.tagChoice[it.item.qid];
   if (!c) {
     c = {};
-    for (const p of it.proposed) c[p.key] = { on: p.default_on, value: p.value };
+    const linked = it.status === "linked";
+    for (const p of it.proposed) {
+      // On a linked object only the missing keys are worth ticking.
+      const on = p.default_on && (!linked || it.missing.includes(p.key));
+      c[p.key] = { on, value: p.value };
+    }
     state.tagChoice[it.item.qid] = c;
   }
   return c;
+}
+
+/// " Pátzay Pál; Kisfaludi Strobl Zsigmond" after a Q-id list.
+function entityNames(value: string) {
+  const labels = state.session?.entity_labels ?? {};
+  if (!/^Q\d+(;Q\d+)*$/.test(value)) return "";
+  const names = value.split(";").map((q) => labels[q] ?? q);
+  return ` <span class="ename">${esc(names.join("; "))}</span>`;
 }
 
 function link(url: string, text: string) {
@@ -641,23 +662,40 @@ function renderDetail() {
         : it.status === "demolished"
           ? `<div class="banner other">Wikidata records it as demolished or dissolved</div>`
           : "";
+  const isLinked = it.status === "linked";
+  // The objects the tags would go on: the linked ones, or the chosen candidate.
+  const targets: Feature[] = (isLinked ? it.linked : (it.candidates[state.candidateIdx]?.members ?? []))
+    .map((r) => state.session!.features[r])
+    .filter((f): f is Feature => !!f);
   const tagRows = it.proposed
+    .filter((p) => !(isLinked && p.key === "wikidata"))
     .map((p) => {
       const ch = choices[p.key];
       const values = [p.value, ...p.alternatives];
       const valueUi =
         values.length > 1
           ? `<select data-tagval="${esc(p.key)}">${values
-              .map((v) => `<option ${v === ch.value ? "selected" : ""}>${esc(v)}</option>`)
+              .map((v) => `<option value="${esc(v)}" ${v === ch.value ? "selected" : ""}>${esc(v)}</option>`)
               .join("")}</select>`
-          : `<code>${esc(p.value)}</code>`;
+          : `<span class="v"><code>${esc(p.value)}</code>${entityNames(p.value)}</span>`;
+      const have = targets.map((f) => f.tags[p.key]).find((v) => v != null);
+      const note =
+        have == null
+          ? ""
+          : have === ch.value
+            ? `<div class="tagnote">already on OSM</div>`
+            : `<div class="tagnote">OSM has <code>${esc(have)}</code>; it is kept</div>`;
       return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
-        <span class="k">${esc(p.key)}</span>${valueUi}</label>`;
+        <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}`;
     })
     .join("");
-  const cands = it.candidates.length
-    ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
-    : `<p class="muted">No OSM object nearby looks like this item.</p>`;
+  const enrichCount = Object.values(choices).filter((c) => c.on).length - (choices.wikidata?.on ? 1 : 0);
+  const cands = isLinked
+    ? `<p class="muted">Linked object${it.linked.length > 1 ? "s" : ""}: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</p>
+       <button class="btn primary" id="enrich-btn" ${enrichCount ? "" : "disabled"}>Add ${enrichCount} tag${enrichCount === 1 ? "" : "s"} to ${it.linked.length > 1 ? "them" : "it"} (A)</button>`
+    : it.candidates.length
+      ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
+      : `<p class="muted">No OSM object nearby looks like this item.</p>`;
 
   el.innerHTML = `
     ${status}
@@ -681,7 +719,7 @@ function renderDetail() {
     </div>
     <h3>Tags to add</h3>
     <div class="tagbox">${tagRows}</div>
-    <h3>Candidates</h3>
+    <h3>${isLinked ? "Linked in OSM" : "Candidates"}</h3>
     <div class="cands">${cands}</div>
     <div class="item-actions">
       <button class="btn" id="reject-btn">Reject (X)</button>
@@ -719,6 +757,7 @@ function renderDetail() {
     }),
   );
   el.querySelector("#reject-btn")?.addEventListener("click", reject);
+  el.querySelector("#enrich-btn")?.addEventListener("click", enrich);
   el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
   el.querySelector("#undo")?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -752,9 +791,20 @@ async function decideAndAdvance(qid: string, decision: Decision | null) {
   else select(state.selected, false);
 }
 
+/// Adds the ticked tags to the objects that already carry this item's wikidata.
+function enrich() {
+  const it = state.selected;
+  if (!it || it.status !== "linked") return;
+  const tags: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && k !== "wikidata") tags[k] = v.value;
+  if (!Object.keys(tags).length) return;
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: it.linked, tags, at: 0 });
+}
+
 function accept(i: number) {
   const it = state.selected;
   if (!it) return;
+  if (it.status === "linked") return enrich();
   const c = it.candidates[i];
   if (!c) return;
   const tags: Record<string, string> = {};

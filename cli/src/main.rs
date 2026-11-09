@@ -3,7 +3,7 @@
 //!   owm boundaries <file.pbf> [name filter]
 //!   owm features <file.pbf> <relation id> key=value
 //!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--json out.json]
-//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N]
+//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich]
 
 use anyhow::{bail, Context, Result};
 use matcher_core::matching::ItemStatus;
@@ -116,17 +116,37 @@ fn main() -> Result<()> {
                 let out = PathBuf::from(args.get(3).context("missing output path")?);
                 let min: f64 = flag(&args, "--min-score").map(|s| s.parse()).transpose()?.unwrap_or(0.85);
                 let limit: usize = flag(&args, "--limit").map(|s| s.parse()).transpose()?.unwrap_or(usize::MAX);
-                let edits: Vec<_> = s
-                    .items
-                    .iter()
-                    .filter(|i| i.status == ItemStatus::Suggested && i.candidates[0].score >= min)
-                    .take(limit)
-                    .map(|i| matcher_core::export::Edit {
-                        qid: i.item.qid.clone(),
-                        members: i.candidates[0].members.clone(),
-                        tags: i.proposed.iter().filter(|p| p.default_on).map(|p| (p.key.clone(), p.value.clone())).collect(),
-                    })
-                    .collect();
+                let enrich = args.iter().any(|a| a == "--enrich");
+                let edits: Vec<_> = if enrich {
+                    // Missing tags on objects that already carry the item's wikidata.
+                    s.items
+                        .iter()
+                        .filter(|i| i.status == ItemStatus::Linked && !i.missing.is_empty())
+                        .map(|i| matcher_core::export::Edit {
+                            qid: i.item.qid.clone(),
+                            members: i.linked.clone(),
+                            tags: i
+                                .proposed
+                                .iter()
+                                .filter(|p| p.default_on && i.missing.contains(&p.key))
+                                .map(|p| (p.key.clone(), p.value.clone()))
+                                .collect(),
+                        })
+                        .filter(|e| !e.tags.is_empty())
+                        .take(limit)
+                        .collect()
+                } else {
+                    s.items
+                        .iter()
+                        .filter(|i| i.status == ItemStatus::Suggested && i.candidates[0].score >= min)
+                        .take(limit)
+                        .map(|i| matcher_core::export::Edit {
+                            qid: i.item.qid.clone(),
+                            members: i.candidates[0].members.clone(),
+                            tags: i.proposed.iter().filter(|p| p.default_on).map(|p| (p.key.clone(), p.value.clone())).collect(),
+                        })
+                        .collect()
+                };
                 if edits.is_empty() {
                     bail!("no suggestion reaches score {min}");
                 }

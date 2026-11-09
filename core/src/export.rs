@@ -165,15 +165,16 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
     }
 
     let mut kept = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     let mut modified: BTreeSet<OsmRef> = BTreeSet::new();
     for (r, (qid, tags)) in &wanted {
         let Some(el) = current.get_mut(r) else {
             skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: "deleted on OSM since the extract".into() });
             continue;
         };
-        if let Some(have) = el.tags.get("wikidata") {
-            let reason = if have == qid { "already tagged on OSM".into() } else { format!("now has wikidata={have}") };
-            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason });
+        // Same item: only add what is missing (secondary tags on linked objects).
+        if let Some(have) = el.tags.get("wikidata").filter(|h| *h != qid) {
+            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: format!("now has wikidata={have}") });
             continue;
         }
         let mut changed = false;
@@ -181,6 +182,7 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
             match el.tags.get(k) {
                 None => {
                     el.tags.insert(k.clone(), v.clone());
+                    added.push(k.clone());
                     changed = true;
                 }
                 Some(have) if have != v => kept.push(Skipped {
@@ -193,6 +195,8 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
         }
         if changed {
             modified.insert(*r);
+        } else {
+            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: "already has every tag".into() });
         }
     }
 
@@ -285,8 +289,10 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
     std::fs::write(out, xml).with_context(|| format!("writing {}", out.display()))?;
 
     let items: BTreeSet<&String> = modified.iter().map(|r| &wanted[r].0).collect();
+    let keys: BTreeSet<&String> = added.iter().collect();
     let changeset_comment = format!(
-        "Add wikidata, wikipedia and wikimedia_commons tags to {} objects in {area_name}, matched with Wikidata and checked one by one",
+        "Add {} tags to {} objects in {area_name}, matched with Wikidata and checked one by one",
+        keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "),
         items.len()
     );
     Ok(ExportReport {

@@ -75,6 +75,22 @@ subclass chain.
   Where OSM has no master, the line's direction routes (same `route` and `ref`)
   are offered together. A `ref` that appears in the item's name counts as a name
   match. Same-named connected street and river pieces are grouped too.
+- **Secondary tags:** these come from the item's claims. Each starts ticked
+  unless noted:
+
+  | OSM key | Wikidata source |
+  |---|---|
+  | `name:etymology:wikidata` | named after (P138); unticked when it equals `subject:wikidata` |
+  | `artist:wikidata` | creator (P170) |
+  | `architect:wikidata` | architect (P84) |
+  | `subject:wikidata` | commemorates (P547), else depicts (P180), else main subject (P921) |
+  | `buried:wikidata` | people whose place of burial (P119) is this item; tombs and graves only, never cemeteries |
+  | `operator:wikidata` | operator (P137); unticked, because historical values linger on Wikidata |
+  | `owner:wikidata` | owned by (P127); unticked, for the same reason |
+
+  Lists of more than three values start unticked. Items that are already linked
+  but whose OSM object lacks some of these tags (or `wikipedia` /
+  `wikimedia_commons`) appear under **Add tags**.
 - **Wikipedia language:** the country's official language whose `name:xx` most
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language
@@ -91,6 +107,7 @@ cargo build --release -p matcher-cli
 ./target/release/owm match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
 ./target/release/owm features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
 ./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
+./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --enrich   # missing tags on linked objects
 ```
 
 Note that `export` takes the top suggestions without review; use it only to

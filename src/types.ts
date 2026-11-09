@@ -89,6 +89,8 @@ export interface MatchItem {
   linked: OsmRef[];
   candidates: Candidate[];
   proposed: ProposedTag[];
+  /** For linked items: proposed keys a linked object in the area lacks. */
+  missing: string[];
 }
 
 export interface Area {
@@ -107,6 +109,7 @@ export interface Session {
   features: Record<OsmRef, Feature>;
   feature_count: number;
   extract_timestamp: string | null;
+  entity_labels: Record<string, string>;
 }
 
 export type DecisionKind = "accepted" | "rejected" | "exported";

@@ -10,6 +10,10 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+/// Item-valued properties whose values become secondary OSM tags.
+pub const CLAIMS: &[&str] = &["P170", "P84", "P138", "P547", "P180", "P921", "P137", "P127"];
+const CLAIM_PROPS: &str = "wdt:P170 wdt:P84 wdt:P138 wdt:P547 wdt:P180 wdt:P921 wdt:P137 wdt:P127";
+
 pub const USER_AGENT: &str = concat!(
     "BasilicalOsmWikidataMatcher/",
     env!("CARGO_PKG_VERSION"),
@@ -224,6 +228,10 @@ pub struct WdItem {
     /// Found only because its label equals an OSM name in the area; Wikidata
     /// has no coordinates or location claims for it.
     pub found_by_name: bool,
+    /// Item-valued claims behind secondary OSM tags (P170 creator, P84
+    /// architect, P138 named after, ...). "P119<" holds the people buried
+    /// here, filled for tombs and graves only.
+    pub claims: BTreeMap<String, Vec<String>>,
     /// Street address (P6375), preferring the primary language.
     pub address: Option<String>,
 }
@@ -242,6 +250,8 @@ pub struct WdClass {
 pub struct WdData {
     pub items: Vec<WdItem>,
     pub classes: HashMap<String, WdClass>,
+    /// Labels of the entities named in claims (artists, namesakes...).
+    pub entity_labels: HashMap<String, String>,
     pub endpoint: Endpoint,
 }
 
@@ -450,7 +460,7 @@ fn fetch_from(
             ep,
             &format!(
                 "SELECT ?item ?p ?v WHERE {{ VALUES ?item {{ {v} }} \
-                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 wdt:P6375 }} \
+                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 wdt:P6375 {CLAIM_PROPS} }} \
                  ?item ?p ?v }}"
             ),
         )?;
@@ -487,6 +497,14 @@ fn fetch_from(
                     }
                 }
                 "P576" => it.demolished = true,
+                p if CLAIMS.contains(&p) => {
+                    if let Some(v) = qid(val) {
+                        let list = it.claims.entry(p.to_string()).or_default();
+                        if !list.contains(&v) {
+                            list.push(v);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -546,7 +564,61 @@ fn fetch_from(
         }
     }
 
-    Ok(WdData { items: items.into_values().collect(), classes, endpoint: ep })
+    // People buried here, for tombs and graves only: a cemetery has
+    // thousands, and buried:wikidata belongs on the grave (OSM wiki).
+    let is_grave = |it: &WdItem| {
+        it.classes.iter().filter_map(|c| classes.get(c)).flat_map(|c| &c.tags).any(|t| {
+            matches!(t.as_str(), "historic=tomb" | "historic=grave" | "cemetery=grave" | "building=mausoleum")
+        })
+    };
+    let graves: Vec<String> = items.values().filter(|i| is_grave(i)).map(|i| i.qid.clone()).collect();
+    for chunk in graves.chunks(300) {
+        report(progress, "Finding who is buried in tombs", None);
+        let body = format!(
+            "SELECT ?item ?p WHERE {{ VALUES ?item {{ {} }} ?p wdt:P119 ?item . ?p wdt:P31 wd:Q5 }}",
+            values(chunk)
+        );
+        for r in sparql.query(ep, &body)? {
+            let (Some(q), Some(p)) = (r.get("item").and_then(qid), r.get("p").and_then(qid)) else { continue };
+            if let Some(it) = items.get_mut(&q) {
+                let list = it.claims.entry("P119<".to_string()).or_default();
+                if !list.contains(&p) {
+                    list.push(p);
+                }
+            }
+        }
+    }
+
+    report(progress, "Fetching names of artists, architects and namesakes", None);
+    let referenced: Vec<String> = items
+        .values()
+        .flat_map(|i| i.claims.values().flatten().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut entity_labels = HashMap::new();
+    for chunk in referenced.chunks(400) {
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT ?e ?l WHERE {{ VALUES ?e {{ {} }} ?e rdfs:label ?l . FILTER(LANG(?l) IN ({ll},\"mul\")) }}",
+                values(chunk)
+            ),
+        )?;
+        let mut by: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for r in rows {
+            if let (Some(e), Some(l)) = (r.get("e").and_then(qid), r.get("l")) {
+                by.entry(e).or_default().push((l.lang.clone().unwrap_or_default(), l.value.clone()));
+            }
+        }
+        for (e, ls) in by {
+            if let Some(l) = pick_lang(&ls, langs) {
+                entity_labels.insert(e, l);
+            }
+        }
+    }
+
+    Ok(WdData { items: items.into_values().collect(), classes, entity_labels, endpoint: ep })
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {

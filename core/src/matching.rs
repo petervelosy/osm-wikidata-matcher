@@ -56,6 +56,9 @@ pub struct MatchItem {
     pub linked: Vec<OsmRef>,
     pub candidates: Vec<Candidate>,
     pub proposed: Vec<ProposedTag>,
+    /// For linked items: proposed keys that a linked element in the area
+    /// lacks, i.e. what "add tags" would bring.
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +70,8 @@ pub struct Session {
     pub features: BTreeMap<OsmRef, Feature>,
     pub feature_count: usize,
     pub extract_timestamp: Option<String>,
+    /// Labels of the Q-ids in secondary tag values.
+    pub entity_labels: HashMap<String, String>,
 }
 
 pub struct Settings {
@@ -309,8 +314,41 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
             default_on: true,
         });
     }
+    for (key, props, on) in SECONDARY {
+        // The first property with values wins: "commemorates" says more
+        // about a memorial than "depicts".
+        let Some(vals) = props.iter().find_map(|p| item.claims.get(*p).filter(|v| !v.is_empty())) else { continue };
+        out.push(ProposedTag {
+            key: key.to_string(),
+            value: vals.join(";"),
+            alternatives: vec![],
+            // A long list is more likely a catalogue than the object's subject.
+            default_on: *on && vals.len() <= 3,
+        });
+    }
+    // A statue of Hunyadi named "Hunyadi János": subject:wikidata already says
+    // it, name:etymology would only repeat it.
+    let subject = out.iter().find(|t| t.key == "subject:wikidata").map(|t| t.value.clone());
+    if let Some(e) = out.iter_mut().find(|t| t.key == "name:etymology:wikidata") {
+        if subject.as_deref() == Some(e.value.as_str()) {
+            e.default_on = false;
+        }
+    }
     out
 }
+
+/// Secondary OSM key, the Wikidata properties it comes from (in order of
+/// preference), and whether it is ticked by default. Owners and operators
+/// often keep historical values on Wikidata, so they start unticked.
+const SECONDARY: &[(&str, &[&str], bool)] = &[
+    ("name:etymology:wikidata", &["P138"], true),
+    ("artist:wikidata", &["P170"], true),
+    ("architect:wikidata", &["P84"], true),
+    ("subject:wikidata", &["P547", "P180", "P921"], true),
+    ("buried:wikidata", &["P119<"], true),
+    ("operator:wikidata", &["P137"], false),
+    ("owner:wikidata", &["P127"], false),
+];
 
 pub fn build_session(
     area: Area,
@@ -514,8 +552,20 @@ pub fn build_session(
         if item.found_by_name && cands.is_empty() {
             continue;
         }
+        let proposed = proposed_tags(item, &settings.primary_lang);
+        let linked_here: Vec<&Feature> = linked.iter().filter_map(|r| by_ref.get(r)).map(|&i| &features[i]).collect();
+        let missing = if linked_here.is_empty() {
+            vec![]
+        } else {
+            proposed
+                .iter()
+                .filter(|p| p.key != "wikidata" && linked_here.iter().any(|f| !f.tags.contains_key(&p.key)))
+                .map(|p| p.key.clone())
+                .collect()
+        };
         items.push(MatchItem {
-            proposed: proposed_tags(item, &settings.primary_lang),
+            proposed,
+            missing,
             item: item.clone(),
             class_labels,
             status,
@@ -541,6 +591,7 @@ pub fn build_session(
         features: out,
         feature_count,
         extract_timestamp: index.timestamp.clone(),
+        entity_labels: wd.entity_labels.clone(),
     }
 }
 
@@ -689,6 +740,27 @@ mod tests {
             geom: Geometry::Point([0.0, 0.0]),
             ends: None,
         }
+    }
+
+    #[test]
+    fn secondary_tags() {
+        let mut it = WdItem { qid: "Q1".into(), ..Default::default() };
+        it.claims.insert("P138".into(), vec!["Q9".into()]);
+        it.claims.insert("P180".into(), vec!["Q9".into()]);
+        it.claims.insert("P547".into(), vec!["Q7".into()]);
+        it.claims.insert("P170".into(), vec!["Q2".into(), "Q3".into()]);
+        it.claims.insert("P137".into(), vec!["Q4".into()]);
+        let tags = proposed_tags(&it, "hu");
+        let get = |k: &str| tags.iter().find(|t| t.key == k).map(|t| (t.value.as_str(), t.default_on));
+        assert_eq!(get("artist:wikidata"), Some(("Q2;Q3", true)));
+        // "commemorates" wins over "depicts".
+        assert_eq!(get("subject:wikidata"), Some(("Q7", true)));
+        assert_eq!(get("name:etymology:wikidata"), Some(("Q9", true)));
+        assert_eq!(get("operator:wikidata"), Some(("Q4", false)));
+        it.claims.remove("P547");
+        let tags = proposed_tags(&it, "hu");
+        let etym = tags.iter().find(|t| t.key == "name:etymology:wikidata").unwrap();
+        assert!(!etym.default_on, "same as subject:wikidata");
     }
 
     #[test]
