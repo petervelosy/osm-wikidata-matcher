@@ -91,6 +91,28 @@ subclass chain.
   Lists of more than three values start unticked. Items that are already linked
   but whose OSM object lacks some of these tags (or `wikipedia` /
   `wikimedia_commons`) appear under **Add tags**.
+- **Tags from OSM names** (the second list mode): the app also works from
+  the OSM side.
+  - **What it reads:** text tags (`name:etymology`, `architect`,
+    `artist_name`/`artist`, `subject`, `buried`, `operator`, `owner`) and names.
+  - **Street names:** the street words are stripped ("Petőfi Sándor utca" →
+    Petőfi Sándor, "Johann-Sebastian-Bach-Straße" → Johann Sebastian Bach). A
+    lone surname ("Kossuth utca") goes through Wikidata family-name items and is
+    never marked sure.
+  - **Other names:** a run of two or three capitalised words can be a person
+    ("Petőfi Sándor Általános Iskola"). On a statue or memorial this means
+    `subject:wikidata`, on a tomb `buried:wikidata`, otherwise
+    `name:etymology:wikidata`.
+  - **Not read:** bus stops, routes and stations, whose names come from a
+    street.
+  - **Lookup and ranking:** exact labels are looked up on Wikidata. Candidates
+    are ranked by fitting occupation (architect, artist), citizenship of the
+    area's country, being dead (for namesakes) and the number of Wikipedia
+    articles.
+  - **Grouping:** suggestions with the same key and text are one decision for
+    every object they cover (e.g. `operator=Volánbusz` on 274 bus stops).
+  - **Export:** all ticks from both modes go into the same file. An object
+    getting both a `wikidata` match and an `operator:wikidata` gets both.
 - **Wikipedia language:** the country's official language whose `name:xx` most
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language
@@ -107,7 +129,9 @@ cargo build --release -p matcher-cli
 ./target/release/owm match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
 ./target/release/owm features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
 ./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
-./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --enrich   # missing tags on linked objects
+./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --enrich      # missing tags on linked objects
+./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --secondary   # sure tags from OSM names
+./target/release/owm match hungary-latest.osm.pbf 1491393 --tags                 # list tags from OSM names
 ```
 
 Note that `export` takes the top suggestions without review; use it only to

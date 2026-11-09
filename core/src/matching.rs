@@ -72,6 +72,8 @@ pub struct Session {
     pub extract_timestamp: Option<String>,
     /// Labels of the Q-ids in secondary tag values.
     pub entity_labels: HashMap<String, String>,
+    /// Secondary tags found from OSM names and text tags.
+    pub tag_suggestions: Vec<crate::secondary::TagSuggestion>,
 }
 
 pub struct Settings {
@@ -356,6 +358,7 @@ pub fn build_session(
     wd: &WdData,
     index: &FileIndex,
     settings: &Settings,
+    keep: &HashSet<OsmRef>,
 ) -> Session {
     let grid = Grid::new(&features);
     let chains = Chains::new(&features);
@@ -580,7 +583,7 @@ pub fn build_session(
     let feature_count = features.len();
     let mut out = BTreeMap::new();
     for (i, f) in features.into_iter().enumerate() {
-        if used.contains(&i) {
+        if used.contains(&i) || keep.contains(&f.osm) {
             out.insert(f.osm, f);
         }
     }
@@ -592,6 +595,7 @@ pub fn build_session(
         feature_count,
         extract_timestamp: index.timestamp.clone(),
         entity_labels: wd.entity_labels.clone(),
+        tag_suggestions: Vec::new(),
     }
 }
 

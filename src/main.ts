@@ -13,6 +13,7 @@ import type {
   ExportReport,
   Feature,
   MatchItem,
+  TagSuggestion,
   OpenedFile,
   Progress,
   Session,
@@ -53,6 +54,13 @@ const state = {
   visible: [] as MatchItem[],
   selected: null as MatchItem | null,
   candidateIdx: 0,
+  mode: "items" as "items" | "tags",
+  tagTab: "review",
+  tagKey: "",
+  tagSource: "",
+  tagVisible: [] as TagSuggestion[],
+  tagSelected: null as TagSuggestion | null,
+  entityIdx: 0,
   // Per item: which proposed tags are switched on and their chosen value.
   tagChoice: {} as Record<string, Record<string, { on: boolean; value: string }>>,
 };
@@ -266,7 +274,7 @@ function refreshMap() {
   });
   src("items")?.setData({
     type: "FeatureCollection",
-    features: state.visible.flatMap((it) =>
+    features: (state.mode === "tags" ? [] : state.visible).flatMap((it) =>
       it.item.coords.map((c) => ({
         type: "Feature" as const,
         properties: { qid: it.item.qid, color: STATE_COLORS[viewState(it)] },
@@ -286,6 +294,7 @@ function chosenMembers(it: MatchItem): Set<string> {
 
 function refreshSelection() {
   if (!mapReady || !state.session) return;
+  if (state.mode === "tags") return refreshTagSelection();
   const it = state.selected;
   if (!it) {
     src("cands")?.setData(empty);
@@ -441,6 +450,12 @@ async function analyze() {
       .map(([c, n]) => `<option value="${esc(c)}">${esc(c)} (${n})</option>`)
       .join("");
   state.classFilter = "";
+  state.tagSelected = null;
+  const keys = new Map<string, number>();
+  for (const t of s.tag_suggestions) keys.set(t.key, (keys.get(t.key) ?? 0) + 1);
+  ($("tagkey-select") as HTMLSelectElement).innerHTML =
+    `<option value="">All keys</option>` +
+    [...keys.entries()].map(([k, n]) => `<option value="${esc(k)}">${esc(k)} (${n})</option>`).join("");
   const b = s.area.bbox;
   map.fitBounds([[b.min_lon, b.min_lat], [b.max_lon, b.max_lat]], { padding: 40, duration: 0 });
   renderList();
@@ -470,6 +485,7 @@ function renderTabs() {
 }
 
 function renderList() {
+  if (state.mode === "tags") return renderTagList();
   renderTabs();
   const s = state.session;
   const list = $("item-list");
@@ -566,6 +582,7 @@ function pickCandidate(i: number) {
 }
 
 function move(delta: number) {
+  if (state.mode === "tags") return moveTag(delta);
   if (!state.visible.length) return;
   const i = state.selected ? state.visible.indexOf(state.selected) : -1;
   const j = Math.max(0, Math.min(state.visible.length - 1, i + delta));
@@ -635,6 +652,7 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
 }
 
 function renderDetail() {
+  if (state.mode === "tags") return renderTagDetail();
   const el = $("detail");
   const it = state.selected;
   if (!it || !state.session) {
@@ -914,6 +932,14 @@ document.addEventListener("keydown", (e) => {
   } else if (k === "arrowup") {
     e.preventDefault();
     move(-1);
+  } else if (state.mode === "tags" && /^[1-8]$/.test(k)) {
+    pickEntity(Number(k) - 1);
+  } else if (state.mode === "tags" && (k === "a" || k === "enter")) {
+    acceptTag();
+  } else if (state.mode === "tags" && k === "x") {
+    decideTag("rejected");
+  } else if (state.mode === "tags" && (k === "u" || k === "backspace")) {
+    undoTag();
   } else if (/^[1-8]$/.test(k)) {
     pickCandidate(Number(k) - 1);
   } else if (k === "a" || k === "enter") {
@@ -951,3 +977,276 @@ document.addEventListener("keydown", (e) => {
     }
   }
 })();
+
+// ---------------------------------------------------------------------------
+// Secondary tags from OSM names and text tags
+
+const TAG_TABS: { id: string; label: string; test: (t: TagSuggestion) => boolean }[] = [
+  { id: "review", label: "To review", test: (t) => !state.decisions[t.id] },
+  { id: "sure", label: "Sure", test: (t) => !state.decisions[t.id] && t.confident },
+  { id: "unsure", label: "Unsure", test: (t) => !state.decisions[t.id] && !t.confident },
+  { id: "accepted", label: "Accepted", test: (t) => !!state.decisions[t.id] && state.decisions[t.id].kind !== "rejected" },
+  { id: "rejected", label: "Rejected", test: (t) => state.decisions[t.id]?.kind === "rejected" },
+  { id: "all", label: "All", test: () => true },
+];
+
+const SOURCE_LABEL: Record<string, string> = {
+  etymology_tag: "name:etymology",
+  name: "name",
+  surname: "surname in the name",
+  text_tag: "tag",
+};
+
+document.querySelectorAll<HTMLButtonElement>("#modes button").forEach((b) =>
+  b.addEventListener("click", () => {
+    state.mode = b.dataset.mode as "items" | "tags";
+    document.querySelectorAll("#modes button").forEach((x) => x.classList.toggle("on", x === b));
+    const tags = state.mode === "tags";
+    $("class-select").hidden = tags;
+    $("loc-select").hidden = tags;
+    $("tagkey-select").hidden = !tags;
+    $("source-select").hidden = !tags;
+    renderList();
+    renderDetail();
+    refreshMap();
+  }),
+);
+$("tagkey-select").addEventListener("change", (e) => {
+  state.tagKey = (e.target as HTMLSelectElement).value;
+  renderList();
+});
+$("source-select").addEventListener("change", (e) => {
+  state.tagSource = (e.target as HTMLSelectElement).value;
+  renderList();
+});
+
+function tagTargetName(t: TagSuggestion) {
+  return featureName(state.session?.features[t.primary]) || t.primary;
+}
+
+function renderTagList() {
+  const s = state.session;
+  const all = s?.tag_suggestions ?? [];
+  $("tabs").innerHTML = TAG_TABS.map(
+    (t) =>
+      `<button class="tab ${t.id === state.tagTab ? "on" : ""}" data-tab="${t.id}">${t.label}<span>${all.filter(t.test).length}</span></button>`,
+  ).join("");
+  $("tabs").querySelectorAll<HTMLButtonElement>("button").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.tagTab = b.dataset.tab!;
+      renderList();
+    }),
+  );
+  const list = $("item-list");
+  if (!s) {
+    list.innerHTML = "";
+    return;
+  }
+  const tab = TAG_TABS.find((t) => t.id === state.tagTab)!;
+  const q = normalize(state.search);
+  state.tagVisible = all.filter((t) => {
+    if (!tab.test(t)) return false;
+    if (state.tagKey && t.key !== state.tagKey) return false;
+    if (state.tagSource && t.source !== state.tagSource) return false;
+    if (q && !normalize([t.text, t.key, tagTargetName(t), t.candidates[0]?.label ?? ""].join(" ")).includes(q)) return false;
+    return true;
+  });
+  // Confident and widely used first: one decision then covers many objects.
+  state.tagVisible.sort(
+    (a, b) =>
+      Number(b.confident) - Number(a.confident) ||
+      b.candidates[0].score - a.candidates[0].score ||
+      b.members.length - a.members.length,
+  );
+  list.innerHTML = state.tagVisible
+    .map((t, i) => {
+      const d = state.decisions[t.id];
+      const dot = d ? (d.kind === "rejected" ? "rejected" : "accepted") : t.confident ? "suggested" : "ambiguous";
+      const c = t.candidates[0];
+      const n = t.members.length;
+      return `<li data-i="${i}" class="${state.tagSelected === t ? "sel" : ""}">
+        <i class="dot ${dot}"></i>
+        <div class="main">
+          <div class="title">${esc(t.text)} <span class="sub">→ ${esc(c.label)}</span></div>
+          <div class="sub">${esc(t.key)} · from ${esc(t.from_tag)}</div>
+          <div class="sub osm">${esc(tagTargetName(t))}${n > 1 ? ` and ${n - 1} more` : ""}</div>
+        </div>
+        <div class="score">${Math.round(c.score * 100)}</div>
+      </li>`;
+    })
+    .join("");
+  list.querySelectorAll<HTMLLIElement>("li").forEach((li) =>
+    li.addEventListener("click", () => selectTag(state.tagVisible[Number(li.dataset.i)], true)),
+  );
+  $("summary").textContent = `${state.tagVisible.length} of ${all.length} tag suggestions · ${s.area.name}`;
+  refreshMap();
+}
+
+function selectTag(t: TagSuggestion | null, fit: boolean) {
+  state.tagSelected = t;
+  state.entityIdx = 0;
+  const d = t ? state.decisions[t.id] : undefined;
+  if (t && d && d.kind !== "rejected") {
+    const i = t.candidates.findIndex((c) => c.qid === d.tags[t.key]);
+    if (i >= 0) state.entityIdx = i;
+  }
+  document.querySelectorAll("#item-list li").forEach((li) => {
+    const sel = state.tagVisible[Number((li as HTMLElement).dataset.i)] === t;
+    li.classList.toggle("sel", sel);
+    if (sel) li.scrollIntoView({ block: "nearest" });
+  });
+  renderTagDetail();
+  $("detail").scrollTop = 0;
+  refreshTagSelection();
+  if (t && fit) {
+    const b = new LngLatBounds();
+    for (const m of t.members) {
+      const f = state.session?.features[m];
+      if (f) {
+        b.extend([f.bbox.min_lon, f.bbox.min_lat]);
+        b.extend([f.bbox.max_lon, f.bbox.max_lat]);
+      }
+    }
+    if (!b.isEmpty()) map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
+  }
+}
+
+function moveTag(delta: number) {
+  if (!state.tagVisible.length) return;
+  const i = state.tagSelected ? state.tagVisible.indexOf(state.tagSelected) : -1;
+  selectTag(state.tagVisible[Math.max(0, Math.min(state.tagVisible.length - 1, i + delta))], true);
+}
+
+function pickEntity(i: number) {
+  const t = state.tagSelected;
+  if (!t || i < 0 || i >= t.candidates.length) return;
+  state.entityIdx = i;
+  renderTagDetail();
+}
+
+function refreshTagSelection() {
+  const t = state.tagSelected;
+  src("sel")?.setData(empty);
+  if (!t || !state.session) {
+    src("cands")?.setData(empty);
+    return;
+  }
+  const feats: GeoJSON.Feature[] = [];
+  for (const m of t.members) {
+    const f = state.session.features[m];
+    if (f) feats.push({ type: "Feature", properties: { chosen: true, linked: false }, geometry: geomToGeoJSON(f) });
+  }
+  src("cands")?.setData({ type: "FeatureCollection", features: feats });
+}
+
+function renderTagDetail() {
+  const el = $("detail");
+  const t = state.tagSelected;
+  if (!t || !state.session) {
+    if (state.session) el.innerHTML = `<div class="empty"><p>Select a tag suggestion from the list.</p></div>`;
+    return;
+  }
+  const d = state.decisions[t.id];
+  const banner = d
+    ? `<div class="banner ${d.kind}">${d.kind === "rejected" ? "Rejected" : d.kind === "exported" ? "Exported" : "Accepted"}: ${esc(
+        t.key,
+      )}=${esc(d.tags[t.key] ?? "")} · <a href="#" id="undo">undo</a></div>`
+    : "";
+  const members = t.members
+    .slice(0, 40)
+    .map((m) => `<li>${link(osmUrl(m), m)} ${esc(featureName(state.session!.features[m]))}</li>`)
+    .join("");
+  const ents = t.candidates
+    .map((c, i) => {
+      const years = c.born || c.died ? ` <span class="years">(${c.born ?? "?"}–${c.died ?? ""})</span>` : "";
+      return `<div class="cand entity ${i === state.entityIdx ? "chosen" : ""}" data-i="${i}">
+        <div class="cand-head">
+          <span class="num">${i + 1}</span>
+          <div class="cand-title"><b>${esc(c.label)}</b>${years}
+            <div class="sub">${esc(c.description ?? "")}</div></div>
+          <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
+        </div>
+        <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
+        <div class="cand-actions">${link(`https://www.wikidata.org/wiki/${c.qid}`, c.qid)}
+          <button class="btn small primary" data-accept="${i}">Accept</button></div>
+      </div>`;
+    })
+    .join("");
+  el.innerHTML = `
+    ${banner}
+    <div class="item-head">
+      <h2>${esc(t.key)}</h2>
+      <div class="desc">From ${esc(SOURCE_LABEL[t.source] ?? t.source)}${
+        t.from_tag !== "name" ? ` (<code>${esc(t.from_tag)}</code>)` : ""
+      }: <b>${esc(t.text)}</b></div>
+      ${t.source === "surname" ? `<div class="nocoord-note">Only a surname: many people could be meant, and the word may not be a name at all.</div>` : ""}
+    </div>
+    <h3>${t.members.length} object${t.members.length > 1 ? "s" : ""}</h3>
+    <ul class="members">${members}${t.members.length > 40 ? `<li>… and ${t.members.length - 40} more</li>` : ""}</ul>
+    <h3>Who or what is meant</h3>
+    <div class="cands">${ents}</div>
+    <div class="item-actions">
+      <button class="btn" id="reject-btn">Reject (X)</button>
+      <button class="btn" id="next-btn">Next ↓</button>
+    </div>`;
+  el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      openUrl(a.dataset.url!);
+    }),
+  );
+  el.querySelectorAll<HTMLDivElement>(".cand").forEach((c) =>
+    c.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("button,a")) return;
+      pickEntity(Number(c.dataset.i));
+    }),
+  );
+  el.querySelectorAll<HTMLButtonElement>("[data-accept]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.entityIdx = Number(b.dataset.accept);
+      acceptTag();
+    }),
+  );
+  el.querySelector("#reject-btn")?.addEventListener("click", () => decideTag("rejected"));
+  el.querySelector("#next-btn")?.addEventListener("click", () => moveTag(1));
+  el.querySelector("#undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    undoTag();
+  });
+}
+
+function acceptTag() {
+  decideTag("accepted");
+}
+
+async function decideTag(kind: "accepted" | "rejected") {
+  const t = state.tagSelected;
+  if (!t) return;
+  const c = t.candidates[state.entityIdx];
+  const decision: Decision =
+    kind === "accepted"
+      ? { kind, members: t.members, tags: { [t.key]: c.qid }, at: 0 }
+      : { kind, members: [], tags: {}, at: 0 };
+  const before = state.tagVisible.slice();
+  const i = before.indexOf(t);
+  try {
+    await setDecision(t.id, decision);
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  updateExportButton();
+  const next = before.slice(i + 1).find((x) => state.tagVisible.includes(x));
+  if (next) selectTag(next, true);
+  else selectTag(t, false);
+}
+
+async function undoTag() {
+  const t = state.tagSelected;
+  if (!t || !state.decisions[t.id]) return;
+  await setDecision(t.id, null);
+  renderList();
+  updateExportButton();
+  selectTag(t, false);
+}

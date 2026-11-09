@@ -110,6 +110,34 @@ export interface Session {
   feature_count: number;
   extract_timestamp: string | null;
   entity_labels: Record<string, string>;
+  tag_suggestions: TagSuggestion[];
+}
+
+export type TagSource = "etymology_tag" | "name" | "surname" | "text_tag";
+
+export interface Entity {
+  qid: string;
+  label: string;
+  description: string | null;
+  sitelinks: number;
+  born: string | null;
+  died: string | null;
+  human: boolean;
+  score: number;
+  reasons: string[];
+}
+
+/** A secondary tag found from an OSM name or text tag. */
+export interface TagSuggestion {
+  id: string;
+  key: string;
+  primary: OsmRef;
+  members: OsmRef[];
+  text: string;
+  source: TagSource;
+  from_tag: string;
+  candidates: Entity[];
+  confident: boolean;
 }
 
 export type DecisionKind = "accepted" | "rejected" | "exported";

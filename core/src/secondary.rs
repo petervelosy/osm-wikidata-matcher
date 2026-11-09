@@ -1,0 +1,571 @@
+//! Secondary wikidata tags found from the OSM side: a person's name in a
+//! street name, an architect=* or artist_name=* text, and so on, looked up
+//! by exact label on Wikidata.
+
+use crate::model::*;
+use crate::wikidata::{lang_list, pick_lang, qid, values, Sparql};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A name:etymology=* text tag.
+    EtymologyTag,
+    /// The full name of a person inside the object's name.
+    Name,
+    /// Only a surname before a street word ("Kossuth utca").
+    Surname,
+    /// architect=*, artist_name=*, subject=*, buried=*, operator=*, owner=*.
+    TextTag,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub qid: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub sitelinks: u32,
+    pub born: Option<String>,
+    pub died: Option<String>,
+    pub human: bool,
+    pub score: f64,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagSuggestion {
+    /// "<key>|<from_tag>|<text>", also the decision key.
+    pub id: String,
+    pub key: String,
+    pub primary: OsmRef,
+    pub members: Vec<OsmRef>,
+    /// The text the lookup started from ("Petőfi Sándor").
+    pub text: String,
+    pub source: Source,
+    /// The tag the text came from ("name", "architect"...).
+    pub from_tag: String,
+    pub candidates: Vec<Entity>,
+    /// One candidate clearly stands out.
+    pub confident: bool,
+}
+
+/// Words that make a name a street (or square, park...) name.
+const STREET_WORDS: &[&str] = &[
+    // Hungarian
+    "utca", "út", "útja", "tér", "tere", "köz", "köze", "sor", "sétány", "körút", "rakpart", "lépcső", "lejtő",
+    "dűlő", "fasor", "liget", "park", "sugárút", "udvar", "lakótelep", "telep", "határút", "árok", "kert", "híd",
+    "átjáró", "ösvény", "parkja", "tanösvény", "körtér",
+    // German
+    "straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer", "steig", "damm", "markt",
+    "promenade", "hof", "park",
+    // English
+    "street", "road", "avenue", "square", "lane", "drive", "boulevard", "place", "way", "court", "bridge",
+    // Others common in the region
+    "ulica", "ulice", "trg", "náměstí", "námestie", "strada", "via", "piazza", "rue", "place", "avenue",
+];
+
+/// German style glued street words: "Goethestraße", "Schillerplatz".
+const GLUED: &[&str] = &["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer"];
+
+/// Text tags and the secondary key they feed.
+const TEXT_TAGS: &[(&str, &str)] = &[
+    ("name:etymology", "name:etymology:wikidata"),
+    ("architect", "architect:wikidata"),
+    ("artist_name", "artist:wikidata"),
+    ("artist", "artist:wikidata"),
+    ("subject", "subject:wikidata"),
+    ("buried", "buried:wikidata"),
+    ("operator", "operator:wikidata"),
+    ("owner", "owner:wikidata"),
+];
+
+/// Keys whose value must be a person.
+fn wants_human(key: &str) -> bool {
+    matches!(key, "architect:wikidata" | "artist:wikidata" | "buried:wikidata")
+}
+
+/// Street ways and street relations; bus stops are named after the street,
+/// not after its namesake.
+fn is_street(f: &Feature) -> bool {
+    let t = |k: &str| f.tags.get(k).map(|s| s.as_str());
+    (f.osm.t != OsmType::Node && t("highway").is_some_and(|h| !matches!(h, "bus_stop" | "platform" | "elevator")))
+        || t("place") == Some("square")
+        || matches!(t("type"), Some("street" | "associatedStreet"))
+}
+
+/// Objects whose name is borrowed from a street or a line, not given in honour.
+fn borrowed_name(f: &Feature) -> bool {
+    let t = |k: &str| f.tags.get(k).map(|s| s.as_str());
+    matches!(t("type"), Some("route" | "route_master" | "public_transport"))
+        || t("public_transport").is_some()
+        || t("highway").is_some()
+        || t("railway").is_some_and(|r| matches!(r, "stop" | "station" | "halt" | "tram_stop" | "platform"))
+        || f.tags.contains_key("addr:street") && f.name() == f.tags.get("addr:street").map(|s| s.as_str())
+}
+
+/// The key a person's name in this object's name implies.
+fn name_key(f: &Feature) -> &'static str {
+    let t = |k: &str| f.tags.get(k).map(|s| s.as_str());
+    if matches!(t("historic"), Some("tomb" | "grave")) || t("cemetery") == Some("grave") {
+        "buried:wikidata"
+    } else if matches!(t("historic"), Some("memorial" | "monument")) || t("tourism") == Some("artwork") {
+        "subject:wikidata"
+    } else {
+        "name:etymology:wikidata"
+    }
+}
+
+/// What to look up for this object's name: (text, source).
+pub fn name_lookups(name: &str, street: bool) -> Vec<(String, Source)> {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let mut out = Vec::new();
+    if street {
+        // "Szent István-tér": Hungarian joins some names to the street word.
+        let mut words = words;
+        if let Some(last) = words.last().copied() {
+            if let Some((head, tail)) = last.rsplit_once('-') {
+                if STREET_WORDS.contains(&tail.to_lowercase().as_str()) && !head.is_empty() {
+                    words.pop();
+                    words.push(head);
+                    words.push(tail);
+                }
+            }
+        }
+        let mut core: Vec<&str> = words.clone();
+        while core.last().is_some_and(|w| STREET_WORDS.contains(&w.to_lowercase().as_str())) {
+            core.pop();
+        }
+        if core.len() < words.len() && !core.is_empty() {
+            let mut text = core.join(" ").trim_end_matches('-').to_string();
+            // German writes "Johann-Sebastian-Bach-Straße"; a Hungarian hyphen is
+            // part of the surname ("Bajcsy-Zsilinszky utca").
+            let german = GLUED.contains(&words[core.len()].to_lowercase().as_str());
+            if german {
+                text = text.replace('-', " ");
+            }
+            push_name(&mut out, &text);
+            return out;
+        }
+        // "Johann-Sebastian-Bach-Straße", "Goethestraße"
+        if words.len() == 1 {
+            let w = words[0];
+            let lower = w.to_lowercase();
+            for g in GLUED {
+                if let Some(stem) = lower.strip_suffix(g) {
+                    let stem = &w[..stem.len()];
+                    let stem = stem.trim_end_matches('-');
+                    if stem.contains('-') {
+                        out.push((stem.replace('-', " "), Source::Name));
+                    } else if stem.chars().count() >= 3 {
+                        out.push((stem.to_string(), Source::Surname));
+                    }
+                    return out;
+                }
+            }
+        }
+        return out;
+    }
+    // Any other name: runs of 2-3 capitalised words may be a person.
+    let caps = |w: &str| w.chars().next().is_some_and(|c| c.is_uppercase()) && w.chars().all(|c| c.is_alphabetic());
+    for k in [2, 3] {
+        for win in words.windows(k) {
+            if win.iter().all(|w| caps(w)) {
+                out.push((win.join(" "), Source::Name));
+            }
+        }
+    }
+    out
+}
+
+fn push_name(out: &mut Vec<(String, Source)>, text: &str) {
+    let n = text.split_whitespace().count();
+    if n >= 2 {
+        out.push((text.to_string(), Source::Name));
+    } else if n == 1 && text.chars().next().is_some_and(|c| c.is_uppercase()) && text.chars().count() >= 3 {
+        out.push((text.to_string(), Source::Surname));
+    }
+}
+
+#[derive(Default, Clone)]
+struct Info {
+    label: String,
+    description: Option<String>,
+    sitelinks: u32,
+    human: bool,
+    citizen: Vec<String>,
+    architect: bool,
+    artist: bool,
+    born: Option<String>,
+    died: Option<String>,
+}
+
+struct Want {
+    key: &'static str,
+    primary: OsmRef,
+    members: Vec<OsmRef>,
+    text: String,
+    source: Source,
+    from_tag: String,
+}
+
+pub fn find(
+    features: &[Feature],
+    area: &Area,
+    sparql: &Sparql,
+    langs: &[String],
+    progress: ProgressFn,
+) -> Result<Vec<TagSuggestion>> {
+    report(progress, "Reading names and text tags", None);
+    let wants = collect_wants(features);
+    let lang = langs.first().cloned().unwrap_or_else(|| "en".into());
+
+    // Exact labels -> entities. Surnames go through family-name items (P734).
+    let full: BTreeSet<String> = wants.iter().filter(|w| w.source != Source::Surname).map(|w| w.text.clone()).collect();
+    let surnames: BTreeSet<String> =
+        wants.iter().filter(|w| w.source == Source::Surname).map(|w| w.text.clone()).collect();
+    let lit = |s: &String| {
+        let j = serde_json::to_string(s).unwrap_or_default();
+        format!("{j}@{lang} {j}@mul")
+    };
+    let mut by_text: HashMap<String, Vec<String>> = HashMap::new();
+    let mut info: HashMap<String, Info> = HashMap::new();
+    let full: Vec<String> = full.into_iter().collect();
+    for (i, chunk) in full.chunks(800).enumerate() {
+        report(progress, "Looking up names on Wikidata", Some(i as f32 * 800.0 / full.len().max(1) as f32));
+        let vals = chunk.iter().map(lit).collect::<Vec<_>>().join(" ");
+        let rows = sparql.query_any(&format!(
+            "SELECT ?l ?h ?n WHERE {{ VALUES ?l {{ {vals} }} ?h rdfs:label ?l ; wikibase:sitelinks ?n . \
+             FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q4167410 }} FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q4167836 }} \
+             FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q101352 }} FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q202444 }} }}"
+        ))?;
+        for r in rows {
+            let (Some(l), Some(h)) = (r.get("l"), r.get("h").and_then(qid)) else { continue };
+            let n = r.get("n").and_then(|v| v.value.parse().ok()).unwrap_or(0);
+            let e = by_text.entry(l.value.clone()).or_default();
+            if !e.contains(&h) {
+                e.push(h.clone());
+            }
+            let inf = info.entry(h).or_default();
+            inf.label = l.value.clone();
+            inf.sitelinks = n;
+        }
+    }
+    let surnames: Vec<String> = surnames.into_iter().collect();
+    for chunk in surnames.chunks(300) {
+        report(progress, "Looking up surnames on Wikidata", None);
+        let vals = chunk.iter().map(lit).collect::<Vec<_>>().join(" ");
+        let rows = sparql.query_any(&format!(
+            "SELECT ?l ?h ?n WHERE {{ VALUES ?l {{ {vals} }} ?f rdfs:label ?l ; wdt:P31 wd:Q101352 . \
+             ?h wdt:P734 ?f ; wdt:P31 wd:Q5 ; wikibase:sitelinks ?n }}"
+        ))?;
+        let mut per: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+        for r in rows {
+            let (Some(l), Some(h)) = (r.get("l"), r.get("h").and_then(qid)) else { continue };
+            let n = r.get("n").and_then(|v| v.value.parse().ok()).unwrap_or(0);
+            per.entry(l.value.clone()).or_default().push((h, n));
+        }
+        // Only the best known bearers of a surname are plausible namesakes.
+        for (l, mut hs) in per {
+            hs.sort_by(|a, b| b.1.cmp(&a.1));
+            hs.dedup_by(|a, b| a.0 == b.0);
+            for (h, n) in hs.into_iter().take(5) {
+                let e = by_text.entry(format!("surname:{l}")).or_default();
+                e.push(h.clone());
+                let inf = info.entry(h).or_default();
+                inf.sitelinks = n;
+                inf.human = true;
+            }
+        }
+    }
+
+    report(progress, "Fetching details of people and organisations", None);
+    let ids: Vec<String> = info.keys().cloned().collect();
+    let country = area_country(sparql, area);
+    let ll = lang_list(langs);
+    let mut occupations: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in ids.chunks(400) {
+        let v = values(chunk);
+        let rows = sparql.query_any(&format!(
+            "SELECT ?h ?p ?x WHERE {{ VALUES ?h {{ {v} }} VALUES ?p {{ wdt:P31 wdt:P27 wdt:P569 wdt:P570 wdt:P106 }} ?h ?p ?x }}"
+        ))?;
+        for r in rows {
+            let (Some(h), Some(p), Some(x)) = (r.get("h").and_then(qid), r.get("p"), r.get("x")) else { continue };
+            let inf = info.get_mut(&h).unwrap();
+            match p.value.rsplit('/').next().unwrap_or("") {
+                "P31" if x.value.ends_with("/Q5") => inf.human = true,
+                "P27" => inf.citizen.extend(qid(x)),
+                "P569" => inf.born = Some(x.value.chars().take(4).collect()),
+                "P570" => inf.died = Some(x.value.chars().take(4).collect()),
+                "P106" => occupations.entry(h).or_default().extend(qid(x)),
+                _ => {}
+            }
+        }
+        // Separate queries: a UNION of label and description is slow on QLever.
+        let mut labels: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut descs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (pred, target) in [("rdfs:label", &mut labels), ("schema:description", &mut descs)] {
+            let rows = sparql.query_any(&format!(
+                "SELECT ?h ?l WHERE {{ VALUES ?h {{ {v} }} ?h {pred} ?l . FILTER(LANG(?l) IN ({ll},\"mul\")) }}"
+            ))?;
+            for r in rows {
+                let (Some(h), Some(l)) = (r.get("h").and_then(qid), r.get("l")) else { continue };
+                target.entry(h).or_default().push((l.lang.clone().unwrap_or_default(), l.value.clone()));
+            }
+        }
+        for (h, ls) in labels {
+            if let Some(l) = pick_lang(&ls, langs) {
+                info.get_mut(&h).unwrap().label = l;
+            }
+        }
+        for (h, ds) in descs {
+            info.get_mut(&h).unwrap().description = pick_lang(&ds, langs);
+        }
+    }
+
+    // Which occupations are kinds of architect or artist, asked once per occupation.
+    let occ: Vec<String> =
+        occupations.values().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    let mut is_architect: HashSet<String> = HashSet::new();
+    let mut is_artist: HashSet<String> = HashSet::new();
+    for chunk in occ.chunks(300) {
+        let v = values(chunk);
+        // "sculptor" no longer reaches "artist" (Q483501) on Wikidata; it goes
+        // through "visual artist" to "creative and performing artist".
+        for (roots, set) in [
+            ("wd:Q42973", &mut is_architect),
+            ("wd:Q483501 wd:Q3391743 wd:Q108289408 wd:Q1294787", &mut is_artist),
+        ] {
+            let rows = sparql.query_any(&format!(
+                "SELECT DISTINCT ?o WHERE {{ VALUES ?o {{ {v} }} VALUES ?r {{ {roots} }} ?o wdt:P279* ?r }}"
+            ))?;
+            set.extend(rows.iter().filter_map(|r| r.get("o").and_then(qid)));
+        }
+    }
+    for (h, os) in &occupations {
+        let inf = info.get_mut(h).unwrap();
+        inf.architect = os.iter().any(|o| is_architect.contains(o));
+        inf.artist = os.iter().any(|o| is_artist.contains(o));
+    }
+
+    let mut out = Vec::new();
+    for w in wants {
+        let lookup = if w.source == Source::Surname { format!("surname:{}", w.text) } else { w.text.clone() };
+        let Some(hits) = by_text.get(&lookup) else { continue };
+        let mut cands: Vec<Entity> = hits
+            .iter()
+            .filter_map(|h| info.get(h).map(|i| (h, i)))
+            .filter_map(|(h, i)| score(&w, h, i, country.as_deref()))
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.sitelinks.cmp(&a.sitelinks)));
+        cands.truncate(6);
+        let lead = cands[0].score - cands.get(1).map(|c| c.score).unwrap_or(0.0);
+        // A single exact hit is as good as a clear winner; surnames never are.
+        let confident =
+            w.source != Source::Surname && cands[0].score >= 0.55 && (cands.len() == 1 || lead >= 0.15);
+        out.push(TagSuggestion {
+            id: format!("{}|{}|{}", w.key, w.from_tag, w.text),
+            key: w.key.to_string(),
+            primary: w.primary,
+            members: w.members,
+            text: w.text,
+            source: w.source,
+            from_tag: w.from_tag,
+            candidates: cands,
+            confident,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.dedup_by(|a, b| a.id == b.id);
+    Ok(out)
+}
+
+fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
+    let mut reasons = Vec::new();
+    if wants_human(w.key) && !i.human {
+        return None;
+    }
+    // A namesake, subject or burial is a person here unless the tag says otherwise.
+    if matches!(w.source, Source::Name | Source::Surname) && !i.human {
+        return None;
+    }
+    if matches!(w.key, "operator:wikidata" | "owner:wikidata") && i.human {
+        return None;
+    }
+    let mut s = match w.source {
+        Source::EtymologyTag | Source::TextTag => 0.55,
+        Source::Name => 0.45,
+        Source::Surname => 0.25,
+    };
+    reasons.push(match w.source {
+        Source::Surname => format!("bears the surname {}", w.text),
+        _ => format!("named “{}”", i.label),
+    });
+    if let Some(c) = country {
+        if i.citizen.iter().any(|x| x == c) {
+            s += 0.15;
+            reasons.push("citizen of this country".into());
+        }
+    }
+    match w.key {
+        "architect:wikidata" if i.architect => {
+            s += 0.2;
+            reasons.push("architect".into());
+        }
+        "artist:wikidata" if i.artist => {
+            s += 0.2;
+            reasons.push("artist".into());
+        }
+        "architect:wikidata" | "artist:wikidata" => {
+            s -= 0.3;
+            reasons.push("occupation does not fit".into());
+        }
+        _ => {}
+    }
+    if w.key == "name:etymology:wikidata" && i.human {
+        // Streets and schools are named after people who have died.
+        match (&i.died, i.born.as_deref().and_then(|b| b.parse::<i32>().ok())) {
+            (Some(_), _) => s += 0.05,
+            (None, Some(b)) if b > 1960 => {
+                s -= 0.3;
+                reasons.push("born after 1960".into());
+            }
+            _ => {}
+        }
+    }
+    let fame = ((1.0 + i.sitelinks as f64).ln() / 60f64.ln()).min(1.0);
+    s += 0.2 * fame;
+    reasons.push(format!("{} Wikipedia articles", i.sitelinks));
+    Some(Entity {
+        qid: h.to_string(),
+        label: i.label.clone(),
+        description: i.description.clone(),
+        sitelinks: i.sitelinks,
+        born: i.born.clone(),
+        died: i.died.clone(),
+        human: i.human,
+        score: s.min(1.0),
+        reasons,
+    })
+}
+
+fn area_country(sparql: &Sparql, area: &Area) -> Option<String> {
+    let q = area.tags.get("wikidata")?;
+    let rows = sparql.query_any(&format!("SELECT ?c WHERE {{ wd:{q} wdt:P17 ?c }}")).ok()?;
+    rows.iter().find_map(|r| r.get("c").and_then(qid))
+}
+
+/// What each object could get: one entry per (object or street, key).
+fn collect_wants(features: &[Feature]) -> Vec<Want> {
+    let mut out = Vec::new();
+    // All ways of a street share one suggestion.
+    let mut streets: BTreeMap<String, Vec<&Feature>> = BTreeMap::new();
+    for f in features {
+        if is_street(f) {
+            if let Some(n) = f.name() {
+                streets.entry(n.to_string()).or_default().push(f);
+            }
+            continue;
+        }
+        for (tag, key) in TEXT_TAGS {
+            let Some(v) = f.tags.get(*tag) else { continue };
+            if f.tags.contains_key(*key) {
+                continue;
+            }
+            // artist=* is sometimes a Q-id or a URL; only names are looked up.
+            for part in v.split(';').map(str::trim).filter(|p| !p.is_empty() && !p.starts_with('Q') && !p.contains("://")) {
+                out.push(Want {
+                    key,
+                    primary: f.osm,
+                    members: vec![f.osm],
+                    text: part.to_string(),
+                    source: if *tag == "name:etymology" { Source::EtymologyTag } else { Source::TextTag },
+                    from_tag: tag.to_string(),
+                });
+            }
+        }
+        let key = name_key(f);
+        if f.tags.contains_key(key) || f.tags.contains_key("name:etymology") || borrowed_name(f) {
+            continue;
+        }
+        if let Some(n) = f.name() {
+            for (text, source) in name_lookups(n, false) {
+                out.push(Want { key, primary: f.osm, members: vec![f.osm], text, source, from_tag: "name".into() });
+            }
+        }
+    }
+    for (name, ways) in streets {
+        let todo: Vec<&Feature> =
+            ways.iter().copied().filter(|f| !f.tags.contains_key("name:etymology:wikidata")).collect();
+        if todo.is_empty() {
+            continue;
+        }
+        let members: Vec<OsmRef> = todo.iter().map(|f| f.osm).collect();
+        let primary = members[0];
+        // An explicit name:etymology on any piece beats parsing the name.
+        let etym = todo.iter().find_map(|f| f.tags.get("name:etymology"));
+        let lookups = match etym {
+            Some(e) => vec![(e.clone(), Source::EtymologyTag)],
+            None => name_lookups(&name, true),
+        };
+        for (text, source) in lookups {
+            out.push(Want {
+                key: "name:etymology:wikidata",
+                primary,
+                members: members.clone(),
+                text,
+                source,
+                from_tag: if source == Source::EtymologyTag { "name:etymology".into() } else { "name".into() },
+            });
+        }
+    }
+    // One row per (key, text, source): operator=Volánbusz on 274 bus stops is
+    // one decision, not 274.
+    let mut grouped: BTreeMap<(&'static str, String, String), Want> = BTreeMap::new();
+    for w in out {
+        match grouped.entry((w.key, w.text.clone(), w.from_tag.clone())) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(w);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let g = e.get_mut();
+                for m in w.members {
+                    if !g.members.contains(&m) {
+                        g.members.push(m);
+                    }
+                }
+            }
+        }
+    }
+    grouped.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn street_names() {
+        assert_eq!(name_lookups("Petőfi Sándor utca", true), vec![("Petőfi Sándor".into(), Source::Name)]);
+        assert_eq!(name_lookups("Kossuth utca", true), vec![("Kossuth".into(), Source::Surname)]);
+        assert_eq!(name_lookups("Szent István-tér", true), vec![("Szent István".into(), Source::Name)]);
+        assert_eq!(name_lookups("Széchenyi István tér", true), vec![("Széchenyi István".into(), Source::Name)]);
+        assert_eq!(name_lookups("Goethestraße", true), vec![("Goethe".into(), Source::Surname)]);
+        assert_eq!(
+            name_lookups("Johann-Sebastian-Bach-Straße", true),
+            vec![("Johann Sebastian Bach".into(), Source::Name)]
+        );
+        assert_eq!(name_lookups("Fő utca", true), vec![]);
+        assert_eq!(name_lookups("Bajcsy-Zsilinszky utca", true), vec![("Bajcsy-Zsilinszky".into(), Source::Surname)]);
+    }
+
+    #[test]
+    fn names_inside_other_names() {
+        let l = name_lookups("Petőfi Sándor Általános Iskola", false);
+        assert!(l.contains(&("Petőfi Sándor".into(), Source::Name)));
+    }
+}

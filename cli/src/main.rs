@@ -2,8 +2,8 @@
 //!
 //!   owm boundaries <file.pbf> [name filter]
 //!   owm features <file.pbf> <relation id> key=value
-//!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--json out.json]
-//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich]
+//!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
+//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
 
 use anyhow::{bail, Context, Result};
 use matcher_core::matching::ItemStatus;
@@ -96,6 +96,27 @@ fn main() -> Result<()> {
             if let Some(out) = flag(&args, "--json") {
                 std::fs::write(&out, serde_json::to_vec_pretty(&s)?)?;
             }
+            if args.iter().any(|a| a == "--tags") {
+                // Secondary tags found from OSM names and text tags.
+                for t in &s.tag_suggestions {
+                    let c = &t.candidates[0];
+                    let name = s.features.get(&t.primary).and_then(|f| f.name()).unwrap_or("");
+                    println!(
+                        "{}\t{}\t{}\t{:?}:{}\t{} {} ({:.2})\t+{} more\t{}",
+                        t.primary,
+                        if t.confident { "sure" } else { "unsure" },
+                        t.key,
+                        t.source,
+                        t.text,
+                        c.qid,
+                        c.label,
+                        c.score,
+                        t.candidates.len() - 1,
+                        name
+                    );
+                }
+                return Ok(());
+            }
             if cmd == "match" {
                 for it in &s.items {
                     let best = it.candidates.first();
@@ -117,13 +138,28 @@ fn main() -> Result<()> {
                 let min: f64 = flag(&args, "--min-score").map(|s| s.parse()).transpose()?.unwrap_or(0.85);
                 let limit: usize = flag(&args, "--limit").map(|s| s.parse()).transpose()?.unwrap_or(usize::MAX);
                 let enrich = args.iter().any(|a| a == "--enrich");
-                let edits: Vec<_> = if enrich {
+                let secondary = args.iter().any(|a| a == "--secondary");
+                let edits: Vec<_> = if secondary {
+                    // Confident secondary tags found from OSM names and text tags.
+                    s.tag_suggestions
+                        .iter()
+                        .filter(|t| t.confident)
+                        .take(limit)
+                        .map(|t| matcher_core::export::Edit {
+                            qid: t.id.clone(),
+                            item: None,
+                            members: t.members.clone(),
+                            tags: [(t.key.clone(), t.candidates[0].qid.clone())].into(),
+                        })
+                        .collect()
+                } else if enrich {
                     // Missing tags on objects that already carry the item's wikidata.
                     s.items
                         .iter()
                         .filter(|i| i.status == ItemStatus::Linked && !i.missing.is_empty())
                         .map(|i| matcher_core::export::Edit {
                             qid: i.item.qid.clone(),
+                            item: Some(i.item.qid.clone()),
                             members: i.linked.clone(),
                             tags: i
                                 .proposed
@@ -142,6 +178,7 @@ fn main() -> Result<()> {
                         .take(limit)
                         .map(|i| matcher_core::export::Edit {
                             qid: i.item.qid.clone(),
+                            item: Some(i.item.qid.clone()),
                             members: i.candidates[0].members.clone(),
                             tags: i.proposed.iter().filter(|p| p.default_on).map(|p| (p.key.clone(), p.value.clone())).collect(),
                         })

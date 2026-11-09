@@ -154,7 +154,13 @@ async fn export(app: AppHandle, path: String, area_name: String) -> Result<Expor
             .items
             .iter()
             .filter(|(_, d)| d.kind == DecisionKind::Accepted)
-            .map(|(q, d)| Edit { qid: q.clone(), members: d.members.clone(), tags: d.tags.clone() })
+            // Item decisions are keyed by Q-id; secondary tag suggestions by "key|tag|text".
+            .map(|(q, d)| Edit {
+                qid: q.clone(),
+                item: q.starts_with('Q').then(|| q.clone()),
+                members: d.members.clone(),
+                tags: d.tags.clone(),
+            })
             .collect()
     };
     if edits.is_empty() {

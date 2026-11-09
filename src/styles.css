@@ -811,3 +811,43 @@ dialog textarea {
   font-size: 11px;
   color: var(--muted);
 }
+
+.modes {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.mode {
+  flex: 1;
+  font: inherit;
+  font-size: 12px;
+  border: 0;
+  padding: 4px 6px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.mode + .mode {
+  border-left: 1px solid var(--line);
+}
+
+.mode.on {
+  background: var(--text);
+  color: var(--panel);
+}
+
+.entity .years {
+  color: var(--muted);
+  font-weight: normal;
+}
+
+.members {
+  max-height: 140px;
+  overflow: auto;
+  font-size: 12px;
+  margin: 0;
+  padding-left: 18px;
+}

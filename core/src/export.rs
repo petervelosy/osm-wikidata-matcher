@@ -14,7 +14,13 @@ pub const OSM_API: &str = "https://api.openstreetmap.org/api/0.6";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edit {
+    /// The decision this comes from: a Q-id, or a secondary tag suggestion id.
     pub qid: String,
+    /// The Wikidata item the elements are (or become) linked to. An element
+    /// linked to another item is left alone; None for secondary tags found
+    /// from OSM names, which do not depend on the element's own item.
+    #[serde(default)]
+    pub item: Option<String>,
     pub members: Vec<OsmRef>,
     /// Tags to add; existing values on the element are never overwritten.
     pub tags: BTreeMap<String, String>,
@@ -133,21 +139,39 @@ impl OsmApi {
 
 pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: ProgressFn) -> Result<ExportReport> {
     let api = OsmApi::new()?;
-    let mut wanted: BTreeMap<OsmRef, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    // Several decisions may add tags to one element (its wikidata match, an
+    // operator, a namesake); they merge unless they disagree.
+    struct Want {
+        id: String,
+        item: Option<String>,
+        tags: BTreeMap<String, String>,
+    }
+    let mut wanted: BTreeMap<OsmRef, Want> = BTreeMap::new();
     let mut skipped = Vec::new();
     for e in edits {
         for m in &e.members {
-            if let Some((other, _)) = wanted.get(m) {
-                if other != &e.qid {
-                    skipped.push(Skipped {
+            let w = wanted.entry(*m).or_insert_with(|| Want { id: e.qid.clone(), item: None, tags: BTreeMap::new() });
+            if let (Some(a), Some(b)) = (&w.item, &e.item) {
+                if a != b {
+                    skipped.push(Skipped { qid: e.qid.clone(), osm: *m, reason: format!("also chosen for {a}") });
+                    continue;
+                }
+            }
+            if w.item.is_none() {
+                w.item = e.item.clone();
+            }
+            for (k, v) in &e.tags {
+                match w.tags.get(k) {
+                    Some(have) if have != v => skipped.push(Skipped {
                         qid: e.qid.clone(),
                         osm: *m,
-                        reason: format!("also chosen for {other}"),
-                    });
+                        reason: format!("{k}={v} conflicts with {k}={have} from {}", w.id),
+                    }),
+                    _ => {
+                        w.tags.insert(k.clone(), v.clone());
+                    }
                 }
-                continue;
             }
-            wanted.insert(*m, (e.qid.clone(), e.tags.clone()));
         }
     }
 
@@ -167,13 +191,14 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
     let mut kept = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let mut modified: BTreeSet<OsmRef> = BTreeSet::new();
-    for (r, (qid, tags)) in &wanted {
+    for (r, w) in &wanted {
+        let (qid, tags) = (&w.id, &w.tags);
         let Some(el) = current.get_mut(r) else {
             skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: "deleted on OSM since the extract".into() });
             continue;
         };
         // Same item: only add what is missing (secondary tags on linked objects).
-        if let Some(have) = el.tags.get("wikidata").filter(|h| *h != qid) {
+        if let Some(have) = el.tags.get("wikidata").filter(|h| w.item.as_ref().is_some_and(|q| q != *h)) {
             skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: format!("now has wikidata={have}") });
             continue;
         }
@@ -288,7 +313,7 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
     xml.push_str("</osm>\n");
     std::fs::write(out, xml).with_context(|| format!("writing {}", out.display()))?;
 
-    let items: BTreeSet<&String> = modified.iter().map(|r| &wanted[r].0).collect();
+    let items: BTreeSet<&String> = modified.iter().map(|r| &wanted[r].id).collect();
     let keys: BTreeSet<&String> = added.iter().collect();
     let changeset_comment = format!(
         "Add {} tags to {} objects in {area_name}, matched with Wikidata and checked one by one",

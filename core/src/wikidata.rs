@@ -85,7 +85,7 @@ pub struct Value {
     pub lang: Option<String>,
 }
 
-type Row = HashMap<String, Value>;
+pub type Row = HashMap<String, Value>;
 
 pub struct Sparql {
     client: reqwest::blocking::Client,
@@ -107,6 +107,11 @@ impl Sparql {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (ep.url(), q).hash(&mut h);
         self.cache_dir.as_ref().map(|d| d.join("sparql").join(format!("{:016x}.json", h.finish())))
+    }
+
+    /// QLever first, the official service if QLever fails.
+    pub fn query_any(&self, body: &str) -> Result<Vec<Row>> {
+        self.query(Endpoint::QLever, body).or_else(|_| self.query(Endpoint::Wdqs, body))
     }
 
     pub fn query(&self, ep: Endpoint, body: &str) -> Result<Vec<Row>> {
@@ -188,7 +193,7 @@ fn parse_results(text: &str) -> Result<Vec<Row>> {
         .collect())
 }
 
-fn qid(v: &Value) -> Option<String> {
+pub fn qid(v: &Value) -> Option<String> {
     v.value.strip_prefix(ENTITY).filter(|s| s.starts_with('Q')).map(String::from)
 }
 
@@ -255,11 +260,11 @@ pub struct WdData {
     pub endpoint: Endpoint,
 }
 
-fn values(ids: &[String]) -> String {
+pub(crate) fn values(ids: &[String]) -> String {
     ids.iter().map(|q| format!("wd:{q}")).collect::<Vec<_>>().join(" ")
 }
 
-fn lang_list(langs: &[String]) -> String {
+pub(crate) fn lang_list(langs: &[String]) -> String {
     langs.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(",")
 }
 
@@ -627,7 +632,7 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
     }
 }
 
-fn pick_lang(options: &[(String, String)], langs: &[String]) -> Option<String> {
+pub(crate) fn pick_lang(options: &[(String, String)], langs: &[String]) -> Option<String> {
     for l in langs.iter().map(|s| s.as_str()).chain(["mul"]) {
         if let Some((_, v)) = options.iter().find(|(ol, _)| ol == l) {
             return Some(v.clone());

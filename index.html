@@ -28,10 +28,22 @@
     <main class="layout">
       <aside class="sidebar">
         <div class="filters">
+          <div class="modes" id="modes">
+            <button class="mode on" data-mode="items">Wikidata items</button>
+            <button class="mode" data-mode="tags">Tags from OSM names</button>
+          </div>
           <div class="tabs" id="tabs"></div>
           <input id="search-input" type="search" placeholder="Filter by name, Q-id, class" />
           <div class="filter-row">
             <select id="class-select"><option value="">All classes</option></select>
+            <select id="tagkey-select" hidden><option value="">All keys</option></select>
+            <select id="source-select" hidden title="Where the name came from">
+              <option value="">Any source</option>
+              <option value="text_tag">architect=*, artist=*, operator=*…</option>
+              <option value="etymology_tag">name:etymology=*</option>
+              <option value="name">Full name in the name</option>
+              <option value="surname">Surname only</option>
+            </select>
             <select id="loc-select" title="Items with or without coordinates on Wikidata">
               <option value="">Any location</option>
               <option value="coords">With coordinates</option>
