@@ -78,6 +78,12 @@ export interface ProposedTag {
   value: string;
   alternatives: string[];
   default_on: boolean;
+  /** For a list of Wikidata items: every item, ticked one by one. */
+  items: string[];
+  /** Item -> "2015–2018". */
+  periods: Record<string, string>;
+  /** Items whose role has ended. */
+  ended: string[];
 }
 
 export type ItemStatus = "linked" | "suggested" | "ambiguous" | "no_candidate" | "excluded" | "demolished";

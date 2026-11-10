@@ -38,13 +38,23 @@ pub struct Candidate {
     pub reasons: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProposedTag {
     pub key: String,
     pub value: String,
     /// Other values the user may pick instead (e.g. Wikipedia in other languages).
     pub alternatives: Vec<String>,
     pub default_on: bool,
+    /// For a list of Wikidata items (operators, artists...): every item,
+    /// to be ticked one by one; `value` holds the ones ticked at first.
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// Item -> "2015–2018", from the statement's start and end times.
+    #[serde(default)]
+    pub periods: BTreeMap<String, String>,
+    /// Items whose role has ended (an end time in the past).
+    #[serde(default)]
+    pub ended: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +295,7 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
         value: item.qid.clone(),
         alternatives: vec![],
         default_on: true,
+        ..Default::default()
     }];
     if !item.sitelinks.is_empty() {
         let all: Vec<String> = item.sitelinks.iter().map(|(l, t)| format!("{l}:{t}")).collect();
@@ -298,6 +309,7 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
             alternatives: all.into_iter().filter(|a| *a != value).collect(),
             value,
             default_on: on,
+            ..Default::default()
         });
     }
     // OSM wiki: prefer the object's own Commons category over a single file.
@@ -314,18 +326,57 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
             value: first,
             alternatives: commons.into_iter().skip(1).collect(),
             default_on: true,
+            ..Default::default()
         });
     }
     for (key, props, on) in SECONDARY {
         // The first property with values wins: "commemorates" says more
         // about a memorial than "depicts".
-        let Some(vals) = props.iter().find_map(|p| item.claims.get(*p).filter(|v| !v.is_empty())) else { continue };
+        let Some((prop, vals)) =
+            props.iter().find_map(|p| item.claims.get(*p).filter(|v| !v.is_empty()).map(|v| (*p, v)))
+        else {
+            continue;
+        };
+        let year = now_year();
+        let mut periods = BTreeMap::new();
+        let mut ended = Vec::new();
+        for v in vals {
+            if let Some((start, end)) = item.claim_periods.get(&format!("{prop} {v}")) {
+                let text = match (start, end) {
+                    (Some(s), Some(e)) if s == e => format!("{s}"),
+                    (Some(s), Some(e)) => format!("{s}–{e}"),
+                    (Some(s), None) => format!("since {s}"),
+                    (None, Some(e)) => format!("until {e}"),
+                    (None, None) => continue,
+                };
+                periods.insert(v.clone(), text);
+                if end.is_some_and(|e| e < year) {
+                    ended.push(v.clone());
+                }
+            }
+        }
+        // Current ones first.
+        let mut items: Vec<String> = vals.iter().filter(|v| !ended.contains(v)).cloned().collect();
+        let current = items.len();
+        items.extend(ended.iter().cloned());
+        let (value, default_on) = if ended.is_empty() {
+            // A long list is more likely a catalogue than the object's subject.
+            (vals.join(";"), *on && vals.len() <= 3)
+        } else {
+            // The dates tell the current operator from the earlier ones.
+            match current {
+                0 => (items.join(";"), false),
+                n => (items[..n].join(";"), n <= 3),
+            }
+        };
         out.push(ProposedTag {
             key: key.to_string(),
-            value: vals.join(";"),
+            value,
             alternatives: vec![],
-            // A long list is more likely a catalogue than the object's subject.
-            default_on: *on && vals.len() <= 3,
+            default_on,
+            items,
+            periods,
+            ended,
         });
     }
     // A statue of Hunyadi named "Hunyadi János": subject:wikidata already says
@@ -339,9 +390,18 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
     out
 }
 
+fn now_year() -> i32 {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0);
+    1970 + (days as f64 / 365.2425) as i32
+}
+
 /// Secondary OSM key, the Wikidata properties it comes from (in order of
 /// preference), and whether it is ticked by default. Owners and operators
-/// often keep historical values on Wikidata, so they start unticked.
+/// often keep historical values on Wikidata, so they start unticked unless
+/// end times tell the current ones from the earlier ones.
 const SECONDARY: &[(&str, &[&str], bool)] = &[
     ("name:etymology:wikidata", &["P138"], true),
     ("artist:wikidata", &["P170"], true),

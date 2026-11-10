@@ -13,6 +13,7 @@ import type {
   ExportReport,
   Feature,
   MatchItem,
+  ProposedTag,
   TagSuggestion,
   OpenedFile,
   Progress,
@@ -63,8 +64,15 @@ const state = {
   tagSelected: null as TagSuggestion | null,
   entityIdx: 0,
   // Per item: which proposed tags are switched on and their chosen value.
-  tagChoice: {} as Record<string, Record<string, { on: boolean; value: string }>>,
+  tagChoice: {} as Record<string, Record<string, TagChoice>>,
 };
+
+/// A proposed tag's state; `picked` holds the ticked items of a multi-item tag.
+interface TagChoice {
+  on: boolean;
+  value: string;
+  picked: string[];
+}
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -606,7 +614,7 @@ function tagChoices(it: MatchItem) {
     for (const p of it.proposed) {
       // On a linked object only the missing keys are worth ticking.
       const on = p.default_on && (!linked || it.missing.includes(p.key));
-      c[p.key] = { on, value: p.value };
+      c[p.key] = { on, value: p.value, picked: on ? p.value.split(";") : [] };
     }
     state.tagChoice[it.item.qid] = c;
   }
@@ -617,8 +625,27 @@ function tagChoices(it: MatchItem) {
 function entityNames(value: string) {
   const labels = state.session?.entity_labels ?? {};
   if (!/^Q\d+(;Q\d+)*$/.test(value)) return "";
-  const names = value.split(";").map((q) => labels[q] ?? q);
-  return ` <span class="ename">${esc(names.join("; "))}</span>`;
+  const names = value.split(";").map((q) => (labels[q] ? wdLink(q, labels[q]) : ""));
+  return ` <span class="ename">${names.filter(Boolean).join("; ")}</span>`;
+}
+
+function wdLink(qid: string, text: string) {
+  return link(`https://www.wikidata.org/wiki/${qid}`, text);
+}
+
+/// One checkbox per item, for a tag that may hold several (operators, artists...).
+function multiItemRow(p: ProposedTag, ch: TagChoice) {
+  const labels = state.session?.entity_labels ?? {};
+  const rows = p.items
+    .map((q) => {
+      const ended = p.ended.includes(q);
+      const period = p.periods[q] ? ` <span class="period">${esc(p.periods[q])}${ended ? ", ended" : ""}</span>` : "";
+      return `<div class="valrow ${ended ? "ended" : ""}">
+        <input type="checkbox" data-tagitem="${esc(p.key)}" data-q="${esc(q)}" ${ch.picked.includes(q) ? "checked" : ""}>
+        ${wdLink(q, labels[q] ?? q)} <code>${esc(q)}</code>${period}</div>`;
+    })
+    .join("");
+  return `<div class="tagrow multi"><span class="cbspace"></span><span class="k">${esc(p.key)}</span><div class="vals">${rows}</div></div>`;
 }
 
 function link(url: string, text: string) {
@@ -701,14 +728,18 @@ function renderDetail() {
           ? `<select data-tagval="${esc(p.key)}">${values
               .map((v) => `<option value="${esc(v)}" ${v === ch.value ? "selected" : ""}>${esc(v)}</option>`)
               .join("")}</select>`
-          : `<span class="v"><code>${esc(p.value)}</code>${entityNames(p.value)}</span>`;
+          : `<span class="v"><code>${esc(p.value)}</code>${entityNames(p.value)}${
+              p.periods[p.value] ? ` <span class="period">${esc(p.periods[p.value])}${p.ended.includes(p.value) ? ", ended" : ""}</span>` : ""
+            }</span>`;
       const have = targets.map((f) => f.tags[p.key]).find((v) => v != null);
+      const multi = p.items.length > 1;
       const note =
         have == null
           ? ""
           : have === ch.value
             ? `<div class="tagnote">already on OSM</div>`
-            : `<div class="tagnote">OSM has <code>${esc(have)}</code>; it is kept</div>`;
+            : `<div class="tagnote">OSM has <code>${esc(have)}</code>${entityNames(have)}; it is kept</div>`;
+      if (multi) return multiItemRow(p, ch) + note;
       return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
         <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}`;
     })
@@ -771,6 +802,20 @@ function renderDetail() {
   el.querySelectorAll<HTMLInputElement>("[data-tagon]").forEach((cb) =>
     cb.addEventListener("change", () => {
       choices[cb.dataset.tagon!].on = cb.checked;
+    }),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-tagitem]").forEach((cb) =>
+    cb.addEventListener("change", () => {
+      const key = cb.dataset.tagitem!;
+      const p = it.proposed.find((x) => x.key === key)!;
+      const ch = choices[key];
+      const picked = new Set(ch.picked);
+      if (cb.checked) picked.add(cb.dataset.q!);
+      else picked.delete(cb.dataset.q!);
+      ch.picked = p.items.filter((q) => picked.has(q));
+      ch.value = ch.picked.join(";");
+      ch.on = ch.picked.length > 0;
+      renderDetail();
     }),
   );
   el.querySelectorAll<HTMLSelectElement>("[data-tagval]").forEach((sel) =>

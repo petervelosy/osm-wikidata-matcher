@@ -85,9 +85,11 @@ subclass chain.
   | `architect:wikidata` | architect (P84) |
   | `subject:wikidata` | commemorates (P547), else depicts (P180), else main subject (P921) |
   | `buried:wikidata` | people whose place of burial (P119) is this item; tombs and graves only, never cemeteries |
-  | `operator:wikidata` | operator (P137); unticked, because historical values linger on Wikidata |
-  | `owner:wikidata` | owned by (P127); unticked, for the same reason |
+  | `operator:wikidata` | operator (P137); unticked, because historical values linger on Wikidata, unless start/end times (P580/P582) show which operators are current: then those are ticked |
+  | `owner:wikidata` | owned by (P127); the same as operators |
 
+  A tag with several Wikidata items shows one checkbox per item, each linked to
+  its Wikidata page, with the years it held the role; ended ones are greyed.
   Lists of more than three values start unticked. Items that are already linked
   but whose OSM object lacks some of these tags (or `wikipedia` /
   `wikimedia_commons`) appear under **Add tags**.

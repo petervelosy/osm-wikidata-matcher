@@ -28,6 +28,9 @@ PREFIX schema: <http://schema.org/>
 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>
 PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX p: <http://www.wikidata.org/prop/>
+PREFIX ps: <http://www.wikidata.org/prop/statement/>
+PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
 PREFIX bd: <http://www.bigdata.com/rdf#>
 ";
 
@@ -239,6 +242,10 @@ pub struct WdItem {
     pub claims: BTreeMap<String, Vec<String>>,
     /// Street address (P6375), preferring the primary language.
     pub address: Option<String>,
+    /// When an operator or owner held the role, from the statement's start
+    /// and end time qualifiers: "P137 Q55426046" -> (Some(2019), None).
+    #[serde(default)]
+    pub claim_periods: BTreeMap<String, (Option<i32>, Option<i32>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -513,6 +520,28 @@ fn fetch_from(
                 _ => {}
             }
         }
+
+        // Operators and owners change; Wikidata keeps the old ones with an end time.
+        for prop in PERIOD_CLAIMS {
+            let rows = sparql.query(
+                ep,
+                &format!(
+                    "SELECT ?item ?v ?s ?e WHERE {{ VALUES ?item {{ {v} }} ?item p:{prop} ?st . ?st ps:{prop} ?v . \
+                     OPTIONAL {{ ?st pq:P580 ?s }} OPTIONAL {{ ?st pq:P582 ?e }} }}"
+                ),
+            )?;
+            for r in rows {
+                let (Some(q), Some(val)) = (r.get("item").and_then(qid), r.get("v").and_then(qid)) else { continue };
+                let year = |k: &str| r.get(k).and_then(|x| year_of(&x.value));
+                let (start, end) = (year("s"), year("e"));
+                if start.is_none() && end.is_none() {
+                    continue;
+                }
+                if let Some(it) = items.get_mut(&q) {
+                    it.claim_periods.insert(format!("{prop} {val}"), (start, end));
+                }
+            }
+        }
     }
 
     report(progress, "Fetching class information", None);
@@ -624,6 +653,17 @@ fn fetch_from(
     }
 
     Ok(WdData { items: items.into_values().collect(), classes, entity_labels, endpoint: ep })
+}
+
+/// Claims whose statements carry start and end times worth showing.
+pub const PERIOD_CLAIMS: &[&str] = &["P137", "P127"];
+
+/// "2018-12-31T00:00:00Z" -> 2018 (also "-0300-..." for BCE).
+fn year_of(t: &str) -> Option<i32> {
+    let neg = t.starts_with('-');
+    let digits: String = t.trim_start_matches(['-', '+']).chars().take_while(|c| c.is_ascii_digit()).collect();
+    let y: i32 = digits.parse().ok()?;
+    Some(if neg { -y } else { y })
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {

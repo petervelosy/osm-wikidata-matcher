@@ -806,6 +806,47 @@ dialog textarea {
   color: var(--muted);
 }
 
+.tagrow.multi {
+  align-items: flex-start;
+}
+
+.tagrow .cbspace {
+  width: 13px;
+  flex: none;
+}
+
+.tagrow.multi .vals {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.valrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.valrow code {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.valrow.ended a {
+  color: var(--muted);
+}
+
+.period {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .tagnote {
   margin: -2px 0 2px 158px;
   font-size: 11px;
