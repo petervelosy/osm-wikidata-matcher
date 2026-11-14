@@ -87,6 +87,15 @@ subclass chain.
   month only from 1583. Ticked when Wikidata has one date. Not for
   institutions (an organisation's inception is its founding, not its
   building's) nor for companies.
+- **Likely Wikidata duplicates:** when an object nearby whose `name` equals
+  the item's label already carries another item, the item is never
+  suggested: Wikidata most likely has the thing twice (Várhely, Sopron: the
+  hill Q26230587 on the OSM peak, Q25468488 with the Hungarian article, so the
+  item was matched to the earthwork's ruin area instead). The detail panel
+  links Wikidata's merge page, newer item into the older one. Only the label
+  and `name` are compared: Sopron's node has `name:la=Scarbantia`. Items with
+  no class (P31) are matched as before; the panel says the type was not
+  checked.
 - **Street relations:** where a street is mapped as a `type=street` relation
   (as the Hungarian community does, e.g. Andrássy út, r18747738), the relation
   is the street: it is the candidate, and tags added to a linked street go to

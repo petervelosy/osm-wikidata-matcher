@@ -79,6 +79,17 @@ pub struct MatchItem {
     pub targets: Vec<OsmRef>,
     #[serde(default)]
     pub kind: ItemKind,
+    /// Same-named objects nearby that already carry another item: most
+    /// likely the same thing twice on Wikidata (Várhely, Sopron: the hill
+    /// Q26230587 on the OSM peak, and Q25468488 with the Hungarian article).
+    #[serde(default)]
+    pub twins: Vec<Twin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Twin {
+    pub osm: OsmRef,
+    pub qid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,16 +600,29 @@ pub fn build_session(
         pool.sort_unstable();
         pool.dedup();
         let mut cands: Vec<Candidate> = Vec::new();
+        let mut twins: Vec<Twin> = Vec::new();
         if linked.is_empty() && excluded_because.is_none() {
             for i in pool {
                 let f = &features[i];
+                let d = located
+                    .then(|| item.coords.iter().map(|c| geom::distance_m(&f.geom, *c)).fold(f64::INFINITY, f64::min));
                 // Already linked to some other item: not ours to change. A
                 // building with its own item can still get its operator.
                 if f.tags.contains_key(link_key) {
+                    let other = f.tags.get("wikidata").filter(|q| **q != item.qid);
+                    // Label against name, nothing else: Sopron's node has
+                    // name:la=Scarbantia and is no duplicate of the Roman town.
+                    let same_name = item
+                        .label
+                        .as_deref()
+                        .zip(f.name())
+                        .is_some_and(|(l, n)| scorer.similarity(l, n) >= 0.9);
+                    if let Some(q) = other.filter(|_| same_name && d.is_none_or(|d| d <= radius)) {
+                        twins.push(Twin { osm: f.osm, qid: q.clone() });
+                        used.insert(i);
+                    }
                     continue;
                 }
-                let d = located
-                    .then(|| item.coords.iter().map(|c| geom::distance_m(&f.geom, *c)).fold(f64::INFINITY, f64::min));
                 let pointed = item.osm_ids.contains(&f.osm);
                 if d.is_some_and(|d| d > radius) && !pointed {
                     continue;
@@ -729,8 +753,9 @@ pub fn build_session(
         } else {
             let best = cands[0].score;
             let second = cands.get(1).map(|c| c.score).unwrap_or(0.0);
-            // A match on the name alone is never more than a lead.
-            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name {
+            // A match on the name alone is never more than a lead. Nor is one
+            // whose namesake nearby already carries another item.
+            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name && twins.is_empty() {
                 ItemStatus::Suggested
             } else {
                 ItemStatus::Ambiguous
@@ -767,6 +792,7 @@ pub fn build_session(
             missing,
             targets,
             kind,
+            twins,
             item: item.clone(),
             class_labels,
             status,

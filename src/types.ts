@@ -104,6 +104,8 @@ export interface MatchItem {
   targets: OsmRef[];
   /** "company": linked through operator:wikidata, not wikidata. */
   kind: "thing" | "organisation" | "company";
+  /** Same-named objects nearby carrying another item: likely a duplicate on Wikidata. */
+  twins: { osm: OsmRef; qid: string }[];
 }
 
 export interface Area {

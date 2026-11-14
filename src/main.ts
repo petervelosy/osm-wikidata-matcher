@@ -674,6 +674,25 @@ function multiItemRow(p: ProposedTag, ch: TagChoice) {
   return `<div class="tagrow multi"><span class="cbspace"></span><span class="k">${esc(p.key)}</span><div class="vals">${rows}</div></div>`;
 }
 
+/// Another item on a same-named object nearby: Wikidata probably has the
+/// thing twice, and the fix is a merge there, not a second OSM object.
+function twinNote(it: MatchItem) {
+  const parts: string[] = [];
+  if (!it.item.classes.length)
+    parts.push(`Wikidata gives this item no class (P31), so the type of the candidates cannot be checked.`);
+  for (const t of it.twins) {
+    const f = state.session?.features[t.osm];
+    // Wikidata merges the newer item into the older one.
+    const [from, to] = [t.qid, it.item.qid].sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)));
+    const merge = `https://www.wikidata.org/wiki/Special:MergeItems?fromid=${from}&toid=${to}`;
+    parts.push(
+      `${link(osmUrl(t.osm), t.osm)} ${esc(featureName(f))}${f ? ` (${esc(typeSummary(f))})` : ""} already carries ${wdLink(t.qid, t.qid)}: ` +
+        `probably the same thing twice on Wikidata. Compare the two and ${link(merge, "merge them")} rather than linking another object.`,
+    );
+  }
+  return parts.length ? `<div class="nocoord-note">${parts.join("<br>")}</div>` : "";
+}
+
 /// A company works from the building; it is not the building.
 function companyNote(it: MatchItem) {
   if (it.kind !== "company") return "";
@@ -817,6 +836,7 @@ function renderDetail() {
       }
       ${w.address ? `<div class="desc">Address: ${esc(w.address)}</div>` : ""}
       ${companyNote(it)}
+      ${twinNote(it)}
     </div>
     <h3>Tags to add</h3>
     <div class="tagbox">${tagRows}</div>
