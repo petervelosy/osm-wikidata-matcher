@@ -525,6 +525,29 @@ textarea {
   min-width: 0;
 }
 
+.catlist {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+.catlist li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.catlist li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.catlist .btn {
+  flex: none;
+}
+
 .tagrow .k {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
