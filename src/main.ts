@@ -816,13 +816,9 @@ function renderDetail() {
       const wiki = p.wiki_key ? wikiRow(p, ch, choices) : "";
       const catNote =
         cats.length && have == null
-          ? `<div class="tagnote">The image's Commons categories. If one is about this item only, pick it above instead of the file.
-              <ul class="catlist">${cats
-                .map(
-                  (c) => `<li><span>${esc(c.replace(/^Category:/, ""))}</span>
-                    <button class="btn small" data-open-url="${esc(`https://commons.wikimedia.org/wiki/${encodeURIComponent(c.replace(/ /g, "_"))}`)}">Open on Commons</button></li>`,
-                )
-                .join("")}</ul></div>`
+          ? `<div class="tagnote">The image is in ${cats
+              .map((c) => link(`https://commons.wikimedia.org/wiki/${encodeURIComponent(c.replace(/ /g, "_"))}`, c))
+              .join(", ")}. If one is about this item only, pick it above instead of the file.</div>`
           : "";
       if (multi) return multiItemRow(p, ch) + note + wiki;
       return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
@@ -915,9 +911,6 @@ function renderDetail() {
       if (p.wiki_key && cb.checked && articlesOf(ch.picked) != null) choices[p.wiki_key] = { on: true, value: "", picked: [] };
       renderDetail();
     }),
-  );
-  el.querySelectorAll<HTMLButtonElement>("[data-open-url]").forEach((b) =>
-    b.addEventListener("click", () => openUrl(b.dataset.openUrl!)),
   );
   el.querySelectorAll<HTMLSelectElement>("[data-tagval]").forEach((sel) =>
     sel.addEventListener("change", () => {
