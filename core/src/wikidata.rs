@@ -31,6 +31,7 @@ PREFIX wikibase: <http://wikiba.se/ontology#>
 PREFIX p: <http://www.wikidata.org/prop/>
 PREFIX ps: <http://www.wikidata.org/prop/statement/>
 PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
+PREFIX psv: <http://www.wikidata.org/prop/statement/value/>
 PREFIX bd: <http://www.bigdata.com/rdf#>
 ";
 
@@ -65,6 +66,10 @@ pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
     // Only for items found by name alone: a company of that name is the
     // brand of the branch here, not the branch (see matching.rs).
     ("Q43229", "organization"),
+    // Never excluding: a company's item belongs in operator:wikidata on the
+    // building it works from (see matching.rs).
+    ("Q4830453", "business"),
+    ("Q327333", "government agency"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +251,10 @@ pub struct WdItem {
     /// and end time qualifiers: "P137 Q55426046" -> (Some(2019), None).
     #[serde(default)]
     pub claim_periods: BTreeMap<String, (Option<i32>, Option<i32>)>,
+    /// Inception (P571) as OSM start_date values ("1876-08-20", "1850s",
+    /// "C18"), preferred-rank statements only when there are any.
+    #[serde(default)]
+    pub inception: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -521,6 +530,32 @@ fn fetch_from(
             }
         }
 
+        // Inception with its precision: a year on Wikidata is often a decade or a century.
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT ?item ?t ?p ?r WHERE {{ VALUES ?item {{ {v} }} ?item p:P571 ?st . ?st psv:P571 ?val ; wikibase:rank ?r . \
+                 ?val wikibase:timeValue ?t ; wikibase:timePrecision ?p }}"
+            ),
+        )?;
+        let mut dates: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+        for r in rows {
+            let (Some(q), Some(t), Some(p)) = (r.get("item").and_then(qid), r.get("t"), r.get("p")) else { continue };
+            let rank = r.get("r").map(|x| x.value.rsplit('#').next().unwrap_or("").to_string()).unwrap_or_default();
+            let Some(d) = p.value.parse().ok().and_then(|p| osm_date(&t.value, p)) else { continue };
+            let e = dates.entry(q).or_default();
+            match rank.as_str() {
+                "PreferredRank" => push_unique(&mut e.0, &d),
+                "NormalRank" => push_unique(&mut e.1, &d),
+                _ => {}
+            }
+        }
+        for (q, (preferred, normal)) in dates {
+            if let Some(it) = items.get_mut(&q) {
+                it.inception = if preferred.is_empty() { normal } else { preferred };
+            }
+        }
+
         // Operators and owners change; Wikidata keeps the old ones with an end time.
         for prop in PERIOD_CLAIMS {
             let rows = sparql.query(
@@ -653,6 +688,32 @@ fn fetch_from(
     }
 
     Ok(WdData { items: items.into_values().collect(), classes, entity_labels, endpoint: ep })
+}
+
+/// A Wikidata time value as an OSM date (Key:start_date): day and month
+/// only from 1583 on (Gregorian), "1850s" for a decade, "C18" for a century.
+/// Dates before the common era are left out.
+pub fn osm_date(t: &str, precision: u8) -> Option<String> {
+    if t.starts_with('-') {
+        return None;
+    }
+    let t = t.trim_start_matches('+');
+    let mut parts = t.split(['-', 'T']);
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m = parts.next().unwrap_or("01");
+    let d = parts.next().unwrap_or("01");
+    if y <= 0 {
+        return None;
+    }
+    Some(match precision {
+        11 if y >= 1583 => format!("{y:04}-{m}-{d}"),
+        10 if y >= 1583 => format!("{y:04}-{m}"),
+        9..=11 => format!("{y}"),
+        8 => format!("{}s", y / 10 * 10),
+        // Wikidata counts 1700 in the 17th century, 1701 in the 18th.
+        7 => format!("C{}", (y + 99) / 100),
+        _ => return None,
+    })
 }
 
 /// Claims whose statements carry start and end times worth showing.

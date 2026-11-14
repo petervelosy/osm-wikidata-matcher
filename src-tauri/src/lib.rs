@@ -160,7 +160,9 @@ async fn export(app: AppHandle, path: String, area_name: String) -> Result<Expor
             // Item decisions are keyed by Q-id; secondary tag suggestions by "key|tag|text".
             .map(|(q, d)| Edit {
                 qid: q.clone(),
-                item: q.starts_with('Q').then(|| q.clone()),
+                // A company goes in operator:wikidata, onto buildings that may
+                // have an item of their own: only a wikidata tag names the item.
+                item: (q.starts_with('Q') && d.tags.contains_key("wikidata")).then(|| q.clone()),
                 members: d.members.clone(),
                 tags: d.tags.clone(),
             })

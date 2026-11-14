@@ -191,7 +191,7 @@ fn main() -> Result<()> {
                         .filter(|i| i.status == ItemStatus::Linked && !i.missing.is_empty())
                         .map(|i| matcher_core::export::Edit {
                             qid: i.item.qid.clone(),
-                            item: Some(i.item.qid.clone()),
+                            item: (i.kind != matcher_core::matching::ItemKind::Company).then(|| i.item.qid.clone()),
                             members: i.targets.clone(),
                             tags: i
                                 .proposed
@@ -210,7 +210,7 @@ fn main() -> Result<()> {
                         .take(limit)
                         .map(|i| matcher_core::export::Edit {
                             qid: i.item.qid.clone(),
-                            item: Some(i.item.qid.clone()),
+                            item: (i.kind != matcher_core::matching::ItemKind::Company).then(|| i.item.qid.clone()),
                             members: i.candidates[0].members.clone(),
                             tags: i.proposed.iter().filter(|p| p.default_on).map(|p| (p.key.clone(), p.value.clone())).collect(),
                         })

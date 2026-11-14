@@ -73,6 +73,8 @@ pub struct MatchItem {
     /// except that a way of a street relation gives way to the relation.
     #[serde(default)]
     pub targets: Vec<OsmRef>,
+    #[serde(default)]
+    pub kind: ItemKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,9 +295,52 @@ impl Chains {
     }
 }
 
-pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
+/// What an item is to the OSM object it is matched to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// The object itself: a building, a statue, a street...
+    #[default]
+    Thing,
+    /// An institution (a school, a museum): wikidata=* on its amenity is
+    /// right, but its founding date is not the building's.
+    Organisation,
+    /// A company or an agency: it works from the building, it is not the
+    /// building. OSM puts it in operator:wikidata (Key:wikidata: the tag is
+    /// about the feature), and the Heritage app reads a company's item in
+    /// wikidata=* as the building's (its anomaly #15, Bundesrechenzentrum).
+    Company,
+}
+
+impl ItemKind {
+    /// The key that links an OSM object to the item.
+    pub fn link_key(self) -> &'static str {
+        if self == ItemKind::Company { "operator:wikidata" } else { "wikidata" }
+    }
+}
+
+/// Classes under business or government agency whose OSM tags are at most
+/// office=*: hotels, restaurants and shops are businesses too, but have tags
+/// of their own and are the thing on the map. A designated monument is
+/// always the thing.
+pub fn item_kind(item: &WdItem, classes: &[&WdClass], class_tags: &[String]) -> ItemKind {
+    let under = |root: &str| classes.iter().any(|c| c.excluded.iter().any(|e| e == root));
+    if !item.heritage
+        && (under("business") || under("government agency"))
+        && class_tags.iter().all(|t| t.starts_with("office"))
+    {
+        ItemKind::Company
+    } else if under("organization") {
+        ItemKind::Organisation
+    } else {
+        ItemKind::Thing
+    }
+}
+
+pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<ProposedTag> {
+    let company = kind == ItemKind::Company;
     let mut out = vec![ProposedTag {
-        key: "wikidata".into(),
+        key: kind.link_key().into(),
         value: item.qid.clone(),
         alternatives: vec![],
         default_on: true,
@@ -309,12 +354,31 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str) -> Vec<ProposedTag> {
             None => (all[0].clone(), false),
         };
         out.push(ProposedTag {
-            key: "wikipedia".into(),
+            key: if company { "operator:wikipedia" } else { "wikipedia" }.into(),
             alternatives: all.into_iter().filter(|a| *a != value).collect(),
             value,
-            default_on: on,
+            // operator:wikipedia is rare on OSM: offered, not ticked.
+            default_on: on && !company,
             ..Default::default()
         });
+    }
+    // The company's pictures, founders and parents say nothing about the building.
+    if company {
+        return out;
+    }
+    // An institution's inception is its founding: the University of Salzburg
+    // dates from 1622, its faculty building from 2006.
+    if kind == ItemKind::Thing {
+        if let Some(first) = item.inception.first() {
+            out.push(ProposedTag {
+                key: "start_date".into(),
+                value: first.clone(),
+                alternatives: item.inception[1..].to_vec(),
+                // Two dates on Wikidata (built, rebuilt): the mapper picks.
+                default_on: item.inception.len() == 1,
+                ..Default::default()
+            });
+        }
     }
     // OSM wiki: prefer the object's own Commons category over a single file.
     let mut commons: Vec<String> = Vec::new();
@@ -429,6 +493,15 @@ pub fn build_session(
     let by_ref: HashMap<OsmRef, usize> = features.iter().enumerate().map(|(i, f)| (f.osm, i)).collect();
     // Streets mapped as a street relation are tagged on the relation only.
     let street_of = crate::model::street_relations(&features);
+    // Item -> objects naming it as their operator.
+    let mut operators: HashMap<&str, Vec<OsmRef>> = HashMap::new();
+    for f in &features {
+        if let Some(v) = f.tags.get("operator:wikidata") {
+            for q in v.split(';').map(str::trim) {
+                operators.entry(q).or_default().push(f.osm);
+            }
+        }
+    }
     let mut used: HashSet<usize> = HashSet::new();
     let mut items = Vec::new();
     let scorer = NameScorer::new(
@@ -453,11 +526,22 @@ pub fn build_session(
                 .find(|e| match e.as_str() {
                     "occurrence" => c.tags.is_empty(),
                     "organization" => item.found_by_name,
+                    "business" | "government agency" => false,
                     _ => true,
                 })
                 .cloned()
         });
-        let linked: Vec<OsmRef> = index.wikidata.get(&item.qid).cloned().unwrap_or_default();
+        let kind = item_kind(item, &classes, &class_tags);
+        let link_key = kind.link_key();
+        let mut linked: Vec<OsmRef> = index.wikidata.get(&item.qid).cloned().unwrap_or_default();
+        if kind == ItemKind::Company {
+            // Linked the right way: operator:wikidata on the building.
+            for r in operators.get(item.qid.as_str()).into_iter().flatten() {
+                if !linked.contains(r) {
+                    linked.push(*r);
+                }
+            }
+        }
         for r in &linked {
             if let Some(&i) = by_ref.get(r) {
                 used.insert(i);
@@ -485,8 +569,9 @@ pub fn build_session(
         if linked.is_empty() && excluded_because.is_none() {
             for i in pool {
                 let f = &features[i];
-                // Already linked to some other item: not ours to change.
-                if f.tags.contains_key("wikidata") {
+                // Already linked to some other item: not ours to change. A
+                // building with its own item can still get its operator.
+                if f.tags.contains_key(link_key) {
                     continue;
                 }
                 let d = located
@@ -573,7 +658,7 @@ pub fn build_session(
                 let members: Vec<OsmRef> = chains
                     .chain(&features, i)
                     .into_iter()
-                    .filter(|&j| !features[j].tags.contains_key("wikidata"))
+                    .filter(|&j| !features[j].tags.contains_key(link_key))
                     .map(|j| features[j].osm)
                     .collect();
                 cands.push(Candidate {
@@ -632,7 +717,7 @@ pub fn build_session(
         if item.found_by_name && cands.is_empty() {
             continue;
         }
-        let proposed = proposed_tags(item, &settings.primary_lang);
+        let proposed = proposed_tags(item, &settings.primary_lang, kind);
         let mut target_ix: Vec<usize> = linked
             .iter()
             .filter_map(|r| by_ref.get(r).map(|&i| street_of.get(r).copied().unwrap_or(i)))
@@ -652,6 +737,7 @@ pub fn build_session(
             proposed,
             missing,
             targets,
+            kind,
             item: item.clone(),
             class_labels,
             status,
@@ -838,7 +924,7 @@ mod tests {
         it.claims.insert("P547".into(), vec!["Q7".into()]);
         it.claims.insert("P170".into(), vec!["Q2".into(), "Q3".into()]);
         it.claims.insert("P137".into(), vec!["Q4".into()]);
-        let tags = proposed_tags(&it, "hu");
+        let tags = proposed_tags(&it, "hu", ItemKind::Thing);
         let get = |k: &str| tags.iter().find(|t| t.key == k).map(|t| (t.value.as_str(), t.default_on));
         assert_eq!(get("artist:wikidata"), Some(("Q2;Q3", true)));
         // "commemorates" wins over "depicts".
@@ -846,9 +932,55 @@ mod tests {
         assert_eq!(get("name:etymology:wikidata"), Some(("Q9", true)));
         assert_eq!(get("operator:wikidata"), Some(("Q4", false)));
         it.claims.remove("P547");
-        let tags = proposed_tags(&it, "hu");
+        let tags = proposed_tags(&it, "hu", ItemKind::Thing);
         let etym = tags.iter().find(|t| t.key == "name:etymology:wikidata").unwrap();
         assert!(!etym.default_on, "same as subject:wikidata");
+    }
+
+    #[test]
+    fn dates() {
+        use crate::wikidata::osm_date;
+        assert_eq!(osm_date("1876-08-20T00:00:00Z", 11).as_deref(), Some("1876-08-20"));
+        assert_eq!(osm_date("+1848-07-01T00:00:00Z", 10).as_deref(), Some("1848-07"));
+        // Before the Gregorian calendar only the year is safe.
+        assert_eq!(osm_date("1163-05-03T00:00:00Z", 11).as_deref(), Some("1163"));
+        assert_eq!(osm_date("1855-01-01T00:00:00Z", 8).as_deref(), Some("1850s"));
+        assert_eq!(osm_date("1700-01-01T00:00:00Z", 7).as_deref(), Some("C17"));
+        assert_eq!(osm_date("1701-01-01T00:00:00Z", 7).as_deref(), Some("C18"));
+        assert_eq!(osm_date("-0300-01-01T00:00:00Z", 9), None);
+        assert_eq!(osm_date("1000-01-01T00:00:00Z", 6), None);
+    }
+
+    #[test]
+    fn companies_are_operators() {
+        let class = |q: &str, root: &str, tags: &[&str]| WdClass {
+            qid: q.into(),
+            excluded: vec![root.into(), "organization".into()],
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut it = WdItem { qid: "Q306566".into(), ..Default::default() };
+        it.sitelinks.insert("de".into(), "Bundesrechenzentrum".into());
+        it.inception = vec!["1997".into()];
+        it.commons_category = Some("Bundesrechenzentrum".into());
+        let business = class("Q4830453", "business", &[]);
+        assert_eq!(item_kind(&it, &[&business], &[]), ItemKind::Company);
+        let tags = proposed_tags(&it, "de", ItemKind::Company);
+        let keys: Vec<&str> = tags.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["operator:wikidata", "operator:wikipedia"]);
+        assert!(!tags[1].default_on);
+        // A hotel is a business with tags of its own: it is the thing.
+        let hotel = class("Q27686", "business", &["tourism=hotel"]);
+        assert_eq!(item_kind(&it, &[&hotel], &["tourism=hotel".into()]), ItemKind::Organisation);
+        // A listed building of a company is the building.
+        it.heritage = true;
+        assert_ne!(item_kind(&it, &[&business], &[]), ItemKind::Company);
+        // An institution keeps wikidata but not its founding date.
+        let school = class("Q3914", "organization", &["amenity=school"]);
+        assert_eq!(item_kind(&it, &[&school], &["amenity=school".into()]), ItemKind::Organisation);
+        assert!(proposed_tags(&it, "de", ItemKind::Organisation).iter().all(|t| t.key != "start_date"));
+        let thing = proposed_tags(&it, "de", ItemKind::Thing);
+        assert_eq!(thing.iter().find(|t| t.key == "start_date").map(|t| (t.value.as_str(), t.default_on)), Some(("1997", true)));
     }
 
     #[test]

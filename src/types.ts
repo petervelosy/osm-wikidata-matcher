@@ -100,6 +100,8 @@ export interface MatchItem {
   missing: string[];
   /** For linked items: where added tags go (a street relation, not its ways). */
   targets: OsmRef[];
+  /** "company": linked through operator:wikidata, not wikidata. */
+  kind: "thing" | "organisation" | "company";
 }
 
 export interface Area {

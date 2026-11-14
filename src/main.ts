@@ -648,6 +648,16 @@ function multiItemRow(p: ProposedTag, ch: TagChoice) {
   return `<div class="tagrow multi"><span class="cbspace"></span><span class="k">${esc(p.key)}</span><div class="vals">${rows}</div></div>`;
 }
 
+/// A company works from the building; it is not the building.
+function companyNote(it: MatchItem) {
+  if (it.kind !== "company") return "";
+  const wrong = it.linked.filter((r) => state.session?.features[r]?.tags.wikidata === it.item.qid);
+  const fix = wrong.length
+    ? ` OSM has it in <code>wikidata</code> on ${wrong.map((r) => link(osmUrl(r), r)).join(", ")}: add <code>operator:wikidata</code> here and remove the <code>wikidata</code> tag in JOSM.`
+    : "";
+  return `<div class="nocoord-note">A company or agency: it is linked as the operator of the building (<code>operator:wikidata</code>), not as the building itself.${fix}</div>`;
+}
+
 function link(url: string, text: string) {
   return `<a href="#" data-url="${esc(url)}">${esc(text)}</a>`;
 }
@@ -779,6 +789,7 @@ function renderDetail() {
             }; candidates are found by name${w.address ? " and address" : ""} anywhere in the area.</div>`
       }
       ${w.address ? `<div class="desc">Address: ${esc(w.address)}</div>` : ""}
+      ${companyNote(it)}
     </div>
     <h3>Tags to add</h3>
     <div class="tagbox">${tagRows}</div>

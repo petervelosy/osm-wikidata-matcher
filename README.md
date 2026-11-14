@@ -75,6 +75,18 @@ subclass chain.
   Where OSM has no master, the line's direction routes (same `route` and `ref`)
   are offered together. A `ref` that appears in the item's name counts as a name
   match. Same-named connected street and river pieces are grouped too.
+- **Companies:** an item under business or government agency (Wikidata
+  P279*), with no class tags but `office=*` and no heritage designation, is
+  linked as `operator:wikidata` (and `operator:wikipedia`, unticked), never as
+  `wikidata`: the company works from the building, it is not the building
+  (Key:wikidata). Buildings with an item of their own can still get it. An
+  object already carrying `operator:wikidata` counts as linked; one with the
+  company in `wikidata` is pointed out for fixing in JOSM.
+- **`start_date`:** from inception (P571) with its precision, per
+  Key:start_date: `1876-08-20`, `1848-07`, `1905`, `1850s`, `C18`; day and
+  month only from 1583. Ticked when Wikidata has one date. Not for
+  institutions (an organisation's inception is its founding, not its
+  building's) nor for companies.
 - **Street relations:** where a street is mapped as a `type=street` relation
   (as the Hungarian community does, e.g. Andrássy út, r18747738), the relation
   is the street: it is the candidate, and tags added to a linked street go to
