@@ -181,6 +181,51 @@ impl Sparql {
     }
 }
 
+impl Sparql {
+    /// A MediaWiki API GET (Commons), cached like the queries. Asked one at
+    /// a time, as the mapper opens items; Commons answers bursts with 429, so
+    /// that and maxlag back off.
+    pub fn mediawiki(&self, api: &str, params: &[(&str, &str)]) -> Result<serde_json::Value> {
+        let mut all: Vec<(&str, &str)> = vec![("format", "json"), ("formatversion", "2"), ("maxlag", "5")];
+        all.extend_from_slice(params);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (api, &all).hash(&mut h);
+        let cache = self.cache_dir.as_ref().map(|d| d.join("mediawiki").join(format!("{:016x}.json", h.finish())));
+        if let Some(t) = cache.as_ref().and_then(|p| read_fresh(p, self.max_age)) {
+            return Ok(serde_json::from_str(&t)?);
+        }
+        let mut attempt = 0;
+        let text = loop {
+            attempt += 1;
+            let sent = self.client.get(api).query(&all).send().and_then(|r| {
+                let status = r.status();
+                r.text().map(|t| (status, t))
+            });
+            // maxlag answers 200 with an error body.
+            let lagged = matches!(&sent, Ok((_, t)) if t.contains("\"code\":\"maxlag\""));
+            let retry = lagged
+                || match &sent {
+                    Ok((status, _)) => matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504),
+                    Err(_) => true,
+                };
+            if retry && attempt < 4 {
+                std::thread::sleep(Duration::from_secs(5 * attempt));
+                continue;
+            }
+            let (status, text) = sent.with_context(|| format!("contacting {api}"))?;
+            if !status.is_success() || lagged {
+                bail!("{api} answered {status}: {}", text.chars().take(300).collect::<String>());
+            }
+            break text;
+        };
+        if let Some(p) = &cache {
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(p, &text);
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+}
+
 fn read_fresh(p: &PathBuf, max_age: Duration) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
     let age = SystemTime::now().duration_since(m.modified().ok()?).ok()?;

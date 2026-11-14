@@ -739,6 +739,20 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
   </div>`;
 }
 
+/** Item -> its image's Commons categories, asked when the item is opened. */
+const imageCats = new Map<string, string[]>();
+
+function fetchImageCats(w: { qid: string; image: string | null; commons_category: string | null }) {
+  if (!w.image || w.commons_category || imageCats.has(w.qid)) return;
+  imageCats.set(w.qid, []);
+  invoke<string[]>("image_categories", { file: w.image })
+    .then((cs) => {
+      imageCats.set(w.qid, cs);
+      if (cs.length && state.selected?.item.qid === w.qid) renderDetail();
+    })
+    .catch(() => imageCats.delete(w.qid));
+}
+
 function renderDetail() {
   if (state.mode === "tags") return renderTagDetail();
   const el = $("detail");
@@ -748,6 +762,7 @@ function renderDetail() {
     return;
   }
   const w = it.item;
+  fetchImageCats(w);
   const d = state.decisions[w.qid];
   const choices = tagChoices(it);
   const img = w.image
@@ -780,7 +795,8 @@ function renderDetail() {
     .filter((p) => !(isLinked && p.key === "wikidata" && !it.missing.includes("wikidata")))
     .map((p) => {
       const ch = choices[p.key];
-      const values = [p.value, ...p.alternatives];
+      const cats = p.key === "wikimedia_commons" ? (imageCats.get(w.qid) ?? []).map((c) => `Category:${c}`) : [];
+      const values = [p.value, ...p.alternatives, ...cats.filter((c) => c !== p.value && !p.alternatives.includes(c))];
       const valueUi =
         values.length > 1
           ? `<select data-tagval="${esc(p.key)}">${values
@@ -798,9 +814,15 @@ function renderDetail() {
             ? `<div class="tagnote">already on OSM</div>`
             : `<div class="tagnote">OSM has <code>${esc(have)}</code>${entityNames(have)}; it is kept</div>`;
       const wiki = p.wiki_key ? wikiRow(p, ch, choices) : "";
+      const catNote =
+        cats.length && have == null
+          ? `<div class="tagnote">The image is in ${cats
+              .map((c) => link(`https://commons.wikimedia.org/wiki/${encodeURIComponent(c.replace(/ /g, "_"))}`, c))
+              .join(", ")}. If one is about this item only, pick it above instead of the file.</div>`
+          : "";
       if (multi) return multiItemRow(p, ch) + note + wiki;
       return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
-        <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}${wiki}`;
+        <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}${catNote}${wiki}`;
     })
     .join("");
   const enrichCount = Object.entries(choices).filter(([k, c]) => c.on && it.missing.includes(k)).length;

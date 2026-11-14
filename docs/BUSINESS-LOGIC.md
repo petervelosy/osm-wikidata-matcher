@@ -25,6 +25,7 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | Classless items are matched like any other | many Wikidata items have no P31; holding them all back cost good matches |
 | Patron saints go to `name:etymology:wikidata` | `patron_saint:wikidata` is rare (152 uses); the Heritage app reads saints through Wikidata P825 and `name:etymology:wikidata` |
 | Language independence | rules must not list words of one language where Wikidata's data can decide |
+| The image's Commons categories are offered, the mapper picks | checking whose a category is cost 4–5 rate-limited requests per analysis and was still wrong one time in four; a person sees it at a glance |
 
 ## 2. Wikidata items to OSM objects
 
@@ -143,7 +144,7 @@ a school's tags went to the street. Measured in Budapest: 601 street relations, 
 |---|---|---|
 | `wikidata` | the item (`operator:wikidata` for a company) | always |
 | `wikipedia` | the sitelink in the area's language, other languages as alternatives (OSM wiki: local language) | when the local article exists |
-| `wikimedia_commons` | Commons category (P373), else image (P18): the wiki prefers the object's category | yes |
+| `wikimedia_commons` | Commons category (P373), else image (P18): the wiki prefers the object's category. Without P373, opening the item asks Commons for the image's visible categories (one cached request, `commons.rs`) and adds them as choices; the file stays the default | yes |
 | `start_date` | inception (P571) with its precision, not for organisations or companies | when Wikidata has one date |
 | `name:etymology:wikidata` | named after (P138) | yes, unless equal to `subject:wikidata` |
 | `artist:wikidata` | creator (P170) | yes |
@@ -273,3 +274,5 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 28 | Zagyvapálfalva, Salgótarján | village merged in 1961 (P576) sat under *Other*, though its `place=quarter` node has the same name | settlements, structures, ruins with P576 are matched, never *Suggested* | measured: *Unsure*, n949803471, 0.80 |
 | 29 | Ruined churches and monasteries | `historic=ruins` + `ruins=church` did not fit a church item | ruins fit structure items (`matching::ruins_fit_buildings`) | test; taginfo counts in § 2.4 |
 | 30 | Tettye, Pécs | a living quarter matched the ruin "Tettyei rom" through the ruins fit | settlements fit ruins only when dissolved | measured, Pécs |
+| 31 | Szent Bertalan apostol-templom, Hegyeshalom (Q12354000) | only an image on Wikidata, though its file is in "Saint Bartholomew church in Hegyeshalom" | the image's categories are offered when the item is opened | `owm commons Hegyeshalom3.jpg` |
+| 32 | Automatic category check (tried, dropped) | Sopron: 11 of 15 single survivors right; wrong: "Busts of John Lennon", the cemetery chapel's category for the cemetery, the TV tower's for the landscape area, "Neoclassical architecture in Sopron"; Pécs: collections and other bus lines' categories; Commons answered 429 | Peter: offer the categories, the mapper decides | measured, Sopron/Pécs |

@@ -219,6 +219,19 @@ async fn update_status(app: AppHandle) -> Result<matcher_core::status::UpdateRep
         .map_err(err)
 }
 
+/// The Commons categories of an item's image, asked when the item is opened.
+#[tauri::command]
+async fn image_categories(app: AppHandle, file: String) -> Result<Vec<String>, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::commons::image_categories(&sparql, &file)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
 #[tauri::command]
 async fn josm_open_file(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || matcher_core::export::josm_remote("open_file", &[("filename", path)]))
@@ -260,6 +273,7 @@ pub fn run() {
             set_decision,
             export,
             update_status,
+            image_categories,
             josm_open_file,
             josm_load
         ])

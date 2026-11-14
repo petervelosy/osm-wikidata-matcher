@@ -199,7 +199,9 @@ subclass chain.
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language
   article. `wikimedia_commons` prefers the item's own Commons category over a
-  single file. Existing values on the element are never overwritten.
+  single file. When Wikidata has only an image, opening the item lists the
+  image's Commons categories as choices; pick one if it is about this item
+  only. Existing values on the element are never overwritten.
 
 ## Command line
 

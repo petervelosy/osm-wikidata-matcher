@@ -3,6 +3,7 @@
 //!   owm boundaries <file.pbf> [name filter]
 //!   owm status <file.pbf>
 //!   owm features <file.pbf> <relation id> key=value
+//!   owm commons <file name>
 //!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
 //!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
 
@@ -89,6 +90,14 @@ fn main() -> Result<()> {
                     f.osm, t("name"), t("wikidata"), t("name:etymology:wikidata"),
                     ways.len(), count("wikidata"), count("name:etymology:wikidata")
                 );
+            }
+        }
+        "commons" => {
+            // owm commons <file name> : the image's visible Commons categories
+            let file = args.get(1).context("missing file name")?;
+            let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
+            for c in matcher_core::commons::image_categories(&sparql, file)? {
+                println!("Category:{c}");
             }
         }
         "features" => {
