@@ -312,6 +312,19 @@ impl Chains {
     }
 }
 
+/// How far whole-arc-minute coordinates can be from the real place (half a
+/// minute each way), or 0 when any of the item's points is finer. A precise
+/// point lands on the minute grid in both axes once in millions.
+pub fn coarse_slack_m(coords: &[Coord]) -> f64 {
+    let on_grid = |x: f64| ((x * 60.0) - (x * 60.0).round()).abs() < 1e-4;
+    if coords.is_empty() || !coords.iter().all(|c| on_grid(c[0]) && on_grid(c[1])) {
+        return 0.0;
+    }
+    let lat = coords[0][1].to_radians();
+    let half_minute: f64 = 1852.0 / 2.0;
+    (half_minute.powi(2) + (half_minute * lat.cos()).powi(2)).sqrt()
+}
+
 /// What an item is to the OSM object it is matched to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -582,7 +595,13 @@ pub fn build_session(
             }
         }
 
-        let radius = if is_big(&class_tags) { settings.big_radius_m } else { settings.radius_m };
+        let mut radius = if is_big(&class_tags) { settings.big_radius_m } else { settings.radius_m };
+        // GeoNames' points (the Lsjbot hills) are whole arc minutes: up to
+        // ~1.1 km off. Distance counts only beyond what rounding explains.
+        let slack = coarse_slack_m(&item.coords);
+        if slack > 0.0 {
+            radius = radius.max(slack + 400.0);
+        }
         let located = !item.coords.is_empty();
         // With coordinates: everything nearby. Without: anything in the area
         // sharing a rare name word or the street address.
@@ -655,7 +674,8 @@ pub fn build_session(
                     best_name = (0.85, f.tags.get("ref").cloned());
                 }
                 let wiki = wikipedia_matches(f, item);
-                let plausible = match d {
+                let d_eff = d.map(|d| (d - slack).max(0.0));
+                let plausible = match d_eff {
                     Some(d) => best_name.0 >= 0.6 || (ts >= 1.0 && d <= 30.0) || addr,
                     // Known only by its label: the name must be equal and the class must
                     // fit the object specifically, or every "Ady Endre" would match.
@@ -666,7 +686,7 @@ pub fn build_session(
                 if !(pointed || wiki || plausible) {
                     continue;
                 }
-                let mut score = match d {
+                let mut score = match d_eff {
                     Some(d) => {
                         let dist_score = if d <= 0.0 { 1.0 } else { (-d / 80.0).exp() };
                         0.55 * best_name.0 + 0.25 * ts + 0.20 * dist_score
@@ -698,6 +718,7 @@ pub fn build_session(
                 }
                 reasons.push(match d {
                     Some(d) if d <= 0.0 => "point is inside".to_string(),
+                    Some(d) if slack > 0.0 => format!("{d:.0} m away; Wikidata's point is rounded to whole arc minutes"),
                     Some(d) => format!("{d:.0} m away"),
                     None if item.found_by_name => "same name; no location on Wikidata".to_string(),
                     None => "no coordinates on Wikidata".to_string(),
@@ -991,6 +1012,15 @@ mod tests {
         let tags = proposed_tags(&it, "hu", ItemKind::Thing, false);
         let etym = tags.iter().find(|t| t.key == "name:etymology:wikidata").unwrap();
         assert!(!etym.default_on, "same as subject:wikidata");
+    }
+
+    #[test]
+    fn coarse_coordinates() {
+        // Isten-hegy (Q26232450): 47°53′N 19°25′E from GeoNames.
+        let s = coarse_slack_m(&[[19.416666666667, 47.883333333333]]);
+        assert!((1000.0..1200.0).contains(&s), "{s}");
+        assert_eq!(coarse_slack_m(&[[19.404881, 47.8807938]]), 0.0);
+        assert_eq!(coarse_slack_m(&[[19.416666666667, 47.883333333333], [19.404881, 47.8807938]]), 0.0);
     }
 
     #[test]
