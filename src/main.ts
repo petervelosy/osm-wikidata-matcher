@@ -715,11 +715,12 @@ function renderDetail() {
           : "";
   const isLinked = it.status === "linked";
   // The objects the tags would go on: the linked ones, or the chosen candidate.
-  const targets: Feature[] = (isLinked ? it.linked : (it.candidates[state.candidateIdx]?.members ?? []))
+  const targets: Feature[] = (isLinked ? it.targets : (it.candidates[state.candidateIdx]?.members ?? []))
     .map((r) => state.session!.features[r])
     .filter((f): f is Feature => !!f);
   const tagRows = it.proposed
-    .filter((p) => !(isLinked && p.key === "wikidata"))
+    // A linked item lacks wikidata only on a street relation whose ways carry it.
+    .filter((p) => !(isLinked && p.key === "wikidata" && !it.missing.includes("wikidata")))
     .map((p) => {
       const ch = choices[p.key];
       const values = [p.value, ...p.alternatives];
@@ -744,10 +745,17 @@ function renderDetail() {
         <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}`;
     })
     .join("");
-  const enrichCount = Object.values(choices).filter((c) => c.on).length - (choices.wikidata?.on ? 1 : 0);
+  const enrichCount = Object.entries(choices).filter(([k, c]) => c.on && it.missing.includes(k)).length;
+  const sameTargets = it.targets.length === it.linked.length && it.targets.every((r) => it.linked.includes(r));
+  const targetNote = sameTargets
+    ? ""
+    : `<p class="muted">Tags go to the street relation${it.targets.length > 1 ? "s" : ""} ${it.targets
+        .map((r) => link(osmUrl(r), r))
+        .join(", ")}, not to ${it.targets.length > 1 ? "their" : "its"} ways.</p>`;
   const cands = isLinked
     ? `<p class="muted">Linked object${it.linked.length > 1 ? "s" : ""}: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</p>
-       <button class="btn primary" id="enrich-btn" ${enrichCount ? "" : "disabled"}>Add ${enrichCount} tag${enrichCount === 1 ? "" : "s"} to ${it.linked.length > 1 ? "them" : "it"} (A)</button>`
+       ${targetNote}
+       <button class="btn primary" id="enrich-btn" ${enrichCount ? "" : "disabled"}>Add ${enrichCount} tag${enrichCount === 1 ? "" : "s"} to ${it.targets.length > 1 ? "them" : "it"} (A)</button>`
     : it.candidates.length
       ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
       : `<p class="muted">No OSM object nearby looks like this item.</p>`;
@@ -865,9 +873,9 @@ function enrich() {
   const it = state.selected;
   if (!it || it.status !== "linked") return;
   const tags: Record<string, string> = {};
-  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && k !== "wikidata") tags[k] = v.value;
+  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && it.missing.includes(k)) tags[k] = v.value;
   if (!Object.keys(tags).length) return;
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: it.linked, tags, at: 0 });
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: it.targets, tags, at: 0 });
 }
 
 function accept(i: number) {

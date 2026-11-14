@@ -163,12 +163,32 @@ pub struct Feature {
     /// First and last node of a way, used to chain street segments.
     #[serde(skip)]
     pub ends: Option<(i64, i64)>,
+    /// The ways of a street relation (type=street). The Hungarian community
+    /// maps whole streets so: the relation carries the street's tags, its
+    /// ways are left alone.
+    #[serde(skip)]
+    pub street_ways: Vec<i64>,
 }
 
 impl Feature {
     pub fn name(&self) -> Option<&str> {
         self.tags.get("name").map(|s| s.as_str())
     }
+
+    pub fn is_street_relation(&self) -> bool {
+        self.osm.t == OsmType::Relation && self.tags.get("type").map(|s| s.as_str()) == Some("street")
+    }
+}
+
+/// Way -> the street relation (index into `features`) it belongs to.
+pub fn street_relations(features: &[Feature]) -> std::collections::HashMap<OsmRef, usize> {
+    let mut out = std::collections::HashMap::new();
+    for (i, f) in features.iter().enumerate() {
+        for &w in &f.street_ways {
+            out.entry(OsmRef::way(w)).or_insert(i);
+        }
+    }
+    out
 }
 
 /// The settlement (or other area) being worked on.

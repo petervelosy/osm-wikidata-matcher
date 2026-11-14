@@ -554,7 +554,18 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
     let mut out = Vec::new();
     // All ways of a street share one suggestion.
     let mut streets: BTreeMap<String, Vec<&Feature>> = BTreeMap::new();
+    // A street mapped as a street relation is one object: the relation. Its
+    // ways are not tagged, only read for what they already say.
+    let street_of = crate::model::street_relations(features);
+    let mut relations: Vec<&Feature> = Vec::new();
     for f in features {
+        if street_of.contains_key(&f.osm) {
+            continue;
+        }
+        if f.is_street_relation() {
+            relations.push(f);
+            continue;
+        }
         if is_street(f) {
             if let Some(n) = f.name() {
                 streets.entry(n.to_string()).or_default().push(f);
@@ -623,16 +634,50 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
     }
     // A street is the connected run of same-named ways: two separate
     // "Kossuth utca" in merged villages may honour different people.
-    let mut runs: Vec<(String, Vec<&Feature>)> = Vec::new();
+    // (name, objects to tag, ways of a street relation that are only read)
+    let mut runs: Vec<(String, Vec<&Feature>, Vec<&Feature>)> = Vec::new();
+    // Ways next to a same-named street relation but not in it belong to that
+    // street all the same (the relation lacks them): they get nothing new.
+    let near_relation = |name: &str, run: &[&Feature]| {
+        relations.iter().filter(|r| r.name() == Some(name)).any(|r| {
+            let b = r.bbox.buffered(30.0);
+            run.iter().any(|f| {
+                b.min_lon <= f.bbox.max_lon && f.bbox.min_lon <= b.max_lon && b.min_lat <= f.bbox.max_lat && f.bbox.min_lat <= b.max_lat
+            })
+        })
+    };
     for (name, ways) in streets {
         for run in connected_runs(ways) {
-            runs.push((name.clone(), run));
+            if near_relation(&name, &run) {
+                for f in run.iter().filter(|f| f.tags.contains_key("name:etymology:wikidata")) {
+                    out.push(Want {
+                        key: "name:etymology:wikidata",
+                        primary: f.osm,
+                        members: vec![f.osm],
+                        text: name.clone(),
+                        source: Source::Existing,
+                        from_tag: "name:etymology:wikidata".into(),
+                        existing: Some(f.tags["name:etymology:wikidata"].clone()),
+                        sibling: None,
+                    });
+                }
+                continue;
+            }
+            runs.push((name.clone(), run, vec![]));
         }
     }
-    for (name, ways) in runs {
+    let by_ref: HashMap<OsmRef, &Feature> = features.iter().map(|f| (f.osm, f)).collect();
+    for r in relations {
+        let Some(name) = r.name() else { continue };
+        let ways = r.street_ways.iter().filter_map(|w| by_ref.get(&OsmRef::way(*w)).copied()).collect();
+        runs.push((name.to_string(), vec![r], ways));
+    }
+    for (name, ways, read_only) in runs {
         let (done, todo): (Vec<&Feature>, Vec<&Feature>) =
             ways.iter().copied().partition(|f| f.tags.contains_key("name:etymology:wikidata"));
         let have = done.first().map(|f| f.tags["name:etymology:wikidata"].clone());
+        // The relation lacks it but some of its ways have it: the street has it.
+        let from_ways = || read_only.iter().find_map(|f| f.tags.get("name:etymology:wikidata").cloned());
         if let Some(v) = &have {
             out.push(Want {
                 key: "name:etymology:wikidata",
@@ -651,7 +696,7 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
         let members: Vec<OsmRef> = todo.iter().map(|f| f.osm).collect();
         let primary = members[0];
         // Part of the street is tagged: the rest is the same street.
-        if let Some(v) = have {
+        if let Some(v) = have.or_else(from_ways) {
             out.push(Want {
                 key: "name:etymology:wikidata",
                 primary,
@@ -665,7 +710,7 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
             continue;
         }
         // An explicit name:etymology on any piece beats parsing the name.
-        let etym = todo.iter().find_map(|f| f.tags.get("name:etymology"));
+        let etym = todo.iter().chain(&read_only).find_map(|f| f.tags.get("name:etymology"));
         let lookups = match etym {
             Some(e) => vec![(e.clone(), Source::EtymologyTag)],
             None => name_lookups(&name, true),
@@ -738,6 +783,37 @@ mod tests {
         );
         assert_eq!(name_lookups("Fő utca", true), vec![]);
         assert_eq!(name_lookups("Bajcsy-Zsilinszky utca", true), vec![("Bajcsy-Zsilinszky".into(), Source::Surname)]);
+    }
+
+    fn feature(osm: OsmRef, tags: &[(&str, &str)], street_ways: Vec<i64>) -> Feature {
+        Feature {
+            osm,
+            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            center: [16.59, 47.68],
+            bbox: BBox { min_lon: 16.59, min_lat: 47.68, max_lon: 16.6, max_lat: 47.69 },
+            geom: Geometry::Line(vec![[16.59, 47.68], [16.6, 47.69]]),
+            ends: None,
+            street_ways,
+        }
+    }
+
+    #[test]
+    fn street_relation_is_tagged_not_its_ways() {
+        let street = [("highway", "residential"), ("name", "Petőfi Sándor utca")];
+        let mut tagged = street.to_vec();
+        tagged.push(("name:etymology:wikidata", "Q81219"));
+        let fs = vec![
+            feature(OsmRef::relation(9), &[("type", "street"), ("name", "Petőfi Sándor utca")], vec![1, 2]),
+            feature(OsmRef::way(1), &tagged, vec![]),
+            feature(OsmRef::way(2), &street, vec![]),
+            // Not a member, but the same street next to the relation.
+            feature(OsmRef::way(3), &street, vec![]),
+        ];
+        let wants = collect_wants(&fs);
+        assert_eq!(wants.len(), 1, "{:?}", wants.iter().map(|w| (w.primary, w.source)).collect::<Vec<_>>());
+        assert_eq!(wants[0].primary, OsmRef::relation(9));
+        assert_eq!(wants[0].members, vec![OsmRef::relation(9)]);
+        assert_eq!(wants[0].sibling.as_deref(), Some("Q81219"));
     }
 
     #[test]

@@ -73,6 +73,24 @@ fn main() -> Result<()> {
                 matcher_core::status::status_path(pbf).display()
             );
         }
+        "streets" => {
+            // owm streets <pbf> <relation> : street relations and how their ways are tagged
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
+            let area = matcher_core::pbf::load_area(pbf, rel, &progress)?;
+            let fs = matcher_core::pbf::extract_features(pbf, &area, &progress)?;
+            let by: std::collections::HashMap<_, _> = fs.iter().map(|f| (f.osm, f)).collect();
+            for f in fs.iter().filter(|f| f.is_street_relation()) {
+                let ways: Vec<_> = f.street_ways.iter().filter_map(|w| by.get(&matcher_core::model::OsmRef::way(*w))).collect();
+                let count = |k: &str| ways.iter().filter(|w| w.tags.contains_key(k)).count();
+                let t = |k: &str| f.tags.get(k).map(|s| s.as_str()).unwrap_or("-");
+                println!(
+                    "{}	{}	wikidata={}	etym={}	ways={}	ways_wikidata={}	ways_etym={}",
+                    f.osm, t("name"), t("wikidata"), t("name:etymology:wikidata"),
+                    ways.len(), count("wikidata"), count("name:etymology:wikidata")
+                );
+            }
+        }
         "features" => {
             // owm features <pbf> <relation> key=value : objects in the area with that tag
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
@@ -174,7 +192,7 @@ fn main() -> Result<()> {
                         .map(|i| matcher_core::export::Edit {
                             qid: i.item.qid.clone(),
                             item: Some(i.item.qid.clone()),
-                            members: i.linked.clone(),
+                            members: i.targets.clone(),
                             tags: i
                                 .proposed
                                 .iter()

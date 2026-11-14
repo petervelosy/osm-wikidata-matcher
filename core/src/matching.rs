@@ -69,6 +69,10 @@ pub struct MatchItem {
     /// For linked items: proposed keys that a linked element in the area
     /// lacks, i.e. what "add tags" would bring.
     pub missing: Vec<String>,
+    /// For linked items: the elements "add tags" goes to. The linked ones,
+    /// except that a way of a street relation gives way to the relation.
+    #[serde(default)]
+    pub targets: Vec<OsmRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +427,8 @@ pub fn build_session(
     let grid = Grid::new(&features);
     let chains = Chains::new(&features);
     let by_ref: HashMap<OsmRef, usize> = features.iter().enumerate().map(|(i, f)| (f.osm, i)).collect();
+    // Streets mapped as a street relation are tagged on the relation only.
+    let street_of = crate::model::street_relations(&features);
     let mut used: HashSet<usize> = HashSet::new();
     let mut items = Vec::new();
     let scorer = NameScorer::new(
@@ -470,10 +476,11 @@ pub fn build_session(
                 v.extend(addresses.lookup(a));
             }
             v.extend(item.osm_ids.iter().filter_map(|r| by_ref.get(r).copied()));
-            v.sort_unstable();
-            v.dedup();
             v
         };
+        let mut pool: Vec<usize> = pool.into_iter().map(|i| street_of.get(&features[i].osm).copied().unwrap_or(i)).collect();
+        pool.sort_unstable();
+        pool.dedup();
         let mut cands: Vec<Candidate> = Vec::new();
         if linked.is_empty() && excluded_because.is_none() {
             for i in pool {
@@ -498,7 +505,17 @@ pub fn build_session(
                         }
                     }
                 }
-                let (ts, tag_hit) = type_score(&class_tags, f);
+                // A street relation has no highway=*; its ways tell what it is.
+                let (ts, tag_hit) = if f.is_street_relation() {
+                    f.street_ways
+                        .iter()
+                        .filter_map(|w| by_ref.get(&OsmRef::way(*w)))
+                        .map(|&j| type_score(&class_tags, &features[j]))
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .unwrap_or((0.0, None))
+                } else {
+                    type_score(&class_tags, f)
+                };
                 // "13-as busz" on Wikidata, ref=13 on the route: a ref is only
                 // meaningful together with a fitting type.
                 let ref_hit = ts >= 1.0 && ref_matches(&item.names, f);
@@ -616,19 +633,25 @@ pub fn build_session(
             continue;
         }
         let proposed = proposed_tags(item, &settings.primary_lang);
-        let linked_here: Vec<&Feature> = linked.iter().filter_map(|r| by_ref.get(r)).map(|&i| &features[i]).collect();
-        let missing = if linked_here.is_empty() {
-            vec![]
-        } else {
-            proposed
-                .iter()
-                .filter(|p| p.key != "wikidata" && linked_here.iter().any(|f| !f.tags.contains_key(&p.key)))
-                .map(|p| p.key.clone())
-                .collect()
-        };
+        let mut target_ix: Vec<usize> = linked
+            .iter()
+            .filter_map(|r| by_ref.get(r).map(|&i| street_of.get(r).copied().unwrap_or(i)))
+            .collect();
+        target_ix.sort_unstable();
+        target_ix.dedup();
+        for &i in &target_ix {
+            used.insert(i);
+        }
+        let targets: Vec<OsmRef> = target_ix.iter().map(|&i| features[i].osm).collect();
+        let missing = proposed
+            .iter()
+            .filter(|p| target_ix.iter().any(|&i| !features[i].tags.contains_key(&p.key)))
+            .map(|p| p.key.clone())
+            .collect();
         items.push(MatchItem {
             proposed,
             missing,
+            targets,
             item: item.clone(),
             class_labels,
             status,
@@ -803,6 +826,7 @@ mod tests {
             bbox: BBox::empty(),
             geom: Geometry::Point([0.0, 0.0]),
             ends: None,
+            street_ways: Vec::new(),
         }
     }
 

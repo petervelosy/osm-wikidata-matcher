@@ -75,6 +75,11 @@ subclass chain.
   Where OSM has no master, the line's direction routes (same `route` and `ref`)
   are offered together. A `ref` that appears in the item's name counts as a name
   match. Same-named connected street and river pieces are grouped too.
+- **Street relations:** where a street is mapped as a `type=street` relation
+  (as the Hungarian community does, e.g. Andrássy út, r18747738), the relation
+  is the street: it is the candidate, and tags added to a linked street go to
+  it, never to its ways. Its members with role `street` (or none) are its ways;
+  houses and addresses are members too and are ignored.
 - **Secondary tags:** these come from the item's claims. Each starts ticked
   unless noted:
 
@@ -115,7 +120,10 @@ subclass chain.
     different objects (not every Schmiedgasse honours a Mr Schmied). A street
     counts as one object: its same-named ways within about 60 m of each other.
     When part of a street already has `name:etymology:wikidata`, the rest are
-    offered the same value.
+    offered the same value. A street relation is one object on its own: its
+    ways get no rows, and if they carry an etymology the relation lacks, the
+    relation is offered it. Same-named ways right next to a street relation
+    but missing from it get nothing new either.
   - **Names borrowed from a street are skipped:** "Kodály Zoltán Utcai Óvoda"
     is the kindergarten of Kodály Zoltán Street.
   - **Linked tab:** objects that already carry one of these keys, with the

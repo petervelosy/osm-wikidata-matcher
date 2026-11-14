@@ -489,7 +489,13 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
             Geometry::Lines(vec![pts])
         };
         rel_lines.insert(id, as_lines(&g));
-        features.push(make_feature(OsmRef::relation(id), r.tags, g, None));
+        let street = r.tags.get("type").map(|s| s.as_str()) == Some("street");
+        let mut f = make_feature(OsmRef::relation(id), r.tags, g, None);
+        if street {
+            // Houses and addresses are members too (roles house, address).
+            f.street_ways = r.ways.iter().filter(|w| matches!(w.1.as_str(), "street" | "")).map(|w| w.0).collect();
+        }
+        features.push(f);
     }
     // Two rounds reach a route_master inside a superroute.
     for _ in 0..2 {
@@ -526,7 +532,7 @@ fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)
         Geometry::Polygon(rs) | Geometry::Lines(rs) => geom::bbox_of(rs.iter().flatten()),
     };
     let center = geom::center_of(&geom);
-    Feature { osm, tags, center, bbox, geom, ends }
+    Feature { osm, tags, center, bbox, geom, ends, street_ways: Vec::new() }
 }
 
 fn touches_area(f: &Feature, area: &Area) -> bool {

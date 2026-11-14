@@ -98,6 +98,8 @@ export interface MatchItem {
   proposed: ProposedTag[];
   /** For linked items: proposed keys a linked object in the area lacks. */
   missing: string[];
+  /** For linked items: where added tags go (a street relation, not its ways). */
+  targets: OsmRef[];
 }
 
 export interface Area {
