@@ -153,6 +153,18 @@ subclass chain.
     ways get no rows, and if they carry an etymology the relation lacks, the
     relation is offered it. Same-named ways right next to a street relation
     but missing from it get nothing new either.
+  - **Saints and other aliases:** names are looked up among Wikidata's
+    aliases as well as its labels, and a capitalised name followed by
+    lowercase words is tried as it stands: "Szent András apostol templom"
+    finds St Andrew, labelled "András apostol" with "Szent András" (a
+    disambiguation page's label) as an alias. No language's words are listed:
+    such runs and alias hits count only for a person (Q5) or a saint (P411,
+    canonization status, which takes in archangel Michael). An alias sharing
+    no word with the label (a nickname: "Da Vinci") is never sure.
+    Operators and owners are not looked up among aliases: those of "BCA" or
+    "One" are concepts and songs.
+  - **Stable rows:** a street is keyed by its lowest OSM id, so a decision
+    finds its row again although the extract is read in parallel.
   - **Names borrowed from a street are skipped:** "Kodály Zoltán Utcai Óvoda"
     is the kindergarten of Kodály Zoltán Street.
   - **Linked tab:** objects that already carry one of these keys, with the

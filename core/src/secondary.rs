@@ -202,8 +202,30 @@ pub fn name_lookups(name: &str, street: bool) -> Vec<(String, Source)> {
             }
         }
     }
+    // A name followed by a lowercase title: "Szent András apostol templom"
+    // holds "András apostol", Wikidata's label, as "Sankt Michael Erzengel"
+    // would. Such runs only ever count for a person or a saint (score()).
+    let split: Vec<&str> = words
+        .iter()
+        .flat_map(|w| match w.split_once('-') {
+            // "arkangyal-templom": a lowercase suffix is the next word.
+            Some((a, b)) if b.chars().next().is_some_and(|c| c.is_lowercase()) => vec![a, b],
+            _ => vec![*w],
+        })
+        .collect();
+    let lower = |w: &str| w.chars().next().is_some_and(|c| c.is_lowercase()) && w.chars().all(|c| c.is_alphabetic());
+    for k in [2, 3, 4] {
+        for win in split.windows(k) {
+            let titled = caps(win[0]) && lower(win[k - 1]) && win.iter().all(|w| caps(w) || lower(w));
+            let text = win.join(" ");
+            if titled && !out.iter().any(|(t, _)| *t == text) {
+                out.push((text, Source::Name));
+            }
+        }
+    }
     out
 }
+
 
 fn push_name(out: &mut Vec<(String, Source)>, text: &str) {
     let n = text.split_whitespace().count();
@@ -220,6 +242,8 @@ struct Info {
     description: Option<String>,
     sitelinks: u32,
     human: bool,
+    /// Has a canonization status (P411): a saint, a blessed, an archangel.
+    saint: bool,
     citizen: Vec<String>,
     architect: bool,
     artist: bool,
@@ -293,6 +317,39 @@ pub fn find(
             inf.sitelinks = n;
         }
     }
+    // Aliases too: "Szent András" is a disambiguation page and St Andrew's
+    // alias, "Szent István" the alias of "I. István magyar király". Not for
+    // operators and owners: aliases of "BCA" or "One" are concepts and songs,
+    // where a person or a saint is checked for everything else (score()).
+    let aliased: Vec<String> = wants
+        .iter()
+        .filter(|w| w.source != Source::Surname && !matches!(w.key, "operator:wikidata" | "owner:wikidata"))
+        .map(|w| w.text.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in aliased.chunks(400) {
+        report(progress, "Looking up names among aliases on Wikidata", None);
+        let vals = chunk.iter().map(lit).collect::<Vec<_>>().join(" ");
+        let rows = sparql.query_any(&format!(
+            "SELECT ?l ?h ?n WHERE {{ VALUES ?l {{ {vals} }} ?h skos:altLabel ?l ; wikibase:sitelinks ?n . \
+             FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q4167410 }} FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q4167836 }} \
+             FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q101352 }} FILTER NOT EXISTS {{ ?h wdt:P31 wd:Q202444 }} }}"
+        ))?;
+        for r in rows {
+            let (Some(l), Some(h)) = (r.get("l"), r.get("h").and_then(qid)) else { continue };
+            let n = r.get("n").and_then(|v| v.value.parse().ok()).unwrap_or(0);
+            let e = by_text.entry(l.value.clone()).or_default();
+            if !e.contains(&h) {
+                e.push(h.clone());
+            }
+            let inf = info.entry(h).or_default();
+            if inf.label.is_empty() {
+                inf.label = l.value.clone();
+            }
+            inf.sitelinks = n;
+        }
+    }
     let surnames: Vec<String> = surnames.into_iter().collect();
     for chunk in surnames.chunks(300) {
         report(progress, "Looking up surnames on Wikidata", None);
@@ -337,13 +394,14 @@ pub fn find(
     for chunk in ids.chunks(400) {
         let v = values(chunk);
         let rows = sparql.query_any(&format!(
-            "SELECT ?h ?p ?x WHERE {{ VALUES ?h {{ {v} }} VALUES ?p {{ wdt:P31 wdt:P27 wdt:P569 wdt:P570 wdt:P106 }} ?h ?p ?x }}"
+            "SELECT ?h ?p ?x WHERE {{ VALUES ?h {{ {v} }} VALUES ?p {{ wdt:P31 wdt:P27 wdt:P569 wdt:P570 wdt:P106 wdt:P411 }} ?h ?p ?x }}"
         ))?;
         for r in rows {
             let (Some(h), Some(p), Some(x)) = (r.get("h").and_then(qid), r.get("p"), r.get("x")) else { continue };
             let inf = info.get_mut(&h).unwrap();
             match p.value.rsplit('/').next().unwrap_or("") {
                 "P31" if x.value.ends_with("/Q5") => inf.human = true,
+                "P411" => inf.saint = true,
                 "P27" => inf.citizen.extend(qid(x)),
                 "P569" => inf.born = Some(x.value.chars().take(4).collect()),
                 "P570" => inf.died = Some(x.value.chars().take(4).collect()),
@@ -469,6 +527,21 @@ pub fn find(
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.dedup_by(|a, b| a.id == b.id);
+    // "Szent András" and "Szent András apostol" find the same man: one row,
+    // the longer text.
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(out[i].text.chars().count()));
+    let mut seen: HashSet<(OsmRef, String, String)> = HashSet::new();
+    let mut keep = vec![true; out.len()];
+    for i in order {
+        let t = &out[i];
+        if t.linked || matches!(t.source, Source::Existing | Source::Street) {
+            continue;
+        }
+        keep[i] = seen.insert((t.primary, t.key.clone(), t.candidates[0].qid.clone()));
+    }
+    let mut k = keep.into_iter();
+    out.retain(|_| k.next().unwrap());
     Ok(out)
 }
 
@@ -477,8 +550,9 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
     if wants_human(w.key) && !i.human {
         return None;
     }
-    // A namesake, subject or burial is a person here unless the tag says otherwise.
-    if matches!(w.source, Source::Name | Source::Surname) && !i.human {
+    // A namesake, subject or burial is a person here unless the tag says
+    // otherwise; saints count (archangel Michael is no human on Wikidata).
+    if matches!(w.source, Source::Name | Source::Surname) && !i.human && !i.saint {
         return None;
     }
     if matches!(w.key, "operator:wikidata" | "owner:wikidata") && i.human {
@@ -495,6 +569,20 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
         Source::Surname => format!("bears the surname {}", w.text),
         _ => format!("named “{}”", i.label),
     });
+    // Found through an alias that shares no word with the label: a nickname
+    // ("Da Vinci" for a Ukrainian soldier), never sure on its own. Saints'
+    // aliases share the name ("Szent András" / "András apostol").
+    // Operators and owners are not looked up among aliases.
+    let aliased = matches!(w.source, Source::Name | Source::TextTag | Source::EtymologyTag)
+        && !matches!(w.key, "operator:wikidata" | "owner:wikidata");
+    if aliased && !i.label.is_empty() {
+        let words = |t: &str| crate::text::normalize(t).split(' ').filter(|x| x.chars().count() >= 3).map(String::from).collect::<HashSet<_>>();
+        let (a, b) = (words(&w.text), words(&i.label));
+        if !a.is_empty() && !b.is_empty() && a.is_disjoint(&b) {
+            s -= 0.25;
+            reasons.push("only an alias of this name".into());
+        }
+    }
     if let Some(c) = country {
         if i.citizen.iter().any(|x| x == c) {
             s += 0.15;
@@ -681,7 +769,7 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
         if let Some(v) = &have {
             out.push(Want {
                 key: "name:etymology:wikidata",
-                primary: done[0].osm,
+                primary: done.iter().map(|f| f.osm).min().unwrap(),
                 members: done.iter().map(|f| f.osm).collect(),
                 text: name.clone(),
                 source: Source::Existing,
@@ -693,7 +781,10 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
         if todo.is_empty() {
             continue;
         }
-        let members: Vec<OsmRef> = todo.iter().map(|f| f.osm).collect();
+        // The lowest id names the street: the extract is read in parallel, and
+        // a decision is keyed by it.
+        let mut members: Vec<OsmRef> = todo.iter().map(|f| f.osm).collect();
+        members.sort();
         let primary = members[0];
         // Part of the street is tagged: the rest is the same street.
         if let Some(v) = have.or_else(from_ways) {
@@ -821,6 +912,11 @@ mod tests {
         let l = name_lookups("Petőfi Sándor Általános Iskola", false);
         assert!(l.contains(&("Petőfi Sándor".into(), Source::Name)));
         assert!(names_a_street("Kodály Zoltán Utcai Óvoda"));
+        let l = name_lookups("Szent András apostol templom", false);
+        assert!(l.contains(&("András apostol".into(), Source::Name)), "{l:?}");
+        assert!(l.contains(&("Szent András apostol".into(), Source::Name)));
+        assert!(name_lookups("Szent Mihály arkangyal-templom", false).contains(&("Mihály arkangyal".into(), Source::Name)));
+        assert!(name_lookups("Sankt Michael Erzengel Kirche", false).contains(&("Michael Erzengel".into(), Source::Name)));
         assert!(names_a_street("Széchenyi téri kút"));
         assert!(!names_a_street("Kodály Zoltán Gimnázium"));
     }
