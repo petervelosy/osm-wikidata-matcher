@@ -55,6 +55,8 @@ export interface WdItem {
   osm_ids: OsmRef[];
   heritage: boolean;
   demolished: boolean;
+  /** The year of P576, when given. */
+  dissolved_year: number | null;
   /** For items without coordinates: the item in the area Wikidata ties them to. */
   located_via: string | null;
   address: string | null;

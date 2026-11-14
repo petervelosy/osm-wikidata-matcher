@@ -222,6 +222,22 @@ fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
     }
 }
 
+/// A ruin or an excavation fits a building item: Hungary maps a ruined
+/// church as historic=ruins + ruins=church (lifecycle prefixes such as
+/// ruins:amenity are rare). 1 when ruins=* names the item's kind, else 0.6.
+fn ruins_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
+    let t = |k: &str| f.tags.get(k).map(|s| s.as_str());
+    let ruins = t("ruins").filter(|v| *v != "no");
+    if !matches!(t("historic"), Some("ruins" | "archaeological_site")) && ruins.is_none() {
+        return (0.0, None);
+    }
+    let kinds: Vec<&str> = class_tags.iter().filter_map(|c| c.split_once('=').map(|(_, v)| v)).collect();
+    match ruins.and_then(|r| r.split(';').map(str::trim).find(|v| kinds.contains(v))) {
+        Some(v) => (1.0, Some(format!("ruins={v}"))),
+        None => (0.6, Some(t("historic").map(|h| format!("historic={h}")).unwrap_or_else(|| "ruins".into()))),
+    }
+}
+
 fn is_big(class_tags: &[String]) -> bool {
     class_tags.iter().any(|t| {
         let k = t.split('=').next().unwrap_or("");
@@ -576,11 +592,21 @@ pub fn build_session(
                     "occurrence" => c.tags.is_empty(),
                     "organization" => item.found_by_name,
                     "business" | "government agency" => false,
+                    "settlement" | "structure" | "archaeological site" | "ruins" | "destroyed building" => false,
                     _ => true,
                 })
                 .cloned()
         });
         let kind = item_kind(item, &classes, &class_tags);
+        let under = |root: &str| classes.iter().any(|c| c.excluded.iter().any(|e| e == root));
+        // Buildings and places: their remains count as the thing.
+        let physical = kind != ItemKind::Company
+            && ["structure", "settlement", "archaeological site", "ruins"].iter().any(|r| under(r));
+        // P576 on a village is when it joined the town, on a monastery when
+        // the order left: the place lives on as a suburb or a ruin. A
+        // destroyed building does not, unless what is left is a ruin.
+        let remains = kind != ItemKind::Company && ["structure", "archaeological site", "ruins"].iter().any(|r| under(r));
+        let lives_on = item.demolished && physical && !(under("destroyed building") && !under("ruins"));
         let link_key = kind.link_key();
         let mut linked: Vec<OsmRef> = index.wikidata.get(&item.qid).cloned().unwrap_or_default();
         if kind == ItemKind::Company {
@@ -670,6 +696,13 @@ pub fn build_session(
                         .unwrap_or((0.0, None))
                 } else {
                     type_score(&class_tags, f)
+                };
+                // A living quarter is no ruin; a deserted village may be one.
+                let (ts, tag_hit) = if (remains || (physical && item.demolished)) && ts < 1.0 {
+                    let r = ruins_score(&class_tags, f);
+                    if r.0 > ts { r } else { (ts, tag_hit) }
+                } else {
+                    (ts, tag_hit)
                 };
                 // "13-as busz" on Wikidata, ref=13 on the route: a ref is only
                 // meaningful together with a fitting type.
@@ -777,7 +810,7 @@ pub fn build_session(
             ItemStatus::Linked
         } else if excluded_because.is_some() {
             ItemStatus::Excluded
-        } else if item.demolished {
+        } else if item.demolished && (!lives_on || cands.is_empty()) {
             ItemStatus::Demolished
         } else if cands.is_empty() {
             ItemStatus::NoCandidate
@@ -786,7 +819,9 @@ pub fn build_session(
             let second = cands.get(1).map(|c| c.score).unwrap_or(0.0);
             // A match on the name alone is never more than a lead. Nor is one
             // whose namesake nearby already carries another item.
-            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name && twins.is_empty() {
+            // Nor is a dissolved village or monastery: whether the suburb or
+            // the ruin is the same thing is for a person to say.
+            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name && twins.is_empty() && !item.demolished {
                 ItemStatus::Suggested
             } else {
                 ItemStatus::Ambiguous
@@ -1082,6 +1117,19 @@ mod tests {
         assert!(proposed_tags(&it, "de", ItemKind::Organisation, false).iter().all(|t| t.key != "start_date"));
         let thing = proposed_tags(&it, "de", ItemKind::Thing, false);
         assert_eq!(thing.iter().find(|t| t.key == "start_date").map(|t| (t.value.as_str(), t.default_on)), Some(("1997", true)));
+    }
+
+    #[test]
+    fn ruins_fit_buildings() {
+        let church = ["amenity=place_of_worship".to_string(), "building=church".to_string()];
+        // How Hungary maps a ruined church.
+        let f = feature(&[("historic", "ruins"), ("ruins", "church")]);
+        assert_eq!(ruins_score(&church, &f), (1.0, Some("ruins=church".into())));
+        let f = feature(&[("historic", "archaeological_site")]);
+        assert_eq!(ruins_score(&church, &f).0, 0.6);
+        let f = feature(&[("historic", "castle"), ("ruins", "no")]);
+        assert_eq!(ruins_score(&church, &f).0, 0.0);
+        assert_eq!(type_score(&church, &feature(&[("historic", "ruins"), ("ruins", "church")])).0, 0.0);
     }
 
     #[test]

@@ -60,7 +60,11 @@ subclass chain.
   - teams, periodicals, seasons and terms;
   - brands and retail chains, which go into `brand:wikidata` on OSM;
   - names and disambiguation pages;
-  - items recorded as demolished.
+  - items recorded as dissolved or demolished (P576), unless the place lives
+    on: a village that is now a suburb, a monastery that is now a ruin. Those
+    are matched as usual but never suggested outright.
+- **Ruins:** `historic=ruins` or `historic=archaeological_site` with
+  `ruins=church` (or monastery, castle...) fits the item of a building.
 - **Events:** Wikidata files services such as bus routes under "occurrence"
   (event). A class that has OSM tags (P1282) is treated as mappable anyway.
 - **Candidates for items with coordinates:** objects within 300 m (1.5 km for

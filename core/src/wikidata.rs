@@ -76,6 +76,14 @@ pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
     // building it works from (see matching.rs).
     ("Q4830453", "business"),
     ("Q327333", "government agency"),
+    // Never excluding either: an item with a P576 date under these lives on
+    // in what OSM maps today, a village as a suburb, a monastery as its ruin
+    // (see matching.rs). A destroyed building does not, unless it is a ruin.
+    ("Q486972", "settlement"),
+    ("Q811979", "structure"),
+    ("Q839954", "archaeological site"),
+    ("Q109607", "ruins"),
+    ("Q19860854", "destroyed building"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +249,8 @@ pub struct WdItem {
     pub osm_ids: Vec<OsmRef>,
     pub heritage: bool,
     pub demolished: bool,
+    /// The year of P576 (dissolved, abolished or demolished), when given.
+    pub dissolved_year: Option<i32>,
     /// For items without coordinates: the item in the area Wikidata ties
     /// them to (the settlement, a district, a building, a street...).
     pub located_via: Option<String>,
@@ -538,7 +548,13 @@ fn fetch_from(
                         it.address = Some(val.value.clone());
                     }
                 }
-                "P576" => it.demolished = true,
+                "P576" => {
+                    it.demolished = true;
+                    let y = year_of(&val.value);
+                    if y.is_some() && (it.dissolved_year.is_none() || y < it.dissolved_year) {
+                        it.dissolved_year = y;
+                    }
+                }
                 p if CLAIMS.contains(&p) => {
                     if let Some(v) = qid(val) {
                         let list = it.claims.entry(p.to_string()).or_default();

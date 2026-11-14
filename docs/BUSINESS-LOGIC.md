@@ -46,7 +46,15 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 - **"Occurrence"** is excluded only when the class has no OSM tags (P1282): Wikidata files bus routes under it.
 - **"Organization"** is excluded only for items found by name: a company of that name is the brand of the branch
   here, not the branch.
-- **Demolished:** P576 (dissolved, demolished) shown under *Other*.
+- **Dissolved or demolished (P576):** shown under *Other*, unless the place lives on in what OSM maps today.
+  P576 on a village is the year it joined the town; on a monastery, the year the order left. The village is now a
+  suburb (`place=quarter`), the monastery a ruin. So an item under settlement (Q486972), architectural structure
+  (Q811979), archaeological site (Q839954) or ruins (Q109607) is matched like any other item. A destroyed building
+  (Q19860854) is gone, unless it is also a ruin (Wikidata files church ruins under destroyed building). Companies,
+  routes, electoral units, counties and districts stay under *Other*: their roots are none of these (an electoral
+  district is a "geographic location", so that root is too broad). Items that live on are never *Suggested*:
+  whether the suburb, the ruin or the successor building is the same thing is for a person to say, and the detail
+  panel shows the P576 year with that question. With no candidate, they stay under *Other*.
 
 ### 2.3 Item kinds
 
@@ -74,6 +82,12 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
   "Soproni Múzeum" matching the wrong museum.
 - **Type:** the item's class tags (P1282 along P279*) against the object's tags. Any `place=*` fits any place;
   hill and peak are one; `route=bus` matches `route_master=bus`.
+- **Ruins:** Hungary maps a ruined church or monastery as `historic=ruins` or `historic=archaeological_site` with
+  `ruins=church|monastery|castle` (taginfo, Nov 2026: 2,238 `ruins=*`, 944 `historic=ruins`, 710
+  `historic=archaeological_site`; only 3 `ruins:amenity`). For items of structures, archaeological sites, ruins,
+  and dissolved settlements, such an object fits fully when `ruins=*` names the item's kind (`ruins=church` for
+  `building=church`), otherwise like a generic building (0.6). A living quarter does not fit a ruin (Tettye,
+  Pécs, picked up "Tettyei rom").
 - **Score:** with a distance `0.55 name + 0.25 type + 0.20 exp(-d/80 m)`; without, `0.6 name + 0.25 type
   + 0.15 address`. Wikidata pointing at the object scores 1; the same Wikipedia article adds 0.4.
 - **Suggested** when the best is ≥ 0.7 and leads the second by ≥ 0.12, the item was not found by name only, and
@@ -219,6 +233,11 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
   area. Wikidata lists minority languages as official (German for Hungary), which gave `de` for Pécs.
 - **QLever:** UNION queries are slow; labels, aliases and descriptions are separate queries. Responses are cached
   for 24 h; transport errors and 429/5xx are retried with backoff.
+- **No machine translation:** an item labelled only in another language ("Saint George Orthodox Church
+  (Pomáz)", "Church of St. George, Somberek", the Esperanto church items) shares no name word with "Szent
+  György-templom". Matching stays fast and cheap: such an item still gets a candidate from a fitting type within
+  30 m (Somberek: *Unsure*, 0.44, 4 m away), and a person sees the match at a glance. The dedication (P825) would
+  not help: of 103 Hungarian church items without a Hungarian label, 6 have one (QLever, Nov 2026).
 
 ## 8. Anomaly catalogue
 
@@ -251,3 +270,6 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 25 | Isten-hegy, Bercel | 923 m from Wikidata's GeoNames point | coarse coordinates widen the radius | `matching::coarse_coordinates` |
 | 26 | Homlajt-hegy, Nőtincs | GeoNames point 1,359 m off, at arc-second precision and over the boundary | GeoNames-referenced points: 1.5 km slack, fetched from 1.5 km around the area | measured, Nőtincs |
 | 27 | Szanda, Berceli-patak in Bercel | items from over the boundary matched a postal-code boundary and a place node | outside items need an equal name and a fitting type | measured, Bercel |
+| 28 | Zagyvapálfalva, Salgótarján | village merged in 1961 (P576) sat under *Other*, though its `place=quarter` node has the same name | settlements, structures, ruins with P576 are matched, never *Suggested* | measured: *Unsure*, n949803471, 0.80 |
+| 29 | Ruined churches and monasteries | `historic=ruins` + `ruins=church` did not fit a church item | ruins fit structure items (`matching::ruins_fit_buildings`) | test; taginfo counts in § 2.4 |
+| 30 | Tettye, Pécs | a living quarter matched the ruin "Tettyei rom" through the ruins fit | settlements fit ruins only when dissolved | measured, Pécs |

@@ -766,8 +766,10 @@ function renderDetail() {
       : it.status === "excluded"
         ? `<div class="banner other">Not a mappable thing (${esc(it.excluded_because ?? "")})</div>`
         : it.status === "demolished"
-          ? `<div class="banner other">Wikidata records it as demolished or dissolved</div>`
-          : "";
+          ? `<div class="banner other">Wikidata records it as demolished or dissolved${w.dissolved_year != null ? ` (${w.dissolved_year})` : ""}</div>`
+          : w.demolished
+            ? `<div class="banner other">Wikidata records it as dissolved or demolished${w.dissolved_year != null ? ` in ${w.dissolved_year}` : ""}. Check that what is mapped here, a suburb, a ruin or the building, is the same thing.</div>`
+            : "";
   const isLinked = it.status === "linked";
   // The objects the tags would go on: the linked ones, or the chosen candidate.
   const targets: Feature[] = (isLinked ? it.targets : (it.candidates[state.candidateIdx]?.members ?? []))
