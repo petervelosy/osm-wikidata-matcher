@@ -84,6 +84,8 @@ export interface ProposedTag {
   periods: Record<string, string>;
   /** Items whose role has ended. */
   ended: string[];
+  /** The Wikipedia key that goes with it (operator:wikipedia). */
+  wiki_key: string | null;
 }
 
 export type ItemStatus = "linked" | "suggested" | "ambiguous" | "no_candidate" | "excluded" | "demolished";
@@ -121,6 +123,8 @@ export interface Session {
   feature_count: number;
   extract_timestamp: string | null;
   entity_labels: Record<string, string>;
+  /** Operator/owner/network item -> "hu:Title". */
+  entity_wikipedia: Record<string, string>;
   tag_suggestions: TagSuggestion[];
 }
 

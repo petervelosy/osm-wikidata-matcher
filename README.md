@@ -77,7 +77,7 @@ subclass chain.
   match. Same-named connected street and river pieces are grouped too.
 - **Companies:** an item under business or government agency (Wikidata
   P279*), with no class tags but `office=*` and no heritage designation, is
-  linked as `operator:wikidata` (and `operator:wikipedia`, unticked), never as
+  linked as `operator:wikidata` (and `operator:wikipedia`), never as
   `wikidata`: the company works from the building, it is not the building
   (Key:wikidata). Buildings with an item of their own can still get it. An
   object already carrying `operator:wikidata` counts as linked; one with the
@@ -104,6 +104,14 @@ subclass chain.
   | `buried:wikidata` | people whose place of burial (P119) is this item; tombs and graves only, never cemeteries |
   | `operator:wikidata` | operator (P137); unticked, because historical values linger on Wikidata, unless start/end times (P580/P582) show which operators are current: then those are ticked |
   | `owner:wikidata` | owned by (P127); the same as operators |
+  | `network:wikidata` | lines only (class tags `route=*`/`route_master=*`): transport network (P16), else part of (P361), keeping only values that are transport networks (Q924286); P361 also names boulevards and World Heritage sites |
+
+  `operator:wikidata`, `owner:wikidata` and `network:wikidata` each come with
+  their `*:wikipedia` row: the articles, in the primary language, of the items
+  ticked above it. It is ticked with them when every one has an article, and
+  left out when one has none. A company matched as an operator gets
+  `operator:wikipedia` from its own article, ticked the same way as
+  `wikipedia`.
 
   A tag with several Wikidata items shows one checkbox per item, each linked to
   its Wikidata page, with the years it held the role; ended ones are greyed.

@@ -615,10 +615,36 @@ function tagChoices(it: MatchItem) {
       // On a linked object only the missing keys are worth ticking.
       const on = p.default_on && (!linked || it.missing.includes(p.key));
       c[p.key] = { on, value: p.value, picked: on ? p.value.split(";") : [] };
+      if (p.wiki_key) {
+        const v = articlesOf(c[p.key].picked);
+        const wikiOn = on && v != null && (!linked || it.missing.includes(p.wiki_key));
+        c[p.wiki_key] = { on: wikiOn, value: v ?? "", picked: [] };
+      }
     }
     state.tagChoice[it.item.qid] = c;
   }
   return c;
+}
+
+/// "hu:Volánbusz;hu:V-Busz" for the ticked items, or null when one has no
+/// article in the primary language.
+function articlesOf(qids: string[]): string | null {
+  const wp = state.session?.entity_wikipedia ?? {};
+  const a = qids.filter(Boolean).map((q) => wp[q]);
+  return a.length && a.every(Boolean) ? a.join(";") : null;
+}
+
+/// The Wikipedia row under operator:wikidata etc., following the ticked items.
+function wikiRow(p: ProposedTag, ch: TagChoice, choices: Record<string, TagChoice>) {
+  const key = p.wiki_key!;
+  const picked = p.items.length > 1 ? ch.picked : ch.on ? p.value.split(";") : [];
+  const v = articlesOf(picked);
+  const wc = choices[key] ?? (choices[key] = { on: false, value: "", picked: [] });
+  wc.value = v ?? "";
+  if (v == null) wc.on = false;
+  const why = picked.length ? "no article in this language for every ticked item" : "nothing ticked";
+  return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(key)}" ${wc.on ? "checked" : ""} ${v == null ? "disabled" : ""}>
+    <span class="k">${esc(key)}</span><span class="v">${v == null ? `<span class="ename">${why}</span>` : `<code>${esc(v)}</code>`}</span></label>`;
 }
 
 /// " Pátzay Pál; Kisfaludi Strobl Zsigmond" after a Q-id list.
@@ -750,9 +776,10 @@ function renderDetail() {
           : have === ch.value
             ? `<div class="tagnote">already on OSM</div>`
             : `<div class="tagnote">OSM has <code>${esc(have)}</code>${entityNames(have)}; it is kept</div>`;
-      if (multi) return multiItemRow(p, ch) + note;
+      const wiki = p.wiki_key ? wikiRow(p, ch, choices) : "";
+      if (multi) return multiItemRow(p, ch) + note + wiki;
       return `<label class="tagrow"><input type="checkbox" data-tagon="${esc(p.key)}" ${ch.on ? "checked" : ""} ${p.key === "wikidata" ? "disabled" : ""}>
-        <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}`;
+        <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}${wiki}`;
     })
     .join("");
   const enrichCount = Object.entries(choices).filter(([k, c]) => c.on && it.missing.includes(k)).length;
@@ -821,6 +848,8 @@ function renderDetail() {
   el.querySelectorAll<HTMLInputElement>("[data-tagon]").forEach((cb) =>
     cb.addEventListener("change", () => {
       choices[cb.dataset.tagon!].on = cb.checked;
+      // A Wikipedia row follows the items ticked above it.
+      if (it.proposed.some((p) => p.key === cb.dataset.tagon && p.wiki_key)) renderDetail();
     }),
   );
   el.querySelectorAll<HTMLInputElement>("[data-tagitem]").forEach((cb) =>
@@ -834,6 +863,8 @@ function renderDetail() {
       ch.picked = p.items.filter((q) => picked.has(q));
       ch.value = ch.picked.join(";");
       ch.on = ch.picked.length > 0;
+      // Ticking an operator ticks its article too, if every one has one.
+      if (p.wiki_key && cb.checked && articlesOf(ch.picked) != null) choices[p.wiki_key] = { on: true, value: "", picked: [] };
       renderDetail();
     }),
   );

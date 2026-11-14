@@ -5,14 +5,18 @@ use crate::geom;
 use crate::model::*;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 /// Item-valued properties whose values become secondary OSM tags.
-pub const CLAIMS: &[&str] = &["P170", "P84", "P138", "P547", "P180", "P921", "P137", "P127"];
-const CLAIM_PROPS: &str = "wdt:P170 wdt:P84 wdt:P138 wdt:P547 wdt:P180 wdt:P921 wdt:P137 wdt:P127";
+pub const CLAIMS: &[&str] = &["P170", "P84", "P138", "P547", "P180", "P921", "P137", "P127", "P16", "P361"];
+const CLAIM_PROPS: &str =
+    "wdt:P170 wdt:P84 wdt:P138 wdt:P547 wdt:P180 wdt:P921 wdt:P137 wdt:P127 wdt:P16 wdt:P361";
+/// Operators, owners and networks: their Wikipedia articles go into
+/// operator:wikipedia, owner:wikipedia and network:wikipedia.
+pub const WIKI_CLAIMS: &[&str] = &["P137", "P127", "P16", "P361"];
 
 pub const USER_AGENT: &str = concat!(
     "BasilicalOsmWikidataMatcher/",
@@ -273,6 +277,9 @@ pub struct WdData {
     pub classes: HashMap<String, WdClass>,
     /// Labels of the entities named in claims (artists, namesakes...).
     pub entity_labels: HashMap<String, String>,
+    /// Operator/owner/network item -> "hu:Title", in the primary language.
+    #[serde(default)]
+    pub entity_wikipedia: HashMap<String, String>,
     pub endpoint: Endpoint,
 }
 
@@ -658,6 +665,38 @@ fn fetch_from(
         }
     }
 
+    // A line's network: "transport network" (P16), else "part of" (P361).
+    // Only values that are transport networks (Q924286) count: the two also
+    // name bus companies, boulevards a tram runs along, World Heritage sites.
+    report(progress, "Checking transport networks", None);
+    let nets: Vec<String> = items
+        .values()
+        .flat_map(|i| ["P16", "P361"].iter().filter_map(|p| i.claims.get(*p)).flatten().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut networks: HashSet<String> = HashSet::new();
+    for chunk in nets.chunks(400) {
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT DISTINCT ?e WHERE {{ VALUES ?e {{ {} }} ?e wdt:P31/wdt:P279* wd:Q924286 }}",
+                values(chunk)
+            ),
+        )?;
+        networks.extend(rows.iter().filter_map(|r| r.get("e").and_then(qid)));
+    }
+    for it in items.values_mut() {
+        for p in ["P16", "P361"] {
+            if let Some(v) = it.claims.get_mut(p) {
+                v.retain(|q| networks.contains(q));
+                if v.is_empty() {
+                    it.claims.remove(p);
+                }
+            }
+        }
+    }
+
     report(progress, "Fetching names of artists, architects and namesakes", None);
     let referenced: Vec<String> = items
         .values()
@@ -687,7 +726,32 @@ fn fetch_from(
         }
     }
 
-    Ok(WdData { items: items.into_values().collect(), classes, entity_labels, endpoint: ep })
+    // Articles in the primary language of operators, owners and networks.
+    let wiki_refs: Vec<String> = items
+        .values()
+        .flat_map(|i| WIKI_CLAIMS.iter().filter_map(|p| i.claims.get(*p)).flatten().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut entity_wikipedia = HashMap::new();
+    if let Some(lang) = langs.first() {
+        for chunk in wiki_refs.chunks(400) {
+            let rows = sparql.query(
+                ep,
+                &format!(
+                    "SELECT ?e ?t WHERE {{ VALUES ?e {{ {} }} ?a schema:about ?e ; schema:isPartOf <https://{lang}.wikipedia.org/> ; schema:name ?t }}",
+                    values(chunk)
+                ),
+            )?;
+            for r in rows {
+                if let (Some(e), Some(t)) = (r.get("e").and_then(qid), r.get("t")) {
+                    entity_wikipedia.insert(e, format!("{lang}:{}", t.value));
+                }
+            }
+        }
+    }
+
+    Ok(WdData { items: items.into_values().collect(), classes, entity_labels, entity_wikipedia, endpoint: ep })
 }
 
 /// A Wikidata time value as an OSM date (Key:start_date): day and month

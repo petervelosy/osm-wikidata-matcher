@@ -55,6 +55,10 @@ pub struct ProposedTag {
     /// Items whose role has ended (an end time in the past).
     #[serde(default)]
     pub ended: Vec<String>,
+    /// The Wikipedia key that goes with it (operator:wikipedia), filled from
+    /// the ticked items' articles in `Session::entity_wikipedia`.
+    #[serde(default)]
+    pub wiki_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +92,8 @@ pub struct Session {
     pub extract_timestamp: Option<String>,
     /// Labels of the Q-ids in secondary tag values.
     pub entity_labels: HashMap<String, String>,
+    #[serde(default)]
+    pub entity_wikipedia: HashMap<String, String>,
     /// Secondary tags found from OSM names and text tags.
     pub tag_suggestions: Vec<crate::secondary::TagSuggestion>,
 }
@@ -337,7 +343,12 @@ pub fn item_kind(item: &WdItem, classes: &[&WdClass], class_tags: &[String]) -> 
     }
 }
 
-pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<ProposedTag> {
+/// Public transport lines (route=bus, route_master=tram...) take network:wikidata.
+pub fn is_line(class_tags: &[String]) -> bool {
+    class_tags.iter().any(|t| t.starts_with("route=") || t.starts_with("route_master="))
+}
+
+pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind, line: bool) -> Vec<ProposedTag> {
     let company = kind == ItemKind::Company;
     let mut out = vec![ProposedTag {
         key: kind.link_key().into(),
@@ -357,8 +368,7 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<P
             key: if company { "operator:wikipedia" } else { "wikipedia" }.into(),
             alternatives: all.into_iter().filter(|a| *a != value).collect(),
             value,
-            // operator:wikipedia is rare on OSM: offered, not ticked.
-            default_on: on && !company,
+            default_on: on,
             ..Default::default()
         });
     }
@@ -398,6 +408,9 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<P
         });
     }
     for (key, props, on) in SECONDARY {
+        if *key == "network:wikidata" && !line {
+            continue;
+        }
         // The first property with values wins: "commemorates" says more
         // about a memorial than "depicts".
         let Some((prop, vals)) =
@@ -437,6 +450,12 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<P
                 n => (items[..n].join(";"), n <= 3),
             }
         };
+        let wiki_key = match *key {
+            "operator:wikidata" => Some("operator:wikipedia"),
+            "owner:wikidata" => Some("owner:wikipedia"),
+            "network:wikidata" => Some("network:wikipedia"),
+            _ => None,
+        };
         out.push(ProposedTag {
             key: key.to_string(),
             value,
@@ -445,6 +464,7 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind) -> Vec<P
             items,
             periods,
             ended,
+            wiki_key: wiki_key.map(String::from),
         });
     }
     // A statue of Hunyadi named "Hunyadi János": subject:wikidata already says
@@ -478,6 +498,9 @@ const SECONDARY: &[(&str, &[&str], bool)] = &[
     ("buried:wikidata", &["P119<"], true),
     ("operator:wikidata", &["P137"], false),
     ("owner:wikidata", &["P127"], false),
+    // Lines only: "transport network", else "part of"; only values that are
+    // transport networks are kept when fetching.
+    ("network:wikidata", &["P16", "P361"], true),
 ];
 
 pub fn build_session(
@@ -717,7 +740,7 @@ pub fn build_session(
         if item.found_by_name && cands.is_empty() {
             continue;
         }
-        let proposed = proposed_tags(item, &settings.primary_lang, kind);
+        let proposed = proposed_tags(item, &settings.primary_lang, kind, is_line(&class_tags));
         let mut target_ix: Vec<usize> = linked
             .iter()
             .filter_map(|r| by_ref.get(r).map(|&i| street_of.get(r).copied().unwrap_or(i)))
@@ -728,11 +751,17 @@ pub fn build_session(
             used.insert(i);
         }
         let targets: Vec<OsmRef> = target_ix.iter().map(|&i| features[i].osm).collect();
-        let missing = proposed
-            .iter()
-            .filter(|p| target_ix.iter().any(|&i| !features[i].tags.contains_key(&p.key)))
-            .map(|p| p.key.clone())
-            .collect();
+        let lacks = |k: &str| target_ix.iter().any(|&i| !features[i].tags.contains_key(k));
+        let mut missing: Vec<String> = proposed.iter().filter(|p| lacks(&p.key)).map(|p| p.key.clone()).collect();
+        // operator:wikipedia and the like, when every operator has an article.
+        for p in &proposed {
+            if let Some(k) = &p.wiki_key {
+                let all = !p.value.is_empty() && p.value.split(';').all(|q| wd.entity_wikipedia.contains_key(q));
+                if all && lacks(k) {
+                    missing.push(k.clone());
+                }
+            }
+        }
         items.push(MatchItem {
             proposed,
             missing,
@@ -764,6 +793,7 @@ pub fn build_session(
         feature_count,
         extract_timestamp: index.timestamp.clone(),
         entity_labels: wd.entity_labels.clone(),
+        entity_wikipedia: wd.entity_wikipedia.clone(),
         tag_suggestions: Vec::new(),
     }
 }
@@ -924,7 +954,7 @@ mod tests {
         it.claims.insert("P547".into(), vec!["Q7".into()]);
         it.claims.insert("P170".into(), vec!["Q2".into(), "Q3".into()]);
         it.claims.insert("P137".into(), vec!["Q4".into()]);
-        let tags = proposed_tags(&it, "hu", ItemKind::Thing);
+        let tags = proposed_tags(&it, "hu", ItemKind::Thing, false);
         let get = |k: &str| tags.iter().find(|t| t.key == k).map(|t| (t.value.as_str(), t.default_on));
         assert_eq!(get("artist:wikidata"), Some(("Q2;Q3", true)));
         // "commemorates" wins over "depicts".
@@ -932,7 +962,7 @@ mod tests {
         assert_eq!(get("name:etymology:wikidata"), Some(("Q9", true)));
         assert_eq!(get("operator:wikidata"), Some(("Q4", false)));
         it.claims.remove("P547");
-        let tags = proposed_tags(&it, "hu", ItemKind::Thing);
+        let tags = proposed_tags(&it, "hu", ItemKind::Thing, false);
         let etym = tags.iter().find(|t| t.key == "name:etymology:wikidata").unwrap();
         assert!(!etym.default_on, "same as subject:wikidata");
     }
@@ -965,10 +995,10 @@ mod tests {
         it.commons_category = Some("Bundesrechenzentrum".into());
         let business = class("Q4830453", "business", &[]);
         assert_eq!(item_kind(&it, &[&business], &[]), ItemKind::Company);
-        let tags = proposed_tags(&it, "de", ItemKind::Company);
+        let tags = proposed_tags(&it, "de", ItemKind::Company, false);
         let keys: Vec<&str> = tags.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, vec!["operator:wikidata", "operator:wikipedia"]);
-        assert!(!tags[1].default_on);
+        assert!(tags[1].default_on, "a local article");
         // A hotel is a business with tags of its own: it is the thing.
         let hotel = class("Q27686", "business", &["tourism=hotel"]);
         assert_eq!(item_kind(&it, &[&hotel], &["tourism=hotel".into()]), ItemKind::Organisation);
@@ -978,8 +1008,8 @@ mod tests {
         // An institution keeps wikidata but not its founding date.
         let school = class("Q3914", "organization", &["amenity=school"]);
         assert_eq!(item_kind(&it, &[&school], &["amenity=school".into()]), ItemKind::Organisation);
-        assert!(proposed_tags(&it, "de", ItemKind::Organisation).iter().all(|t| t.key != "start_date"));
-        let thing = proposed_tags(&it, "de", ItemKind::Thing);
+        assert!(proposed_tags(&it, "de", ItemKind::Organisation, false).iter().all(|t| t.key != "start_date"));
+        let thing = proposed_tags(&it, "de", ItemKind::Thing, false);
         assert_eq!(thing.iter().find(|t| t.key == "start_date").map(|t| (t.value.as_str(), t.default_on)), Some(("1997", true)));
     }
 
