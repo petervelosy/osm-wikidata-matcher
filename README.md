@@ -90,9 +90,12 @@ subclass chain.
   month only from 1583. Ticked when Wikidata has one date. Not for
   institutions (an organisation's inception is its founding, not its
   building's) nor for companies.
-- **Coarse coordinates:** an item whose points all lie on whole arc minutes
-  (GeoNames, imported by Lsjbot) can be ~1.1 km off; its radius widens and the
-  distance counts only beyond that error (Isten-hegy, Bercel: 923 m).
+- **Coarse coordinates:** an item whose points all lie on whole arc minutes,
+  or whose coordinate is referenced to GeoNames (Lsjbot's hills), can be a
+  kilometre or more off; its radius widens and the distance counts only beyond
+  that error (Isten-hegy, Bercel: 923 m; Homlajt-hegy, Nőtincs: 1,359 m). Such
+  points up to 1.5 km over the boundary are fetched too, and kept when an
+  object here has the same name and a fitting type.
 - **Likely Wikidata duplicates:** when an object nearby whose `name` equals
   the item's label already carries another item, the item is never
   suggested: Wikidata most likely has the thing twice (Várhely, Sopron: the

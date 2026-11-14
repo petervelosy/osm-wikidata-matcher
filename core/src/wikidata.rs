@@ -36,6 +36,8 @@ PREFIX p: <http://www.wikidata.org/prop/>
 PREFIX ps: <http://www.wikidata.org/prop/statement/>
 PREFIX pq: <http://www.wikidata.org/prop/qualifier/>
 PREFIX psv: <http://www.wikidata.org/prop/statement/value/>
+PREFIX pr: <http://www.wikidata.org/prop/reference/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX bd: <http://www.bigdata.com/rdf#>
 ";
 
@@ -259,6 +261,13 @@ pub struct WdItem {
     /// "C18"), preferred-rank statements only when there are any.
     #[serde(default)]
     pub inception: Vec<String>,
+    /// The coordinate is referenced to GeoNames (stated in / imported from
+    /// Q1194038): Lsjbot's hills, often a kilometre or more off.
+    #[serde(default)]
+    pub geonames_coords: bool,
+    /// Every point lies outside the area, within GeoNames' error of it.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -326,7 +335,10 @@ fn fetch_from(
     langs: &[String],
     progress: ProgressFn,
 ) -> Result<WdData> {
-    let b = area.bbox;
+    // Wider than the area: a GeoNames point may lie over the boundary from
+    // the place it stands for (Homlajt-hegy, Nőtincs, is 1.36 km east).
+    let b = area.bbox.buffered(GEONAMES_SLACK_M);
+    let outline = crate::model::Geometry::Polygon(area.outers.clone());
     report(progress, "Finding Wikidata items in the area", None);
     let body = match ep {
         Endpoint::QLever => format!(
@@ -346,10 +358,12 @@ fn fetch_from(
     for row in sparql.query(ep, &body)? {
         let (Some(q), Some(loc)) = (row.get("item").and_then(qid), row.get("loc")) else { continue };
         let Some(c) = parse_point(&loc.value) else { continue };
-        if !geom::polygon_contains(&area.outers, &area.inners, c) {
+        let inside = geom::polygon_contains(&area.outers, &area.inners, c);
+        if !inside && geom::distance_m(&outline, c) > GEONAMES_SLACK_M {
             continue;
         }
-        let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, ..Default::default() });
+        let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, outside: true, ..Default::default() });
+        it.outside &= !inside;
         if !it.coords.contains(&c) {
             it.coords.push(c);
         }
@@ -537,6 +551,20 @@ fn fetch_from(
             }
         }
 
+        // Coordinates taken from GeoNames.
+        let rows = sparql.query(
+            ep,
+            &format!(
+                "SELECT DISTINCT ?item WHERE {{ VALUES ?item {{ {v} }} ?item p:P625 ?st . ?st prov:wasDerivedFrom ?r . \
+                 VALUES ?rp {{ pr:P248 pr:P143 }} ?r ?rp wd:Q1194038 }}"
+            ),
+        )?;
+        for r in rows {
+            if let Some(it) = r.get("item").and_then(qid).and_then(|q| items.get_mut(&q)) {
+                it.geonames_coords = true;
+            }
+        }
+
         // Inception with its precision: a year on Wikidata is often a decade or a century.
         let rows = sparql.query(
             ep,
@@ -585,6 +613,9 @@ fn fetch_from(
             }
         }
     }
+
+    // Points just outside count only when they come from GeoNames.
+    items.retain(|_, it| !it.outside || it.geonames_coords);
 
     report(progress, "Fetching class information", None);
     let class_ids: Vec<String> = items
@@ -779,6 +810,10 @@ pub fn osm_date(t: &str, precision: u8) -> Option<String> {
         _ => return None,
     })
 }
+
+/// How far a point from GeoNames may be from the place: measured, Isten-hegy
+/// 923 m (rounded) and Homlajt-hegy 1,359 m (misplaced) in Nógrád.
+pub const GEONAMES_SLACK_M: f64 = 1500.0;
 
 /// Claims whose statements carry start and end times worth showing.
 pub const PERIOD_CLAIMS: &[&str] = &["P137", "P127"];

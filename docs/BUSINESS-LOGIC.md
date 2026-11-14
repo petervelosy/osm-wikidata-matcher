@@ -83,10 +83,22 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 
 ### 2.5 Coarse coordinates
 
-GeoNames' points, imported by Lsjbot into thousands of hill items, are rounded to whole arc minutes: up to half a
-minute off in each axis, about 1.1 km at 47° N. When every coordinate of an item lies on the minute grid in both
-axes (a precise point does so once in millions), `coarse_slack_m()` gives that error: the search radius becomes
-at least the error + 400 m, and distance counts only beyond it. The reason shown keeps the real distance.
+Lsjbot imported thousands of hill items from GeoNames. Their points are off in two ways:
+
+- **Rounded** to whole arc minutes: up to half a minute in each axis, about 1.1 km at 47° N (Isten-hegy, Bercel:
+  923 m). When every coordinate of an item lies on the minute grid in both axes (a precise point does so once in
+  millions), `coarse_slack_m()` gives that error.
+- **Misplaced** at arc-second precision (Homlajt-hegy, Nőtincs: 1,359 m east). Caught by the source: the P625
+  statement is referenced to GeoNames (stated in or imported from Q1194038); the error allowed is
+  `GEONAMES_SLACK_M`, 1.5 km.
+
+Either way the search radius becomes at least the error + 400 m and distance counts only beyond the error; the
+reason shown keeps the real distance and names the cause.
+
+**Over the boundary:** such a point can lie in the neighbouring settlement (Homlajt-hegy's does). Items are
+therefore fetched from the area widened by 1.5 km; a point outside the boundary is kept only when it comes from
+GeoNames, and then only with a candidate inside the area of the same name (≥ 0.9) and a fitting type. Without the
+last condition Szanda's item found Szanda's postal-code boundary from Bercel.
 
 ### 2.6 Likely Wikidata duplicates
 
@@ -237,3 +249,5 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 23 | BCA, One | concept and song as operators via aliases | no alias lookup for operators and owners | measured, Sopron/Pécs |
 | 24 | Street rows | changed key between runs | lowest id as key | measured: two runs identical |
 | 25 | Isten-hegy, Bercel | 923 m from Wikidata's GeoNames point | coarse coordinates widen the radius | `matching::coarse_coordinates` |
+| 26 | Homlajt-hegy, Nőtincs | GeoNames point 1,359 m off, at arc-second precision and over the boundary | GeoNames-referenced points: 1.5 km slack, fetched from 1.5 km around the area | measured, Nőtincs |
+| 27 | Szanda, Berceli-patak in Bercel | items from over the boundary matched a postal-code boundary and a place node | outside items need an equal name and a fitting type | measured, Bercel |

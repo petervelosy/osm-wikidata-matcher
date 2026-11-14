@@ -312,6 +312,8 @@ impl Chains {
     }
 }
 
+use crate::wikidata::GEONAMES_SLACK_M;
+
 /// How far whole-arc-minute coordinates can be from the real place (half a
 /// minute each way), or 0 when any of the item's points is finer. A precise
 /// point lands on the minute grid in both axes once in millions.
@@ -596,9 +598,11 @@ pub fn build_session(
         }
 
         let mut radius = if is_big(&class_tags) { settings.big_radius_m } else { settings.radius_m };
-        // GeoNames' points (the Lsjbot hills) are whole arc minutes: up to
-        // ~1.1 km off. Distance counts only beyond what rounding explains.
-        let slack = coarse_slack_m(&item.coords);
+        // GeoNames' points (the Lsjbot hills) are whole arc minutes, up to
+        // ~1.1 km off, or simply misplaced (Homlajt-hegy, Nőtincs: 1.36 km).
+        // Distance counts only beyond that error.
+        let rounded = coarse_slack_m(&item.coords);
+        let slack = if item.geonames_coords { rounded.max(GEONAMES_SLACK_M) } else { rounded };
         if slack > 0.0 {
             radius = radius.max(slack + 400.0);
         }
@@ -673,6 +677,11 @@ pub fn build_session(
                 if ref_hit && best_name.0 < 0.85 {
                     best_name = (0.85, f.tags.get("ref").cloned());
                 }
+                // From over the boundary: only the same name on a fitting object
+                // (Szanda's item found Szanda's postal-code boundary from Bercel).
+                if item.outside && !(best_name.0 >= 0.9 && ts >= 1.0) {
+                    continue;
+                }
                 let wiki = wikipedia_matches(f, item);
                 let d_eff = d.map(|d| (d - slack).max(0.0));
                 let plausible = match d_eff {
@@ -718,6 +727,7 @@ pub fn build_session(
                 }
                 reasons.push(match d {
                     Some(d) if d <= 0.0 => "point is inside".to_string(),
+                    Some(d) if item.geonames_coords => format!("{d:.0} m away; Wikidata's point is from GeoNames, often a kilometre off"),
                     Some(d) if slack > 0.0 => format!("{d:.0} m away; Wikidata's point is rounded to whole arc minutes"),
                     Some(d) => format!("{d:.0} m away"),
                     None if item.found_by_name => "same name; no location on Wikidata".to_string(),
@@ -784,6 +794,11 @@ pub fn build_session(
         };
         // A same-named item with nothing fitting here is just a homonym.
         if item.found_by_name && cands.is_empty() {
+            continue;
+        }
+        // A GeoNames point over the boundary with nothing here belongs to the
+        // neighbour.
+        if item.outside && cands.is_empty() && !linked.iter().any(|r| by_ref.contains_key(r)) {
             continue;
         }
         let proposed = proposed_tags(item, &settings.primary_lang, kind, is_line(&class_tags));
