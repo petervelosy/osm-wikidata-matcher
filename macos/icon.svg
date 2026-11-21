@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<!-- Interim icon from icon-layers/ (the final one comes from Icon Composer). -->
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f7d5b"/><stop offset="1" stop-color="#1d5640"/></linearGradient></defs><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/><g transform="translate(100 100) scale(0.8047)"><g opacity="0.55">
+  <!-- Back layer: a map folded in three. -->
+  <path fill="#ffffff" d="M180 640 L392 600 L392 800 L180 840 Z M406 600 L618 640 L618 840 L406 800 Z M632 640 L844 600 L844 800 L632 840 Z"/>
+</g>
+  <!-- Middle layer: the pin, its tip in the map; the hole holds the link. -->
+  <path fill="#ffffff" fill-rule="evenodd" d="M512 660 C450 570 342 480 342 330 A170 170 0 0 1 682 330 C682 480 574 570 512 660 Z M512 230 A100 100 0 1 0 512.01 230 Z"/>
+
+  <!-- Front layer: a chain link in the pin's head (the app adds links). -->
+  <g transform="rotate(-45 512 330)" fill="#ffffff" fill-rule="evenodd">
+    <path d="M444 304 H508 A26 26 0 0 1 508 356 H444 A26 26 0 0 1 444 304 Z M447 316 H505 A14 14 0 0 1 505 344 H447 A14 14 0 0 1 447 316 Z"/>
+    <path d="M516 304 H580 A26 26 0 0 1 580 356 H516 A26 26 0 0 1 516 304 Z M519 316 H577 A14 14 0 0 1 577 344 H519 A14 14 0 0 1 519 316 Z"/>
+  </g>
+</g></svg>

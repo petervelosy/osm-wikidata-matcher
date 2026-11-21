@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- On the first sandboxed launch macOS moves the unsandboxed build's decisions,
+	     settings and Wikidata cache into the app's container. -->
+	<key>Move</key>
+	<array>
+		<string>${ApplicationSupport}/com.basilical.mapenricher</string>
+		<string>${Library}/Caches/com.basilical.mapenricher</string>
+	</array>
+</dict>
+</plist>

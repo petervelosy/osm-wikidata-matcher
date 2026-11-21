@@ -1,0 +1,42 @@
+# Xcode wrapper for App Store / TestFlight builds. Xcode compiles nothing: a
+# build phase runs `tauri build` and copies the program into the app, and
+# Xcode signs, archives and uploads it. Regenerate with `xcodegen` after
+# editing this file; local builds can still use `npx tauri build`.
+name: BasilicalMapEnricher
+options:
+  bundleIdPrefix: com.basilical
+  deploymentTarget:
+    macOS: "12.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: 57NQ47JRP2
+    MARKETING_VERSION: 1.0.0
+    CURRENT_PROJECT_VERSION: 1
+targets:
+  BasilicalMapEnricher:
+    type: application
+    platform: macOS
+    sources:
+      - path: Assets.xcassets
+      - path: container-migration.plist
+        buildPhase: resources
+    preBuildScripts:
+      - name: Build with Tauri
+        script: ./build-rust.sh
+        basedOnDependencyAnalysis: false
+        # Declared so Xcode re-signs the app whenever the program changes.
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.basilical.mapenricher
+        PRODUCT_NAME: Basilical Map Enricher
+        EXECUTABLE_NAME: basilical-map-enricher
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: BasilicalMapEnricher.entitlements
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ARCHS: "arm64 x86_64"
+        ONLY_ACTIVE_ARCH: NO

@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Back layer: a map folded in three. -->
+  <path fill="#ffffff" d="M180 640 L392 600 L392 800 L180 840 Z M406 600 L618 640 L618 840 L406 800 Z M632 640 L844 600 L844 800 L632 840 Z"/>
+</svg>

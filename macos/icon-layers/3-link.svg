@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Front layer: a chain link in the pin's head (the app adds links). -->
+  <g transform="rotate(-45 512 330)" fill="#ffffff" fill-rule="evenodd">
+    <path d="M444 304 H508 A26 26 0 0 1 508 356 H444 A26 26 0 0 1 444 304 Z M447 316 H505 A14 14 0 0 1 505 344 H447 A14 14 0 0 1 447 316 Z"/>
+    <path d="M516 304 H580 A26 26 0 0 1 580 356 H516 A26 26 0 0 1 516 304 Z M519 316 H577 A14 14 0 0 1 577 344 H519 A14 14 0 0 1 519 316 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Required for TestFlight and the Mac App Store. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- QLever, Wikidata, Commons, the OSM API and JOSM remote control on localhost. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- The .pbf picked in Open and the JOSM file picked in Export. -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<!-- Reopening the last .pbf on start (src-tauri/src/bookmark.rs). -->
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+</dict>
+</plist>

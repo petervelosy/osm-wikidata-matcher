@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Middle layer: the pin, its tip in the map; the hole holds the link. -->
+  <path fill="#ffffff" fill-rule="evenodd" d="M512 660 C450 570 342 480 342 330 A170 170 0 0 1 682 330 C682 480 574 570 512 660 Z M512 230 A100 100 0 1 0 512.01 230 Z"/>
+</svg>
