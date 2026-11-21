@@ -1,5 +1,7 @@
-//! What changed on OSM since the extract was cut, kept in a status file next
-//! to the .pbf ("hungary-latest.osm.pbf" -> "hungary-latest.status.json").
+//! What changed on OSM since the extract was cut, kept in a status file: next
+//! to the .pbf for the CLI ("hungary-latest.osm.pbf" ->
+//! "hungary-latest.status.json"), in its data folder for the app, which the
+//! sandbox keeps out of the extract's folder.
 //!
 //! Sources: the extract's replication feed (Geofabrik daily diffs; every
 //! mapper's edits, a day behind) and the OSM API for the objects exported
@@ -18,6 +20,10 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusFile {
+    /// The extract these changes are relative to (`extract_id`). A newer
+    /// download under the same name ("-latest") must not take them over.
+    #[serde(default)]
+    pub extract: Option<String>,
     pub replication_url: Option<String>,
     /// Last diff applied.
     pub sequence: Option<u64>,
@@ -39,19 +45,45 @@ pub struct UpdateReport {
     pub changed_elements: usize,
 }
 
-/// "a/b/hungary-latest.osm.pbf" -> "a/b/hungary-latest.status.json"
-pub fn status_path(pbf: &Path) -> PathBuf {
+/// "hungary-latest.osm.pbf" -> "hungary-latest.status.json"
+pub fn status_name(pbf: &Path) -> String {
     let name = pbf.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let base = name.strip_suffix(".osm.pbf").or_else(|| name.strip_suffix(".pbf")).unwrap_or(&name);
-    pbf.with_file_name(format!("{base}.status.json"))
+    format!("{base}.status.json")
 }
 
-pub fn load(pbf: &Path) -> Option<StatusFile> {
-    serde_json::from_slice(&std::fs::read(status_path(pbf)).ok()?).ok()
+/// "a/b/hungary-latest.osm.pbf" -> "a/b/hungary-latest.status.json"
+pub fn status_path(pbf: &Path) -> PathBuf {
+    pbf.with_file_name(status_name(pbf))
 }
 
-fn save(pbf: &Path, st: &StatusFile) -> Result<()> {
-    let p = status_path(pbf);
+fn load(path: &Path) -> Option<StatusFile> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Which extract a file is: its position in the update feed, else its
+/// timestamp, else its size.
+pub fn extract_id(pbf: &Path) -> String {
+    if let Some((url, seq)) = pbf::header_replication(pbf) {
+        return format!("{url}#{seq}");
+    }
+    if let Some(ts) = pbf::header_timestamp(pbf) {
+        return format!("timestamp {ts}");
+    }
+    format!("size {}", std::fs::metadata(pbf).map(|m| m.len()).unwrap_or(0))
+}
+
+/// The status file at `path` if it belongs to this extract. One from an
+/// older extract with the same name, or written before extracts were
+/// recorded, would put older tags over newer data.
+pub fn load_for(pbf: &Path, path: &Path) -> Option<StatusFile> {
+    load(path).filter(|st| st.extract.as_deref() == Some(extract_id(pbf).as_str()))
+}
+
+fn save(p: &Path, st: &StatusFile) -> Result<()> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(st)?)?;
     std::fs::rename(tmp, &p).with_context(|| format!("writing {}", p.display()))?;
@@ -162,10 +194,17 @@ fn parse_osc(bytes: &[u8]) -> Result<Vec<(OsmRef, Option<Tags>)>> {
     Ok(out)
 }
 
-/// Brings the status file up to date: new replication diffs, then the OSM
-/// API for `check` (objects exported from this app).
-pub fn update(pbf_path: &Path, index: &FileIndex, check: &[OsmRef], progress: ProgressFn) -> Result<UpdateReport> {
-    let mut st = load(pbf_path).unwrap_or_default();
+/// Brings the status file `path` up to date: new replication diffs, then the
+/// OSM API for `check` (objects exported from this app).
+pub fn update(
+    pbf_path: &Path,
+    path: &Path,
+    index: &FileIndex,
+    check: &[OsmRef],
+    progress: ProgressFn,
+) -> Result<UpdateReport> {
+    let mut st = load_for(pbf_path, path).unwrap_or_default();
+    st.extract = Some(extract_id(pbf_path));
     let header = pbf::header_replication(pbf_path);
     if st.replication_url.is_none() {
         if let Some((url, seq)) = &header {
@@ -225,7 +264,7 @@ pub fn update(pbf_path: &Path, index: &FileIndex, check: &[OsmRef], progress: Pr
         }
     }
     st.checked_at = crate::now_secs();
-    save(pbf_path, &st)?;
+    save(path, &st)?;
     Ok(UpdateReport {
         diffs_applied,
         data_timestamp: st.data_timestamp.clone(),
@@ -263,6 +302,22 @@ pub fn apply_to_features(features: &mut Vec<Feature>, st: &StatusFile) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_of_another_extract() {
+        let dir = std::env::temp_dir().join(format!("bme-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pbf, path) = (dir.join("x-latest.osm.pbf"), dir.join("x-latest.status.json"));
+        std::fs::write(&pbf, b"old extract").unwrap();
+        let st = super::StatusFile { extract: Some(super::extract_id(&pbf)), ..Default::default() };
+        super::save(&path, &st).unwrap();
+        assert!(super::load_for(&pbf, &path).is_some(), "its own extract");
+        std::fs::write(&pbf, b"newer extract, same name").unwrap();
+        assert!(super::load_for(&pbf, &path).is_none(), "a newer download");
+        super::save(&path, &super::StatusFile::default()).unwrap();
+        assert!(super::load_for(&pbf, &path).is_none(), "written before extracts were recorded");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
     use std::io::Write;
 

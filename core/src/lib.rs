@@ -1,4 +1,5 @@
 pub mod commons;
+pub mod oauth;
 pub mod export;
 pub mod geom;
 pub mod matching;
@@ -97,6 +98,7 @@ pub struct AnalyzeOptions {
 pub fn analyze(
     pbf_path: &Path,
     index: &pbf::FileIndex,
+    status_file: &Path,
     cache_dir: &Path,
     opts: &AnalyzeOptions,
     progress: ProgressFn,
@@ -105,7 +107,7 @@ pub fn analyze(
     let mut features = pbf::extract_features(pbf_path, &area, progress)?;
     // Edits made on OSM since the extract (Update status from OSM).
     let mut index = index.clone();
-    if let Some(st) = status::load(pbf_path) {
+    if let Some(st) = status::load_for(pbf_path, status_file) {
         status::apply_to_index(&mut index, &st);
         status::apply_to_features(&mut features, &st);
     }

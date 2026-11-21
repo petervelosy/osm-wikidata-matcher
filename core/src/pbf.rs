@@ -121,7 +121,7 @@ pub fn header_replication(path: &Path) -> Option<(String, u64)> {
     None
 }
 
-fn header_timestamp(path: &Path) -> Option<String> {
+pub fn header_timestamp(path: &Path) -> Option<String> {
     let mut reader = BlobReader::from_path(path).ok()?;
     let blob = reader.next()?.ok()?;
     if let Ok(BlobDecode::OsmHeader(h)) = blob.decode() {

@@ -2,8 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>OSM Wikidata Matcher</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Basilical Map Enricher</title>
     <script type="module" src="/src/main.ts"></script>
   </head>
   <body>
@@ -22,8 +22,9 @@
       </label>
       <button id="analyze-btn" class="btn primary" disabled>Find matches</button>
       <div class="spacer"></div>
-      <button id="status-btn" class="btn" disabled title="Read the OSM edits made since the extract (everyone's, from the extract's update feed) and check the objects exported from here on the OSM API. Saved next to the .pbf as a .status.json file.">Update status from OSM</button>
-      <button id="export-btn" class="btn primary" disabled>Export for JOSM…</button>
+      <button id="status-btn" class="btn" disabled title="Read the OSM edits made since the extract (everyone's, from the extract's update feed) and check the objects exported from here on the OSM API.">Update status from OSM</button>
+      <button id="export-btn" class="btn primary" disabled>Save…</button>
+      <button id="about-btn" class="btn">About</button>
     </header>
 
     <main class="layout">
@@ -58,6 +59,7 @@
 
       <section class="map-wrap">
         <div id="map"></div>
+        <button id="back-btn" class="btn back-btn">‹ List</button>
         <div class="legend">
           <span><i class="dot suggested"></i>suggested</span>
           <span><i class="dot ambiguous"></i>unsure</span>
@@ -73,11 +75,11 @@
           <h2>Match Wikidata items to OpenStreetMap</h2>
           <ol>
             <li>Open a local <code>.osm.pbf</code> extract (Geofabrik or planet).</li>
-            <li>Pick a settlement by its boundary and press <b>Find matches</b>.</li>
+            <li>Pick a settlement or region by its boundary and press <b>Find matches</b>.</li>
             <li>Review each item: accept a candidate or reject it.</li>
-            <li>Export a JOSM file, check it in JOSM and upload from there.</li>
+            <li><b>Save</b>: review every change, then save a JOSM file or upload to OSM.</li>
           </ol>
-          <p class="keys">
+          <p class="keys josm-only">
             <kbd>↓</kbd><kbd>↑</kbd> next / previous · <kbd>1</kbd>–<kbd>8</kbd> pick candidate ·
             <kbd>A</kbd> accept · <kbd>X</kbd> reject · <kbd>U</kbd> undo · <kbd>J</kbd> load in JOSM
           </p>

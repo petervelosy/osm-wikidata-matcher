@@ -1,6 +1,6 @@
-//! Writes a JOSM .osm file. The element versions and tags come from the live
-//! OSM API (plain element reads, not Overpass), so uploads do not conflict
-//! with edits made after the extract was cut.
+//! Saving: the accepted decisions become a plan checked against the live
+//! OSM API (plain element reads, not Overpass), which the review shows and
+//! which is written as a JOSM .osm file or uploaded as an osmChange.
 
 use crate::model::*;
 use anyhow::{bail, Context, Result};
@@ -40,11 +40,10 @@ pub struct ExportReport {
     /// Tags not added because the element already had another value.
     pub kept: Vec<Skipped>,
     pub skipped: Vec<Skipped>,
-    pub changeset_comment: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ApiMember {
+pub(crate) struct ApiMember {
     #[serde(rename = "type")]
     t: String,
     #[serde(rename = "ref")]
@@ -53,7 +52,7 @@ struct ApiMember {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ApiElement {
+pub(crate) struct ApiElement {
     #[serde(rename = "type")]
     t: String,
     id: i64,
@@ -137,20 +136,64 @@ impl OsmApi {
     }
 }
 
-pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: ProgressFn) -> Result<ExportReport> {
-    let api = OsmApi::new()?;
-    // Several decisions may add tags to one element (its wikidata match, an
-    // operator, a namesake); they merge unless they disagree.
-    struct Want {
-        id: String,
-        item: Option<String>,
-        tags: BTreeMap<String, String>,
-    }
+/// Only links go to OSM, never Wikidata's values (dates, heights, names):
+/// Wikidata is CC0, but much of it comes from sources whose terms OSM cannot
+/// accept, so OSM does not copy data from it. Also guards decisions saved
+/// while start_date was still proposed.
+pub fn is_link_key(k: &str) -> bool {
+    matches!(k, "wikidata" | "wikipedia" | "wikimedia_commons") || k.ends_with(":wikidata") || k.ends_with(":wikipedia")
+}
+
+/// The edits merged and checked against the live OSM data: what the review
+/// shows and what both the JOSM file and an upload are made from.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Plan {
+    pub changes: Vec<Change>,
+    /// Tags not added because the element already had another value.
+    pub kept: Vec<Skipped>,
+    pub skipped: Vec<Skipped>,
+    /// Changed elements with their new tags.
+    #[serde(skip)]
+    elements: BTreeMap<OsmRef, ApiElement>,
+    /// Unchanged nodes of changed ways: JOSM needs them to show the way, the
+    /// test server to copy it.
+    #[serde(skip)]
+    way_nodes: BTreeMap<i64, ApiElement>,
+}
+
+/// One element as it is on OSM now and as it will be.
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub osm: OsmRef,
+    /// The decisions adding tags here: Q-ids, or tag suggestion ids.
+    pub sources: Vec<String>,
+    pub version: u64,
+    pub before: Tags,
+    pub after: Tags,
+}
+
+/// What the decisions want on one element.
+struct Want {
+    id: String,
+    sources: Vec<String>,
+    item: Option<String>,
+    tags: BTreeMap<String, String>,
+}
+
+/// Several decisions may add tags to one element (its wikidata match, an
+/// operator, a namesake); they merge unless they disagree. Several architects,
+/// artists or patron saints, accepted one by one, make one `*:wikidata` list.
+fn merge(edits: &[Edit]) -> (BTreeMap<OsmRef, Want>, Vec<Skipped>) {
     let mut wanted: BTreeMap<OsmRef, Want> = BTreeMap::new();
     let mut skipped = Vec::new();
     for e in edits {
         for m in &e.members {
-            let w = wanted.entry(*m).or_insert_with(|| Want { id: e.qid.clone(), item: None, tags: BTreeMap::new() });
+            let w = wanted.entry(*m).or_insert_with(|| Want {
+                id: e.qid.clone(),
+                sources: vec![],
+                item: None,
+                tags: BTreeMap::new(),
+            });
             if let (Some(a), Some(b)) = (&w.item, &e.item) {
                 if a != b {
                     skipped.push(Skipped { qid: e.qid.clone(), osm: *m, reason: format!("also chosen for {a}") });
@@ -160,8 +203,19 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
             if w.item.is_none() {
                 w.item = e.item.clone();
             }
-            for (k, v) in &e.tags {
-                match w.tags.get(k) {
+            if !w.sources.contains(&e.qid) {
+                w.sources.push(e.qid.clone());
+            }
+            for (k, v) in e.tags.iter().filter(|(k, _)| is_link_key(k)) {
+                match w.tags.get_mut(k) {
+                    Some(have) if have != v && k.ends_with(":wikidata") => {
+                        for q in v.split(';') {
+                            if !have.split(';').any(|h| h == q) {
+                                have.push(';');
+                                have.push_str(q);
+                            }
+                        }
+                    }
                     Some(have) if have != v => skipped.push(Skipped {
                         qid: e.qid.clone(),
                         osm: *m,
@@ -174,6 +228,13 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
             }
         }
     }
+    (wanted, skipped)
+}
+
+/// Merges the decisions and reads the elements' current state on OSM.
+pub fn prepare(edits: &[Edit], progress: ProgressFn) -> Result<Plan> {
+    let api = OsmApi::new()?;
+    let (wanted, skipped) = merge(edits);
 
     let mut current: HashMap<OsmRef, ApiElement> = HashMap::new();
     for t in [OsmType::Node, OsmType::Way, OsmType::Relation] {
@@ -188,71 +249,84 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
         }
     }
 
-    let mut kept = Vec::new();
-    let mut added: Vec<String> = Vec::new();
-    let mut modified: BTreeSet<OsmRef> = BTreeSet::new();
+    let mut plan = Plan { skipped, ..Default::default() };
     for (r, w) in &wanted {
-        let (qid, tags) = (&w.id, &w.tags);
-        let Some(el) = current.get_mut(r) else {
-            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: "deleted on OSM since the extract".into() });
+        let Some(el) = current.get(r) else {
+            plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: "deleted on OSM since the extract".into() });
             continue;
         };
         // Same item: only add what is missing (secondary tags on linked objects).
         if let Some(have) = el.tags.get("wikidata").filter(|h| w.item.as_ref().is_some_and(|q| q != *h)) {
-            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: format!("now has wikidata={have}") });
+            plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: format!("now has wikidata={have}") });
             continue;
         }
-        let mut changed = false;
-        for (k, v) in tags {
+        let mut after = el.tags.clone();
+        for (k, v) in &w.tags {
             match el.tags.get(k) {
                 None => {
-                    el.tags.insert(k.clone(), v.clone());
-                    added.push(k.clone());
-                    changed = true;
+                    after.insert(k.clone(), v.clone());
                 }
-                Some(have) if have != v => kept.push(Skipped {
-                    qid: qid.clone(),
+                Some(have) if have != v => plan.kept.push(Skipped {
+                    qid: w.id.clone(),
                     osm: *r,
                     reason: format!("kept existing {k}={have}"),
                 }),
                 Some(_) => {}
             }
         }
-        if changed {
-            modified.insert(*r);
-        } else {
-            skipped.push(Skipped { qid: qid.clone(), osm: *r, reason: "already has every tag".into() });
+        if after == el.tags {
+            plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: "already has every tag".into() });
+            continue;
         }
+        plan.changes.push(Change {
+            osm: *r,
+            sources: w.sources.clone(),
+            version: el.version,
+            before: el.tags.clone(),
+            after: after.clone(),
+        });
+        let mut new = el.clone();
+        new.tags = after;
+        plan.elements.insert(*r, new);
     }
 
-    // JOSM needs a way's nodes to show and validate it.
-    let mut have_nodes: BTreeSet<i64> = current.keys().filter(|r| r.t == OsmType::Node).map(|r| r.id).collect();
-    let need: Vec<i64> = modified
-        .iter()
-        .filter(|r| r.t == OsmType::Way)
-        .flat_map(|r| current[r].nodes.iter().copied())
-        .filter(|n| !have_nodes.contains(n))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+    let need: BTreeSet<i64> = plan
+        .elements
+        .values()
+        .filter(|e| e.t == "way")
+        .flat_map(|e| e.nodes.iter().copied())
+        .filter(|n| !plan.elements.contains_key(&OsmRef::node(*n)))
         .collect();
-    let mut extra_nodes = Vec::new();
-    if !need.is_empty() {
-        for el in api.fetch(OsmType::Node, &need, progress)? {
-            have_nodes.insert(el.id);
-            extra_nodes.push(el);
+    let mut fetch = Vec::new();
+    for n in need {
+        match current.get(&OsmRef::node(n)) {
+            Some(el) => {
+                plan.way_nodes.insert(n, el.clone());
+            }
+            None => fetch.push(n),
         }
     }
-
-    let mut xml = String::from("<?xml version='1.0' encoding='UTF-8'?>\n<osm version='0.6' generator='Basilical OSM Wikidata Matcher'>\n");
-    let mut written: BTreeSet<OsmRef> = BTreeSet::new();
-    let mut emit = |el: &ApiElement, action: bool, xml: &mut String| {
-        let Some(r) = el.osm() else { return };
-        if !written.insert(r) {
-            return;
+    if !fetch.is_empty() {
+        for el in api.fetch(OsmType::Node, &fetch, progress)? {
+            plan.way_nodes.insert(el.id, el);
         }
-        let act = if action { " action='modify'" } else { "" };
-        match r.t {
-            OsmType::Node => {
+    }
+    Ok(plan)
+}
+
+/// Writes the plan as a JOSM .osm file; returns the number of changed elements.
+pub fn write_josm(plan: &Plan, out: &Path) -> Result<usize> {
+    let mut xml = String::from("<?xml version='1.0' encoding='UTF-8'?>\n<osm version='0.6' generator='Basilical Map Enricher'>\n");
+    // Nodes first, then ways, then relations, as JOSM and the API expect.
+    let changed = |t: OsmType| plan.elements.iter().filter(move |(r, _)| r.t == t).map(|(_, e)| (e, true));
+    let all = changed(OsmType::Node)
+        .chain(plan.way_nodes.values().map(|e| (e, false)))
+        .chain(changed(OsmType::Way))
+        .chain(changed(OsmType::Relation));
+    for (el, modify) in all {
+        let act = if modify { " action='modify'" } else { "" };
+        match el.t.as_str() {
+            "node" => {
                 let _ = write!(
                     xml,
                     "  <node id='{}' version='{}' visible='true'{act} lat='{}' lon='{}'",
@@ -262,71 +336,197 @@ pub fn export_josm(edits: &[Edit], out: &Path, area_name: &str, progress: Progre
                     el.lon.unwrap_or(0.0)
                 );
             }
-            _ => {
-                let _ = write!(xml, "  <{} id='{}' version='{}' visible='true'{act}", r.t.name(), el.id, el.version);
+            t => {
+                let _ = write!(xml, "  <{t} id='{}' version='{}' visible='true'{act}", el.id, el.version);
             }
         }
-        let empty = el.tags.is_empty() && el.nodes.is_empty() && el.members.is_empty();
-        if empty {
-            xml.push_str(" />\n");
-            return;
-        }
-        xml.push_str(">\n");
-        for n in &el.nodes {
-            let _ = writeln!(xml, "    <nd ref='{n}' />");
-        }
-        for m in &el.members {
-            let _ = writeln!(xml, "    <member type='{}' ref='{}' role='{}' />", esc(&m.t), m.r, esc(&m.role));
-        }
-        for (k, v) in &el.tags {
-            let _ = writeln!(xml, "    <tag k='{}' v='{}' />", esc(k), esc(v));
-        }
-        let _ = writeln!(xml, "  </{}>", r.t.name());
-    };
-    // Nodes first, then ways, then relations, as JOSM and the API expect.
-    let mut ordered: Vec<(&ApiElement, bool)> = Vec::new();
-    for r in &modified {
-        if r.t == OsmType::Node {
-            ordered.push((&current[r], true));
-        }
-    }
-    for el in &extra_nodes {
-        ordered.push((el, false));
-    }
-    for r in modified.iter().filter(|r| r.t == OsmType::Way) {
-        for n in &current[r].nodes {
-            if let Some(el) = current.get(&OsmRef::node(*n)) {
-                if !modified.contains(&OsmRef::node(*n)) {
-                    ordered.push((el, false));
-                }
-            }
-        }
-    }
-    for t in [OsmType::Way, OsmType::Relation] {
-        for r in modified.iter().filter(|r| r.t == t) {
-            ordered.push((&current[r], true));
-        }
-    }
-    for (el, action) in ordered {
-        emit(el, action, &mut xml);
+        write_body(&mut xml, el, &el.nodes, &el.members, "'");
     }
     xml.push_str("</osm>\n");
     std::fs::write(out, xml).with_context(|| format!("writing {}", out.display()))?;
+    Ok(plan.elements.len())
+}
 
-    let items: BTreeSet<&String> = modified.iter().map(|r| &wanted[r].id).collect();
-    let keys: BTreeSet<&String> = added.iter().collect();
-    let changeset_comment = format!(
-        "Add {} tags to {} objects in {area_name}, matched with Wikidata and checked one by one",
-        keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "),
-        items.len()
+/// The element's children and tags, closing its tag; `q` is the attribute quote.
+fn write_body(xml: &mut String, el: &ApiElement, nodes: &[i64], members: &[ApiMember], q: &str) {
+    if el.tags.is_empty() && nodes.is_empty() && members.is_empty() {
+        xml.push_str(" />\n");
+        return;
+    }
+    xml.push_str(">\n");
+    for n in nodes {
+        let _ = writeln!(xml, "    <nd ref={q}{n}{q} />");
+    }
+    for m in members {
+        let _ = writeln!(xml, "    <member type={q}{}{q} ref={q}{}{q} role={q}{}{q} />", esc(&m.t), m.r, esc(&m.role));
+    }
+    for (k, v) in &el.tags {
+        let _ = writeln!(xml, "    <tag k={q}{}{q} v={q}{}{q} />", esc(k), esc(v));
+    }
+    let _ = writeln!(xml, "  </{}>", el.t);
+}
+
+pub const CREATED_BY: &str = concat!("Basilical Map Enricher ", env!("CARGO_PKG_VERSION"));
+
+/// The changeset as it is opened on the server.
+pub fn changeset_xml(comment: &str) -> String {
+    format!(
+        "<osm>\n  <changeset>\n    <tag k=\"created_by\" v=\"{}\" />\n    <tag k=\"comment\" v=\"{}\" />\n  </changeset>\n</osm>\n",
+        esc(CREATED_BY),
+        esc(comment)
+    )
+}
+
+/// The osmChange document uploaded into `changeset`. On the real server every
+/// changed element is a `modify` with its full new state. The test server has
+/// none of these elements, so there they are created as new copies (ways with
+/// copies of their nodes, relations without members).
+pub fn osmchange(plan: &Plan, changeset: u64, test: bool) -> String {
+    let mut xml = format!("<osmChange version=\"0.6\" generator=\"{}\">\n", esc(CREATED_BY));
+    let order = [OsmType::Node, OsmType::Way, OsmType::Relation];
+    if !test {
+        xml.push_str("<modify>\n");
+        for t in order {
+            for el in plan.elements.iter().filter(|(r, _)| r.t == t).map(|(_, e)| e) {
+                open_tag(&mut xml, el, el.id, Some(el.version), changeset);
+                write_body(&mut xml, el, &el.nodes, &el.members, "\"");
+            }
+        }
+        xml.push_str("</modify>\n</osmChange>\n");
+        return xml;
+    }
+    xml.push_str("<create>\n");
+    // Placeholder ids, negative, per element type.
+    let mut node_ids: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut next = -1;
+    let node = |id: i64| plan.elements.get(&OsmRef::node(id)).or_else(|| plan.way_nodes.get(&id));
+    let way_node_ids: Vec<i64> =
+        plan.elements.iter().filter(|(r, _)| r.t == OsmType::Way).flat_map(|(_, e)| e.nodes.iter().copied()).collect();
+    let node_list: Vec<i64> = plan
+        .elements
+        .keys()
+        .filter(|r| r.t == OsmType::Node)
+        .map(|r| r.id)
+        .chain(way_node_ids)
+        .collect();
+    for id in node_list {
+        if node_ids.contains_key(&id) {
+            continue;
+        }
+        let Some(el) = node(id) else { continue };
+        node_ids.insert(id, next);
+        open_tag(&mut xml, el, next, None, changeset);
+        write_body(&mut xml, el, &[], &[], "\"");
+        next -= 1;
+    }
+    for (i, el) in plan.elements.iter().filter(|(r, _)| r.t == OsmType::Way).map(|(_, e)| e).enumerate() {
+        let nodes: Vec<i64> = el.nodes.iter().filter_map(|n| node_ids.get(n).copied()).collect();
+        open_tag(&mut xml, el, -(i as i64) - 1, None, changeset);
+        write_body(&mut xml, el, &nodes, &[], "\"");
+    }
+    for (i, el) in plan.elements.iter().filter(|(r, _)| r.t == OsmType::Relation).map(|(_, e)| e).enumerate() {
+        open_tag(&mut xml, el, -(i as i64) - 1, None, changeset);
+        write_body(&mut xml, el, &[], &[], "\"");
+    }
+    xml.push_str("</create>\n</osmChange>\n");
+    xml
+}
+
+fn open_tag(xml: &mut String, el: &ApiElement, id: i64, version: Option<u64>, changeset: u64) {
+    let _ = write!(xml, "  <{} id=\"{id}\"", el.t);
+    if let Some(v) = version {
+        let _ = write!(xml, " version=\"{v}\"");
+    }
+    let _ = write!(xml, " changeset=\"{changeset}\"");
+    if el.t == "node" {
+        let _ = write!(xml, " lat=\"{}\" lon=\"{}\"", el.lat.unwrap_or(0.0), el.lon.unwrap_or(0.0));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadResult {
+    pub changeset: u64,
+    pub url: String,
+    pub elements: usize,
+    pub test: bool,
+}
+
+/// Starts an error message the app recognises: the review is out of date.
+pub const CONFLICT: &str = "Changed on OSM since the review";
+
+/// Opens a changeset, uploads the plan's osmChange into it and closes it.
+/// On the real server the elements' versions are read again first: if anyone
+/// edited one after the review, nothing is uploaded.
+pub fn upload(
+    plan: &Plan,
+    comment: &str,
+    server: &crate::oauth::Server,
+    token: &str,
+    progress: ProgressFn,
+) -> Result<UploadResult> {
+    if comment.trim().is_empty() {
+        bail!("The changeset comment is empty.");
+    }
+    if plan.elements.is_empty() {
+        bail!("Nothing to upload.");
+    }
+    if !server.test {
+        let api = OsmApi::new()?;
+        let mut moved = Vec::new();
+        for t in [OsmType::Node, OsmType::Way, OsmType::Relation] {
+            let ids: Vec<i64> = plan.elements.keys().filter(|r| r.t == t).map(|r| r.id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let now: HashMap<i64, u64> = api.fetch(t, &ids, progress)?.into_iter().map(|e| (e.id, e.version)).collect();
+            for id in ids {
+                let was = plan.elements[&OsmRef { t, id }].version;
+                match now.get(&id) {
+                    Some(v) if *v == was => {}
+                    Some(v) => moved.push(format!("{} v{was} → v{v}", OsmRef { t, id })),
+                    None => moved.push(format!("{} deleted", OsmRef { t, id })),
+                }
+            }
+        }
+        if !moved.is_empty() {
+            bail!("{CONFLICT}: {}", moved.join(", "));
+        }
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(crate::wikidata::USER_AGENT)
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let send = |req: reqwest::blocking::RequestBuilder, what: &str| -> Result<String> {
+        let resp = req.bearer_auth(token).header("Content-Type", "text/xml; charset=utf-8").send().with_context(|| what.to_string())?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("{what}: OSM answered {status}: {}", body.trim());
+        }
+        Ok(body)
+    };
+    report(progress, "Opening the changeset", None);
+    let id: u64 = send(client.put(format!("{}/changeset/create", server.api)).body(changeset_xml(comment.trim())), "Opening the changeset")?
+        .trim()
+        .parse()
+        .context("the changeset id")?;
+    report(progress, &format!("Uploading {} elements into changeset {id}", plan.elements.len()), None);
+    let uploaded = send(
+        client.post(format!("{}/changeset/{id}/upload", server.api)).body(osmchange(plan, id, server.test)),
+        "Uploading",
     );
-    Ok(ExportReport {
-        path: out.display().to_string(),
-        modified: modified.len(),
-        kept,
-        skipped,
-        changeset_comment,
-    })
+    report(progress, "Closing the changeset", None);
+    let closed = send(client.put(format!("{}/changeset/{id}/close", server.api)), "Closing the changeset");
+    uploaded?;
+    closed?;
+    Ok(UploadResult { changeset: id, url: format!("{}/changeset/{id}", server.web), elements: plan.elements.len(), test: server.test })
+}
+
+/// Prepares and writes a JOSM file in one go (the command line).
+pub fn export_josm(edits: &[Edit], out: &Path, progress: ProgressFn) -> Result<ExportReport> {
+    let plan = prepare(edits, progress)?;
+    let modified = write_josm(&plan, out)?;
+    Ok(ExportReport { path: out.display().to_string(), modified, kept: plan.kept, skipped: plan.skipped })
 }
 
 fn esc(s: &str) -> String {
@@ -350,8 +550,83 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn several_architects_make_one_list() {
+        let w = crate::model::OsmRef::way(1);
+        let edit = |id: &str, item: Option<&str>, k: &str, v: &str| super::Edit {
+            qid: id.into(),
+            item: item.map(String::from),
+            members: vec![w],
+            tags: [(k.to_string(), v.to_string())].into(),
+        };
+        let (wanted, skipped) = super::merge(&[
+            edit("w1|architect:wikidata|Dajka Péter", None, "architect:wikidata", "Q1"),
+            edit("w1|architect:wikidata|Puhl Antal", None, "architect:wikidata", "Q2"),
+            edit("Q9", Some("Q9"), "architect:wikidata", "Q2;Q3"),
+            edit("Q9", Some("Q9"), "wikidata", "Q9"),
+            edit("Q8", None, "wikidata", "Q8"),
+        ]);
+        assert_eq!(wanted[&w].tags["architect:wikidata"], "Q1;Q2;Q3");
+        // One element is one thing: a second wikidata value still conflicts.
+        assert_eq!(wanted[&w].tags["wikidata"], "Q9");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+    }
+
+    #[test]
     fn escapes() {
         assert_eq!(super::esc("a'b&<c>\"\n"), "a&apos;b&amp;&lt;c&gt;&quot;&#10;");
+    }
+    fn el(t: &str, id: i64, version: u64, tags: &[(&str, &str)], nodes: &[i64]) -> super::ApiElement {
+        super::ApiElement {
+            t: t.into(),
+            id,
+            version,
+            visible: true,
+            lat: (t == "node").then_some(47.5),
+            lon: (t == "node").then_some(19.0),
+            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            nodes: nodes.to_vec(),
+            members: vec![],
+        }
+    }
+
+    fn plan() -> super::Plan {
+        use crate::model::OsmRef;
+        let mut p = super::Plan::default();
+        p.elements.insert(OsmRef::way(7), el("way", 7, 3, &[("building", "church"), ("wikidata", "Q1")], &[1, 2, 1]));
+        p.elements.insert(OsmRef::node(2), el("node", 2, 5, &[("wikidata", "Q2")], &[]));
+        p.way_nodes.insert(1, el("node", 1, 1, &[], &[]));
+        p
+    }
+
+    #[test]
+    fn osmchange_modifies_with_versions() {
+        let x = super::osmchange(&plan(), 99, false);
+        assert!(x.contains("<modify>"), "{x}");
+        assert!(x.contains(r#"<node id="2" version="5" changeset="99" lat="47.5" lon="19""#), "{x}");
+        assert!(x.contains(r#"<way id="7" version="3" changeset="99">"#), "{x}");
+        assert!(x.contains(r#"<tag k="wikidata" v="Q1" />"#), "{x}");
+        // Unchanged way nodes are not sent.
+        assert!(!x.contains(r#"id="1""#), "{x}");
+        assert!(x.find("<node").unwrap() < x.find("<way").unwrap());
+    }
+
+    #[test]
+    fn test_server_gets_copies() {
+        let x = super::osmchange(&plan(), 5, true);
+        assert!(!x[x.find("<create>").unwrap()..].contains("version="), "{x}");
+        // Node 2 (changed) is -1, node 1 (way only) is -2; the closed way keeps its shape.
+        assert!(x.contains(r#"<node id="-1" changeset="5""#) && x.contains(r#"<node id="-2" changeset="5""#), "{x}");
+        assert!(x.contains("<nd ref=\"-2\" />\n    <nd ref=\"-1\" />\n    <nd ref=\"-2\" />"), "{x}");
+    }
+
+    #[test]
+    fn only_links_are_exported() {
+        for k in ["wikidata", "wikipedia", "wikimedia_commons", "operator:wikidata", "operator:wikipedia", "name:etymology:wikidata"] {
+            assert!(super::is_link_key(k), "{k}");
+        }
+        for k in ["start_date", "height", "name", "heritage"] {
+            assert!(!super::is_link_key(k), "{k}");
+        }
     }
 }
 

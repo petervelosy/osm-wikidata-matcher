@@ -1,11 +1,11 @@
-# OSM Wikidata Matcher
+# Basilical Map Enricher
 
 Matches Wikidata items to OSM objects from a local `.pbf` and exports JOSM files. It produces OSM data for the
 Basilical Heritage app (`../basilical_explorer`), a separate project: do not change or build that app from here.
 
 - Rules, reasons, Peter's decisions and the anomaly catalogue: `docs/BUSINESS-LOGIC.md`. Every rule change and
   anomaly gets its section update and catalogue row in the same commit. Usage: `README.md`.
-- Layout: `core` (matcher-core), `cli` (`owm`), `src-tauri`; UI in `src/main.ts`, `src/types.ts`, `src/styles.css`.
+- Layout: `core` (matcher-core), `cli` (`bme`), `src-tauri`; UI in `src/main.ts`, `src/types.ts`, `src/styles.css`.
 
 ## Building and checking
 
@@ -19,11 +19,39 @@ npx tsc --noEmit
 npx tauri build --bundles app
 ```
 
+App Store / TestFlight build (sandboxed, signed by Xcode for team 57NQ47JRP2; edit `macos/project.yml`, then
+run `xcodegen` in `macos/`):
+
+```sh
+cd macos && xcodebuild -project BasilicalMapEnricher.xcodeproj -scheme BasilicalMapEnricher -configuration Release \
+  -derivedDataPath ../target/xcode -allowProvisioningUpdates build
+```
+
+After each Xcode build check the signature: `codesign -dvv "target/xcode/Build/Products/Release/OSM Wikidata
+Matcher.app"` must show `Authority=Apple Development` and `TeamIdentifier=57NQ47JRP2`; `adhoc` means Xcode skipped
+signing and the app runs without its sandbox (the build step declares its output to prevent this).
+
+iPhone and iPad: `src-tauri/gen/apple/` (edit `project.yml`, then `xcodegen` there). Its build phase is our own
+`build-rust.sh`, not Tauri's (that one needs `tauri ios build` running beside Xcode). Check a change in the
+simulator with a release build, which embeds the web UI:
+
+```sh
+cd src-tauri/gen/apple && xcodebuild -project basilical-map-enricher.xcodeproj -scheme basilical-map-enricher_iOS \
+  -configuration release -sdk iphonesimulator -derivedDataPath ../../../target/ios-sim build
+```
+
+Install with `xcrun simctl install`, launch with `SIMCTL_CHILD_BME_AUTORUN=1|nocoords|review|tags|about xcrun simctl launch`
+(a `settings.json` with `last_pbf` in the app's data container opens the extract). Leave the simulators the Heritage
+sessions have booted alone. iOS icons must have no alpha channel: `tauri icon` adds one, flatten them after it.
+
+Sandbox denials while the installed app runs:
+`/usr/bin/log stream --style compact --predicate 'eventMessage CONTAINS "basilical-map-enricher" AND eventMessage CONTAINS[c] "deny"'`
+
 Check changes on real data with the CLI, which runs the same core as the app:
 
 ```sh
 P=../basilical_osm_wikidata_matcher_data/hungary-latest.osm.pbf
-./target/release/owm match $P r1491393 --json out.json   # also: --tags, export, features, streets, commons
+./target/release/bme match $P r1491393 --json out.json   # also: --tags, export, features, streets, commons
 ```
 
 Test areas: Sopron r1491393, Pécs r575380, Veszprém r1078442, Budapest VI r1606101, VIII r1606100, XI r221998,
@@ -31,3 +59,6 @@ Salgótarján r1372090, Hegyeshalom r1492745, Bercel r1370504, Nőtincs r1373916
 
 Services: QLever is slow on UNION queries; Commons answers bursts with 429, so it is asked only when the user opens
 an item.
+
+Uploads: `core/src/oauth.rs` has the OAuth 2 client ids for openstreetmap.org and the test server
+(master.apis.dev.openstreetmap.org); try upload changes on the test server first.

@@ -33,5 +33,5 @@ jobs:
       - run: npx tauri build --bundles ${{ matrix.bundles }}
       - uses: actions/upload-artifact@v4
         with:
-          name: osm-wikidata-matcher-${{ runner.os }}
+          name: basilical-map-enricher-${{ runner.os }}
           path: target/release/bundle/

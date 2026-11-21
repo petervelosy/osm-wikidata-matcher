@@ -1,11 +1,11 @@
 //! Command-line front end over the same core the app uses.
 //!
-//!   owm boundaries <file.pbf> [name filter]
-//!   owm status <file.pbf>
-//!   owm features <file.pbf> <relation id> key=value
-//!   owm commons <file name>
-//!   owm match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
-//!   owm export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
+//!   bme boundaries <file.pbf> [name filter]
+//!   bme status <file.pbf>
+//!   bme features <file.pbf> <relation id> key=value
+//!   bme commons <file name>
+//!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
+//!   bme export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
 
 use anyhow::{bail, Context, Result};
 use matcher_core::matching::ItemStatus;
@@ -16,7 +16,7 @@ use std::time::Instant;
 
 fn cache_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Library/Caches/com.basilical.osmwikidatamatcher")
+    PathBuf::from(home).join("Library/Caches/com.basilical.mapenricher")
 }
 
 fn progress(p: Progress) {
@@ -62,10 +62,10 @@ fn main() -> Result<()> {
             );
         }
         "status" => {
-            // owm status <pbf> : fetch OSM changes since the extract into <name>.status.json
+            // bme status <pbf> : fetch OSM changes since the extract into <name>.status.json
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
-            let r = matcher_core::status::update(pbf, &ix, &[], &progress)?;
+            let r = matcher_core::status::update(pbf, &matcher_core::status::status_path(pbf), &ix, &[], &progress)?;
             eprintln!(
                 "{} diffs applied, data up to {}, {} changed elements tracked in {}",
                 r.diffs_applied,
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
             );
         }
         "streets" => {
-            // owm streets <pbf> <relation> : street relations and how their ways are tagged
+            // bme streets <pbf> <relation> : street relations and how their ways are tagged
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
             let area = matcher_core::pbf::load_area(pbf, rel, &progress)?;
@@ -93,7 +93,7 @@ fn main() -> Result<()> {
             }
         }
         "commons" => {
-            // owm commons <file name> : the image's visible Commons categories
+            // bme commons <file name> : the image's visible Commons categories
             let file = args.get(1).context("missing file name")?;
             let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
             for c in matcher_core::commons::image_categories(&sparql, file)? {
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             }
         }
         "features" => {
-            // owm features <pbf> <relation> key=value : objects in the area with that tag
+            // bme features <pbf> <relation> key=value : objects in the area with that tag
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
             let (k, v) = args.get(3).context("missing key=value")?.split_once('=').context("expected key=value")?;
@@ -120,7 +120,7 @@ fn main() -> Result<()> {
             let opts = matcher_core::AnalyzeOptions { relation_id: rel, primary_lang: flag(&args, "--lang"),
                 by_name: args.iter().any(|a| a == "--by-name"),
             };
-            let s = matcher_core::analyze(pbf, &ix, &cache_dir(), &opts, &progress)?;
+            let s = matcher_core::analyze(pbf, &ix, &matcher_core::status::status_path(pbf), &cache_dir(), &opts, &progress)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for it in &s.items {
                 *counts.entry(format!("{:?}", it.status)).or_default() += 1;
@@ -228,7 +228,7 @@ fn main() -> Result<()> {
                 if edits.is_empty() {
                     bail!("no suggestion reaches score {min}");
                 }
-                let r = matcher_core::export::export_josm(&edits, &out, &s.area.name, &progress)?;
+                let r = matcher_core::export::export_josm(&edits, &out, &progress)?;
                 eprintln!("wrote {} modified elements to {}", r.modified, r.path);
                 for k in &r.kept {
                     eprintln!("  kept: {} {} {}", k.qid, k.osm, k.reason);
@@ -236,10 +236,9 @@ fn main() -> Result<()> {
                 for k in &r.skipped {
                     eprintln!("  skipped: {} {} {}", k.qid, k.osm, k.reason);
                 }
-                eprintln!("changeset comment: {}", r.changeset_comment);
             }
         }
-        _ => bail!("usage: owm boundaries <pbf> [filter] | owm match <pbf> <relation> | owm export <pbf> <relation> <out.osm>"),
+        _ => bail!("usage: bme boundaries <pbf> [filter] | bme match <pbf> <relation> | bme export <pbf> <relation> <out.osm>"),
     }
     Ok(())
 }

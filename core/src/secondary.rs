@@ -193,10 +193,18 @@ pub fn name_lookups(name: &str, street: bool) -> Vec<(String, Source)> {
         }
         return out;
     }
+    // "arkangyal-templom", "Szent Ányos-templom": a lowercase suffix is the next word.
+    let split: Vec<&str> = words
+        .iter()
+        .flat_map(|w| match w.split_once('-') {
+            Some((a, b)) if b.chars().next().is_some_and(|c| c.is_lowercase()) => vec![a, b],
+            _ => vec![*w],
+        })
+        .collect();
     // Any other name: runs of 2-3 capitalised words may be a person.
     let caps = |w: &str| w.chars().next().is_some_and(|c| c.is_uppercase()) && w.chars().all(|c| c.is_alphabetic());
     for k in [2, 3] {
-        for win in words.windows(k) {
+        for win in split.windows(k) {
             if win.iter().all(|w| caps(w)) {
                 out.push((win.join(" "), Source::Name));
             }
@@ -205,14 +213,6 @@ pub fn name_lookups(name: &str, street: bool) -> Vec<(String, Source)> {
     // A name followed by a lowercase title: "Szent András apostol templom"
     // holds "András apostol", Wikidata's label, as "Sankt Michael Erzengel"
     // would. Such runs only ever count for a person or a saint (score()).
-    let split: Vec<&str> = words
-        .iter()
-        .flat_map(|w| match w.split_once('-') {
-            // "arkangyal-templom": a lowercase suffix is the next word.
-            Some((a, b)) if b.chars().next().is_some_and(|c| c.is_lowercase()) => vec![a, b],
-            _ => vec![*w],
-        })
-        .collect();
     let lower = |w: &str| w.chars().next().is_some_and(|c| c.is_lowercase()) && w.chars().all(|c| c.is_alphabetic());
     for k in [2, 3, 4] {
         for win in split.windows(k) {
@@ -917,6 +917,9 @@ mod tests {
         assert!(l.contains(&("Szent András apostol".into(), Source::Name)));
         assert!(name_lookups("Szent Mihály arkangyal-templom", false).contains(&("Mihály arkangyal".into(), Source::Name)));
         assert!(name_lookups("Sankt Michael Erzengel Kirche", false).contains(&("Michael Erzengel".into(), Source::Name)));
+        // Two patrons: each is looked up (Balatonfüred r20589014).
+        let l = name_lookups("Szűz Mária és Szent Ányos-templom", false);
+        assert!(l.contains(&("Szűz Mária".into(), Source::Name)) && l.contains(&("Szent Ányos".into(), Source::Name)), "{l:?}");
         assert!(names_a_street("Széchenyi téri kút"));
         assert!(!names_a_street("Kodály Zoltán Gimnázium"));
     }

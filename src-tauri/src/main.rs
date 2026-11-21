@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    basilical_osm_wikidata_matcher_lib::run()
+    basilical_map_enricher_lib::run()
 }

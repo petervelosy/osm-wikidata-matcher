@@ -19,7 +19,7 @@ const CLAIM_PROPS: &str =
 pub const WIKI_CLAIMS: &[&str] = &["P137", "P127", "P16", "P361"];
 
 pub const USER_AGENT: &str = concat!(
-    "BasilicalOsmWikidataMatcher/",
+    "BasilicalMapEnricher/",
     env!("CARGO_PKG_VERSION"),
     " (desktop tool matching OSM objects to Wikidata items)"
 );
@@ -312,10 +312,6 @@ pub struct WdItem {
     /// and end time qualifiers: "P137 Q55426046" -> (Some(2019), None).
     #[serde(default)]
     pub claim_periods: BTreeMap<String, (Option<i32>, Option<i32>)>,
-    /// Inception (P571) as OSM start_date values ("1876-08-20", "1850s",
-    /// "C18"), preferred-rank statements only when there are any.
-    #[serde(default)]
-    pub inception: Vec<String>,
     /// The coordinate is referenced to GeoNames (stated in / imported from
     /// Q1194038): Lsjbot's hills, often a kilometre or more off.
     #[serde(default)]
@@ -335,9 +331,20 @@ pub struct WdClass {
     pub excluded: Vec<String>,
 }
 
+/// A place that puts coordinate-less items in the area (their `located_via`):
+/// what contains it in turn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Container {
+    /// Located in the administrative territorial entity (P131).
+    pub parents: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WdData {
     pub items: Vec<WdItem>,
+    /// `located_via` places and their P131 ancestors up to the area.
+    #[serde(default)]
+    pub containers: HashMap<String, Container>,
     pub classes: HashMap<String, WdClass>,
     /// Labels of the entities named in claims (artists, namesakes...).
     pub entity_labels: HashMap<String, String>,
@@ -450,6 +457,36 @@ fn fetch_from(
             let (Some(q), Some(x)) = (row.get("item").and_then(qid), row.get("x").and_then(qid)) else { continue };
             items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, located_via: Some(x), ..Default::default() });
         }
+    }
+    // Where those places are, so that their items' candidates stay inside them.
+    let area_q = area.tags.get("wikidata").cloned();
+    let mut containers: HashMap<String, Container> = HashMap::new();
+    let mut todo: Vec<String> =
+        items.values().filter_map(|i| i.located_via.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    for _ in 0..5 {
+        todo.retain(|q| !containers.contains_key(q) && Some(q) != area_q.as_ref());
+        if todo.is_empty() {
+            break;
+        }
+        for chunk in todo.chunks(400) {
+            let body = format!(
+                "SELECT ?x ?p WHERE {{ VALUES ?x {{ {} }} OPTIONAL {{ ?x wdt:P131 ?p }} }}",
+                values(chunk)
+            );
+            for q in chunk {
+                containers.entry(q.clone()).or_default();
+            }
+            for row in sparql.query(ep, &body)? {
+                let Some(x) = row.get("x").and_then(qid) else { continue };
+                let c = containers.entry(x).or_default();
+                if let Some(p) = row.get("p").and_then(qid) {
+                    if !c.parents.contains(&p) {
+                        c.parents.push(p);
+                    }
+                }
+            }
+        }
+        todo = todo.iter().flat_map(|q| containers[q].parents.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     }
     // Items with no location claims at all, whose label equals an OSM name
     // here. Most are homonyms (people, brands); class checks weed them out.
@@ -623,32 +660,6 @@ fn fetch_from(
         for r in rows {
             if let Some(it) = r.get("item").and_then(qid).and_then(|q| items.get_mut(&q)) {
                 it.geonames_coords = true;
-            }
-        }
-
-        // Inception with its precision: a year on Wikidata is often a decade or a century.
-        let rows = sparql.query(
-            ep,
-            &format!(
-                "SELECT ?item ?t ?p ?r WHERE {{ VALUES ?item {{ {v} }} ?item p:P571 ?st . ?st psv:P571 ?val ; wikibase:rank ?r . \
-                 ?val wikibase:timeValue ?t ; wikibase:timePrecision ?p }}"
-            ),
-        )?;
-        let mut dates: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
-        for r in rows {
-            let (Some(q), Some(t), Some(p)) = (r.get("item").and_then(qid), r.get("t"), r.get("p")) else { continue };
-            let rank = r.get("r").map(|x| x.value.rsplit('#').next().unwrap_or("").to_string()).unwrap_or_default();
-            let Some(d) = p.value.parse().ok().and_then(|p| osm_date(&t.value, p)) else { continue };
-            let e = dates.entry(q).or_default();
-            match rank.as_str() {
-                "PreferredRank" => push_unique(&mut e.0, &d),
-                "NormalRank" => push_unique(&mut e.1, &d),
-                _ => {}
-            }
-        }
-        for (q, (preferred, normal)) in dates {
-            if let Some(it) = items.get_mut(&q) {
-                it.inception = if preferred.is_empty() { normal } else { preferred };
             }
         }
 
@@ -843,33 +854,7 @@ fn fetch_from(
         }
     }
 
-    Ok(WdData { items: items.into_values().collect(), classes, entity_labels, entity_wikipedia, endpoint: ep })
-}
-
-/// A Wikidata time value as an OSM date (Key:start_date): day and month
-/// only from 1583 on (Gregorian), "1850s" for a decade, "C18" for a century.
-/// Dates before the common era are left out.
-pub fn osm_date(t: &str, precision: u8) -> Option<String> {
-    if t.starts_with('-') {
-        return None;
-    }
-    let t = t.trim_start_matches('+');
-    let mut parts = t.split(['-', 'T']);
-    let y: i32 = parts.next()?.parse().ok()?;
-    let m = parts.next().unwrap_or("01");
-    let d = parts.next().unwrap_or("01");
-    if y <= 0 {
-        return None;
-    }
-    Some(match precision {
-        11 if y >= 1583 => format!("{y:04}-{m}-{d}"),
-        10 if y >= 1583 => format!("{y:04}-{m}"),
-        9..=11 => format!("{y}"),
-        8 => format!("{}s", y / 10 * 10),
-        // Wikidata counts 1700 in the 17th century, 1701 in the 18th.
-        7 => format!("C{}", (y + 99) / 100),
-        _ => return None,
-    })
+    Ok(WdData { items: items.into_values().collect(), containers, classes, entity_labels, entity_wikipedia, endpoint: ep })
 }
 
 /// How far a point from GeoNames may be from the place: measured, Isten-hegy

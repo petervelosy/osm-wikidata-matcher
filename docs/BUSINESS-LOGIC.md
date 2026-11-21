@@ -14,17 +14,27 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 
 | Decision | Why |
 |---|---|
+| Named Basilical Map Enricher, bundle `com.basilical.mapenricher` (from 19 November; before: OSM Wikidata Matcher) | OpenStreetMap and Wikidata are trademarks of the OSM Foundation and the Wikimedia Foundation; a product name must not suggest it is theirs |
+| Without a local article, `wikipedia` is still offered in the most read language first; English is ticked, other languages not | an English, German, French or Italian article helps many readers, and a foreign one nudges mappers to translate it |
+| iPhone and iPad from the same code, with the Mac app's bundle ID (from 19 November) | one App Store Connect record for Mac, iPhone and iPad |
+| On iPhone and iPad the extract is picked from Files; the JOSM file goes to the Share sheet | JOSM does not run there: most mappers AirDrop the file to a Mac or keep it in iCloud Drive; no file juggling inside the app |
+| The iPhone layout is reworked now, not after the iPad | both ship to TestFlight together |
+| About box with the version and the Basilical e.U. imprint (as in the Heritage app), and a note that the app is not affiliated with the OSM or Wikimedia foundations | the company is named wherever the app is |
 | Local `.pbf` extract instead of Overpass | Overpass is unresponsive to large queries, even for one town |
 | Tauri (Rust core, web UI) | a Mac app now, Linux and Windows later from the same code |
 | QLever first, WDQS as fallback | QLever answers bulk queries WDQS times out on |
-| Export a JOSM `.osm` file, never edit OSM directly | every change is checked in JOSM and uploaded by hand |
+| Every change is reviewed in the app (all tags before and after, and the upload XML), then saved for JOSM or uploaded directly (from 15 November; before: JOSM only) | Peter wants to see everything that is saved; a direct upload also works where JOSM does not, such as on an iPad |
+| The changeset comment starts empty and must be written | each upload is described by the mapper |
+| A test-server switch (master.apis.dev) | the upload is tried where nothing is real; that server has its own database, so it gets copies |
 | Match *everything that can be localized* | bus lines, quarters, companies, not only items with coordinates |
 | One decision per OSM object for tags from names | the same text can mean different people ("not every Schmiedgasse honours Stephan Schmied") |
 | Street relations carry the street's tags, never their ways | the Hungarian community maps streets as `type=street` relations (Andrássy út, r18747738) |
-| Status of the extract kept in `<name>.status.json` next to it | edits made since the extract was cut show up as linked |
+| Status of the extract kept in `<name>.status.json` (app: data folder; CLI: next to the extract) | edits made since the extract was cut show up as linked |
 | Classless items are matched like any other | many Wikidata items have no P31; holding them all back cost good matches |
 | Patron saints go to `name:etymology:wikidata` | `patron_saint:wikidata` is rare (152 uses); the Heritage app reads saints through Wikidata P825 and `name:etymology:wikidata` |
 | Language independence | rules must not list words of one language where Wikidata's data can decide |
+| Only links are written to OSM, never Wikidata's values (`start_date` was dropped) | Wikidata is CC0, but much of it comes from sources whose terms OSM cannot accept, so OSM does not copy data from it |
+| TestFlight and the Mac App Store through an Xcode project wrapping the Tauri build (`macos/`) | Xcode's automatic signing and Organizer upload, as for the Heritage app; the store requires the App Sandbox |
 | The image's Commons categories are offered, the mapper picks | checking whose a category is cost 4–5 rate-limited requests per analysis and was still wrong one time in four; a person sees it at a glance |
 
 ## 2. Wikidata items to OSM objects
@@ -34,7 +44,12 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 - **With coordinates:** items whose P625 lies in the area's bounding box.
 - **Without coordinates:** items tied to the settlement or to anything in it through P131 (located in), P276
   (location), P361 (part of), P669 (street), P159 (headquarters). This is how bus lines, quarters and companies
-  come in.
+  come in. Their candidates must lie inside the place that puts them here (`located_via`): inside its OSM outline;
+  within 300 m of it when it is mapped as a street or a building. Any other place (only a `place` point, a point on
+  Wikidata, nothing at all) hands over to its own P131: a point says nothing of how far a place reaches, and villages
+  and neighbourhoods can be large (Peter rejected radii by place type as too strict). Where nothing of known extent
+  contains it (a county's point, a boundary the extract cuts, a mountain range's line) or the place is the analysed
+  area itself, anywhere in the area. Any point of an object counts: bus routes and streams run through villages.
 - **By name only (optional, slow):** items with no location claim whose label equals an OSM name in the area.
   Measured in Sopron and Pécs it yields mostly homonyms (films, companies' branches), so it is off by default and
   never auto-suggested.
@@ -68,8 +83,7 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
   restaurants and shops are businesses too but have tags of their own, so they stay things; a listed building of
   a company is the building.
 - **Organisation:** under organization (Q43229): schools, museums, universities. `wikidata` on their amenity is
-  right, but their inception is their founding, not the building's, so no `start_date` comes from it (University
-  of Salzburg: 1622 on a 2006 building).
+  right.
 - **Thing:** everything else.
 
 ### 2.4 Candidates and scoring
@@ -143,9 +157,8 @@ a school's tags went to the street. Measured in Budapest: 601 street relations, 
 | Key | From | Ticked |
 |---|---|---|
 | `wikidata` | the item (`operator:wikidata` for a company) | always |
-| `wikipedia` | the sitelink in the area's language, other languages as alternatives (OSM wiki: local language) | when the local article exists |
+| `wikipedia` | the sitelink in the area's language (OSM wiki: local language); without one, the most read Wikipedias first (en, de, fr, es, it, ru, ja, zh, pt, pl, nl), then the rest alphabetically; the other languages as alternatives | when the local article exists, or else an English one |
 | `wikimedia_commons` | Commons category (P373), else image (P18): the wiki prefers the object's category. Without P373, opening the item asks Commons for the image's visible categories (one cached request, `commons.rs`) and adds them as choices; the file stays the default | yes |
-| `start_date` | inception (P571) with its precision, not for organisations or companies | when Wikidata has one date |
 | `name:etymology:wikidata` | named after (P138) | yes, unless equal to `subject:wikidata` |
 | `artist:wikidata` | creator (P170) | yes |
 | `architect:wikidata` | architect (P84) | yes |
@@ -162,8 +175,8 @@ a school's tags went to the street. Measured in Budapest: 601 street relations, 
   (2015–2018) and V-Busz (2019–): only V-Busz starts ticked.
 - **Networks:** only values that are transport networks (P31/P279* Q924286). Both P16 and P361 also name bus
   companies, boulevards a tram runs along (Nagykörút) and World Heritage sites.
-- **`start_date` values** follow Key:start_date: day `1876-08-20`, month `1848-07`, year `1905`, decade `1850s`,
-  century `C18` (Wikidata counts 1700 in the 17th century). Day and month only from 1583 (Gregorian); BCE left out.
+- **Links only:** every key above is a link (an item, an article, a Commons file or category). Wikidata's values,
+  such as dates, heights or names, are never proposed, and the export drops any other key (`export::is_link_key`).
 - **Never overwritten:** an existing OSM value is kept and shown; the export adds only what is missing.
 - **Linked items lacking tags** appear under *Add tags*; the tags go to their `targets`.
 
@@ -188,6 +201,10 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
   street relation but not in it belong to that street: they get nothing new (a stray Váci út way was offered the
   surname "Váci"; the relation names the town Vác).
 - **Partly tagged streets:** when some ways have `name:etymology:wikidata`, the rest are offered the same value.
+- **Several names, one key:** each name on an object is its own row (`architect=A;B`, "Szent Péter és Szent Pál
+  Székesegyház"). A row lists the object's other open rows for the same key, ticked when confident, each with its
+  own candidate; accepting the row accepts the ticked ones too, each as its own decision. Not every sibling is
+  right ("Pécsi József" beside "József Nádor"), so they can be unticked.
 - **Stable keys:** a street is keyed by its lowest OSM id; the extract is read in parallel and decisions are keyed
   by `primary|key|text`.
 - **Names borrowed from a street are skipped:** bus stops, routes, highways, objects named like their
@@ -217,16 +234,33 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
   extract's sequence and keeps the objects whose `wikidata`, `wikipedia`, `wikimedia_commons` or `*:wikidata` tags
   changed, were removed, or that were deleted.
 - The feed is a day behind, so the objects exported from the app are also checked on the OSM API.
-- Saved as `<name>.status.json` next to the extract and applied to every analysis of it.
+- Saved as `<name>.status.json` and applied to every analysis of it: the app keeps it in its data folder
+  (`status/`), because the sandbox lets it read the picked extract but not write next to it; the CLI keeps it next
+  to the extract. The app copies a file found next to the extract when it has none.
+- The file records its extract (`status::extract_id`: feed URL and sequence from the header, else the header's
+  timestamp, else the file size). Only that extract applies it; any other, such as a newer `-latest` download, or
+  a file written before this was recorded, is ignored and replaced on the next update, which starts at the new
+  extract's own sequence. Applied to a newer extract, the old changes would put older tags over newer data.
 
-## 6. Export
+## 6. Saving
 
-- JOSM `.osm` with `action='modify'`, versions and tags refreshed from the OSM API at export time.
+- The review comes first: versions and tags are read from the OSM API, and every changed element is shown with
+  all its tags before and after, plus the changeset and osmChange XML as uploaded (`export::prepare`).
+- **JOSM:** `.osm` with `action='modify'`, plus the nodes of changed ways (`export::write_josm`).
+- **Upload:** OAuth 2 with PKCE, a public client with the out-of-band redirect: OSM shows the code and the mapper
+  pastes it, so there is no URL scheme or local port, on the Mac as on an iPad (`oauth.rs`). The token is kept in the
+  Keychain. The changeset has `created_by` and the mapper's `comment`, nothing else. One changeset per upload:
+  open, upload the osmChange (each element `modify`d with its full new state), close.
+- **Conflicts:** just before the upload the versions are read again. If any element changed, nothing is uploaded
+  and the review reopens with the current state.
+- **Test server:** its database is separate, so the changes are uploaded as new copies (ways with copies of their
+  nodes, relations without members), and the decisions stay pending.
 - Several decisions on one element are merged; an existing value is never overwritten and the report lists what
-  was kept.
+  was kept. `*:wikidata` values from several decisions join into one list (`architect:wikidata=Q1;Q2`): several
+  architects, artists, subjects or patron saints. `wikidata`, `wikipedia` and `wikimedia_commons` still conflict
+  (`export::merge`).
 - An element whose `wikidata` is another item is skipped for an item's tags, except for companies, whose
   `operator:wikidata` may go on a building with an item of its own.
-- The changeset comment lists the keys added.
 
 ## 7. Other rules
 
@@ -260,7 +294,7 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 14 | Kölcsey Ferenc Gimnázium | tags sent to the street relation it is a house of | street ways by role | measured, Budapest VI |
 | 15 | Váci út stray way | surname "Váci" offered beside the relation | same-named ways near a relation get nothing new | `secondary::street_relation_is_tagged_not_its_ways` |
 | 16 | Bundesrechenzentrum (Heritage #15) | company item in `wikidata` | companies link as operators | `matching::companies_are_operators` |
-| 17 | University of Salzburg | founding date as building date | no `start_date` for organisations | `matching::companies_are_operators` |
+| 17 | University of Salzburg | founding date as building date | no `start_date` for organisations (superseded by #34: no `start_date` at all) | `matching::companies_are_operators` |
 | 18 | Nagykörút, Budapest WHS | given as tram/metro networks via P361 | networks must be transport networks | measured, Budapest VI |
 | 19 | Várhely, Sopron | matched to the earthwork's ruin area; the hill was on Wikidata twice | likely duplicates held back, merge link | measured, Sopron (items merged by Peter) |
 | 20 | Scarbantia, Sopianae | flagged as duplicates of Sopron and Pécs | label against `name` only | measured, Sopron/Pécs |
@@ -274,5 +308,18 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 28 | Zagyvapálfalva, Salgótarján | village merged in 1961 (P576) sat under *Other*, though its `place=quarter` node has the same name | settlements, structures, ruins with P576 are matched, never *Suggested* | measured: *Unsure*, n949803471, 0.80 |
 | 29 | Ruined churches and monasteries | `historic=ruins` + `ruins=church` did not fit a church item | ruins fit structure items (`matching::ruins_fit_buildings`) | test; taginfo counts in § 2.4 |
 | 30 | Tettye, Pécs | a living quarter matched the ruin "Tettyei rom" through the ruins fit | settlements fit ruins only when dissolved | measured, Pécs |
-| 31 | Szent Bertalan apostol-templom, Hegyeshalom (Q12354000) | only an image on Wikidata, though its file is in "Saint Bartholomew church in Hegyeshalom" | the image's categories are offered when the item is opened | `owm commons Hegyeshalom3.jpg` |
+| 31 | Szent Bertalan apostol-templom, Hegyeshalom (Q12354000) | only an image on Wikidata, though its file is in "Saint Bartholomew church in Hegyeshalom" | the image's categories are offered when the item is opened | `bme commons Hegyeshalom3.jpg` |
 | 32 | Automatic category check (tried, dropped) | Sopron: 11 of 15 single survivors right; wrong: "Busts of John Lennon", the cemetery chapel's category for the cemetery, the TV tower's for the landscape area, "Neoclassical architecture in Sopron"; Pécs: collections and other bus lines' categories; Commons answered 429 | Peter: offer the categories, the mapper decides | measured, Sopron/Pécs |
+| 33 | Sandboxed (App Store) build | it may open only files picked in the session, so the last `.pbf` would not reopen on start | a security-scoped bookmark is saved with the path (`src-tauri/src/bookmark.rs`); the first sandboxed launch moves the old data in (`macos/container-migration.plist`) | checked by hand in the installed build |
+| 34 | `start_date` from inception (P571) | five dates went to OSM in the 14 November changesets (191945313, 191948302, 191952231, 191964298) | dropped; only link keys are proposed and exported | `export::only_links_are_exported` |
+| 35 | "Update status from OSM" in the sandboxed build | "Operation not permitted": the sandbox allows the picked `.pbf` but not writing `<name>.status.json` beside it | the app keeps the status file in its data folder (`status/`) and copies one found beside the extract | checked by hand in the installed build |
+| 36 | Asszony-tó (Q26233656), Kálvária-kápolna in Tata (Q97205946) | no Hungarian article, so the alphabetically first was offered: `ceb:` (bot stubs) and `eo:` | the most read Wikipedias are offered first, English leading | `matching::wikipedia_without_local_article` |
+| 37 | Review dialog with 13 changed objects | the tab bar and the comment field were squeezed to a sliver: every part of the column dialog shrank with the tables | only the tables and the XML shrink and scroll | checked by hand |
+| 38 | Review dialog | the field for OSM's login code showed before **Log in…**: `display: flex` overrode `hidden` | `.login-row[hidden]` hides it | checked in the simulator |
+| 39 | Review dialog on iPhone | title and buttons under the status bar and home indicator | the page and the dialog keep to the safe area (`viewport-fit=cover`, `env(safe-area-inset-*)`) | checked in the simulator |
+| 40 | Catholic church of village A, placed only through "located in village A" (issue #5) | got village B's Catholic church as a candidate: candidates came from the whole analysed area | candidates must lie inside the placing place (its outline, 300 m of a street or building, else its P131; a point gives no radius); any point of an object counts; a place of unknown extent (county point, cut boundary, mountain range line) restricts nothing | `matching::placed_through_a_village`; measured in the Szentendre, Pécs and Balatonfüred districts: Tahitótfalu's Calvinist church loses four other towns' churches, Felsőgöd's parish loses Csillaghegy's, Csobánka's Szent Anna church loses Budakalász's and Pomáz's and becomes suggested; bus routes, streams (Salabasina-árok) and items placed by Baranya county or the Pilis keep theirs |
+| 41 | Items placed through a place known only by a point (issue #5 follow-up) | the first fix drew 1.5 km around any point: the Modern Hungarian Gallery's paintings, a tennis academy's tournaments, the 2022 World Aquatics Championships' events, Sopron vármegye's referendum; Göd is 7 km long, Felsőgöd about 2–3 km from its point | a point gives no radius: the place hands over to its P131 (gallery → Pécs's outline); radii by place type rejected by Peter as too strict | `matching::placed_through_a_village` (neighbourhood point, gallery in it); measured against the pre-#5 build on the 2026-11-19 extract: same removals as row 40, the other changes are the same streams and bus lines represented by another way |
+| 42 | Extract moved to the Trash | the app still opened it at start: the security-scoped bookmark follows a moved file | at start a remembered extract in the Trash or missing is not reopened; the user picks one | to check by hand on the Mac (start with the extract in the Trash) |
+| 43 | A newer `hungary-latest.osm.pbf` opened under the old name (issue #6) | took over the old extract's status file: its recorded tags overrode newer data, and updates resumed at the old feed position | the status file records its extract; another extract ignores it and starts at its own sequence | `status::status_of_another_extract`; the app's file from the 18 Nov extract (3,819 changes, sequence 4974) against the 19 Nov extract: ignored, restarted at 4975 with 0 changes |
+| 44 | Several architects, artists, subjects or patron saints on one object (issue #10) | each name a row accepted on its own; the export dropped the second value for the same key as a conflict. Pécs Cathedral (Péter apostol, Pál apostol), architects Dajka Péter and Puhl Antal, subjects Szent István and Boldog Gizella | siblings accepted together from one row; `*:wikidata` values join into a list | `export::several_architects_make_one_list`; measured in the Pécs, Szentendre, Balatonfüred and Sopron districts |
+| 45 | "Szűz Mária és Szent Ányos-templom", Balatonfüred district | only Szűz Mária was looked up: "Ányos-templom" is not a capitalised word | capitalised runs read the word before a hyphenated lowercase suffix, as titled runs already did | `secondary::names_inside_other_names` |

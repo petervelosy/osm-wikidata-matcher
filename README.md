@@ -1,9 +1,10 @@
-# OSM Wikidata Matcher
+# Basilical Map Enricher
 
 A desktop app that finds Wikidata items in a settlement and matches them with
-OpenStreetMap objects. You review each match, and it writes a JOSM file that
-adds `wikidata`, `wikipedia` and `wikimedia_commons` tags. You check that file
-in JOSM and upload it from there. The app never edits OSM itself.
+OpenStreetMap objects. You review each match, then review every change before
+saving: it either writes a JOSM file or uploads the changes to OSM itself. It
+adds only links: `wikidata`, `wikipedia`, `wikimedia_commons` and the
+`*:wikidata` keys.
 
 It does the same job as [osm.wikidata.link](https://osm.wikidata.link) without
 Overpass. OSM data comes from a local `.osm.pbf` extract (Geofabrik or planet).
@@ -20,13 +21,25 @@ official query service as a fallback.
 3. Work through **To review**. Keys: `↓`/`↑` move between items, `1`–`8` pick a
    candidate, `A` accepts it, `X` rejects the item, `U` undoes, `J` loads the
    candidate in JOSM through remote control.
-4. **Export for JOSM…** fetches the current version of each element from the OSM
-   API, adds only the tags the element doesn't have yet, and writes a `.osm`
-   file with `action='modify'`. The result dialog suggests a changeset comment
-   and can open the file in JOSM.
+4. **Save…** fetches the current version of each element from the OSM API and
+   adds only the tags the element doesn't have yet. The review shows every
+   changed object with all its tags before and after, and, under **Upload
+   XML**, the changeset and the osmChange exactly as they would be uploaded.
+   From there:
+   - **Save for JOSM…** writes a `.osm` file with `action='modify'` to check
+     and upload in JOSM.
+   - **Upload to OSM** needs a changeset comment and a login (OAuth 2: the
+     browser opens OSM's login, and you paste the code it shows). Just before
+     uploading, the versions are read again; if anyone edited an object since
+     the review, nothing is uploaded and the review opens with the new state.
+     **Test server (copies)** uploads to master.apis.dev.openstreetmap.org
+     instead. That server has its own database, so the objects are created
+     there as copies, and your decisions stay pending.
 
-Your decisions are kept in `~/Library/Application Support/com.basilical.osmwikidatamatcher/decisions.json`
-and survive restarts. Once a decision is exported, it isn't offered for export again.
+Your decisions are kept in `decisions.json` in the app's data folder
+(`~/Library/Containers/com.basilical.mapenricher/Data/Library/Application Support/com.basilical.mapenricher/`
+for the App Store build) and survive restarts. Once a decision is saved or
+uploaded, it isn't offered again. The OSM login is kept in the Keychain.
 
 ## How matching works
 
@@ -69,9 +82,17 @@ subclass chain.
   (event). A class that has OSM tags (P1282) is treated as mappable anyway.
 - **Candidates for items with coordinates:** objects within 300 m (1.5 km for
   rivers, forests and parks), scored on name, type fit and distance.
-- **Candidates for items without coordinates:** objects anywhere in the area
-  that share a rare name word, a `ref`, or the street address. They are scored
-  on name, type fit and address, and need a closer name match.
+- **Candidates for items without coordinates:** objects that share a rare name
+  word, a `ref`, or the street address. They must lie inside the place that
+  puts the item here: inside its OSM outline (a village, a suburb), within
+  300 m of it when it is a street or a building. A point says nothing of how
+  far a place reaches, so a place known only by its point (a neighbourhood, a
+  town outside the extract) or not in OSM at all (a parish, a museum) hands over
+  to the place that contains it on Wikidata (P131). When nothing with a known
+  extent contains it (a county's point, a mountain range's line) or it is the
+  analysed area itself, all of the area counts. An object counts when any of its points lies there, so a bus route
+  through the village is the village's too. They are scored on name, type fit and address, and need a closer name
+  match.
 - **Candidates for name-only items:** the name must be identical and the class
   must fit the object's tags specifically. These are never auto-suggested, and
   organizations are not matched this way.
@@ -89,11 +110,9 @@ subclass chain.
   (Key:wikidata). Buildings with an item of their own can still get it. An
   object already carrying `operator:wikidata` counts as linked; one with the
   company in `wikidata` is pointed out for fixing in JOSM.
-- **`start_date`:** from inception (P571) with its precision, per
-  Key:start_date: `1876-08-20`, `1848-07`, `1905`, `1850s`, `C18`; day and
-  month only from 1583. Ticked when Wikidata has one date. Not for
-  institutions (an organisation's inception is its founding, not its
-  building's) nor for companies.
+- **Links only:** the proposed tags are links to Wikidata items, Wikipedia
+  articles and Commons files or categories. Wikidata's values (dates, heights,
+  names) are never copied into OSM.
 - **Coarse coordinates:** an item whose points all lie on whole arc minutes,
   or whose coordinate is referenced to GeoNames (Lsjbot's hills), can be a
   kilometre or more off; its radius widens and the distance counts only beyond
@@ -158,6 +177,11 @@ subclass chain.
     are ranked by fitting occupation (architect, artist), citizenship of the
     area's country, being dead (for namesakes) and the number of Wikipedia
     articles.
+  - **Several names on one object:** a building with several architects or a
+    church with several patron saints has one row per name. Each row lists
+    the object's other names for the same key under *Also on this object*;
+    the ticked ones are accepted with it, and the export writes them as one
+    list (`architect:wikidata=Q1;Q2`).
   - **One decision per object:** the same text can mean different things on
     different objects (not every Schmiedgasse honours a Mr Schmied). A street
     counts as one object: its same-named ways within about 60 m of each other.
@@ -185,37 +209,43 @@ subclass chain.
   - **Export:** all ticks from both modes go into the same file. An object
     getting both a `wikidata` match and an `operator:wikidata` gets both.
 - **Update status from OSM:** reads the edits made since the extract was cut
-  and saves them next to the `.pbf` (`hungary-latest.osm.pbf` →
-  `hungary-latest.status.json`). Every analysis of that extract then applies
+  and saves them as `hungary-latest.status.json` for `hungary-latest.osm.pbf`:
+  in the app's data folder (`status/`), next to the `.pbf` for `bme status`.
+  The app takes over a file already next to the extract. Every analysis of
+  that extract then applies
   them: newly linked items show as Linked, removed links reopen, and deleted
-  objects disappear.
+  objects disappear. The file records which extract it belongs to: a newer
+  download under the same name (`-latest`) ignores it and starts afresh at its
+  own place in the update feed.
   - **Update feed:** the extract's own update feed (named in the `.pbf`
     header; Geofabrik publishes one change file a day), covering every mapper's
     edits. It runs about a day behind.
   - **Your own exports:** the OSM API is asked about the objects you exported
     from this app, so your uploads show at once.
-  - `owm status <pbf>` does the same from the command line.
+  - `bme status <pbf>` does the same from the command line.
 - **Wikipedia language:** the country's official language whose `name:xx` most
   often equals `name` in the area. You can override it in the toolbar.
 - **Tag values:** these follow the OSM wiki. `wikipedia` uses the local-language
-  article. `wikimedia_commons` prefers the item's own Commons category over a
+  article. Without one it offers the article in the most read Wikipedia that
+  has one (English first, then German, French, Spanish, Italian and so on),
+  ticked when it is English, with the other languages to pick from. `wikimedia_commons` prefers the item's own Commons category over a
   single file. When Wikidata has only an image, opening the item lists the
   image's Commons categories as choices; pick one if it is about this item
   only. Existing values on the element are never overwritten.
 
 ## Command line
 
-`owm` uses the same core, which is handy for testing and batch runs:
+`bme` uses the same core, which is handy for testing and batch runs:
 
 ```
 cargo build --release -p matcher-cli
-./target/release/owm boundaries hungary-latest.osm.pbf sopron
-./target/release/owm match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
-./target/release/owm features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
-./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
-./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --enrich      # missing tags on linked objects
-./target/release/owm export hungary-latest.osm.pbf 1491393 out.osm --secondary   # sure tags from OSM names
-./target/release/owm match hungary-latest.osm.pbf 1491393 --tags                 # list tags from OSM names
+./target/release/bme boundaries hungary-latest.osm.pbf sopron
+./target/release/bme match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
+./target/release/bme features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
+./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
+./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --enrich      # missing tags on linked objects
+./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --secondary   # sure tags from OSM names
+./target/release/bme match hungary-latest.osm.pbf 1491393 --tags                 # list tags from OSM names
 ```
 
 Note that `export` takes the top suggestions without review; use it only to
@@ -232,13 +262,51 @@ npx tauri build            # release .app and .dmg in target/release/bundle
 cargo test -p matcher-core
 ```
 
+### Mac App Store and TestFlight
+
+`macos/BasilicalMapEnricher.xcodeproj` wraps the Tauri build for the App Store:
+its one build phase (`macos/build-rust.sh`) runs
+`tauri build --target universal-apple-darwin --no-bundle` and puts the program
+into the app; Xcode adds the icon, the sandbox entitlements and the signature.
+Archive and upload it like any Mac app (Product → Archive → Distribute App).
+The project is generated from `macos/project.yml` with `xcodegen`; the
+version is set there. The sandboxed app keeps its data in
+`~/Library/Containers/com.basilical.mapenricher`.
+
+### iPhone and iPad
+
+`src-tauri/gen/apple/basilical-map-enricher.xcodeproj` (scheme
+`basilical-map-enricher_iOS`) builds the same app for iPhone and iPad. Its build
+phase (`src-tauri/gen/apple/build-rust.sh`) builds the web UI and the Rust
+library for the device or the simulator, so Xcode archives it on its own:
+choose "Any iOS Device", then Product → Archive → Distribute App. The project is
+generated from `src-tauri/gen/apple/project.yml` with `xcodegen`; the build
+number is `CFBundleVersion` there. The bundle ID is the Mac app's, so both are
+one App Store Connect record.
+
+On iPhone and iPad:
+
+- **Open extract** picks the `.pbf` in Files (iCloud Drive, On My iPhone…). It
+  stays where it is and reopens on the next start.
+- **Share JOSM file…** in the review hands the file to the Share sheet: AirDrop
+  it to a Mac, or save it to iCloud Drive and open it in JOSM there.
+- iPad in portrait shows the list beside the map, with the detail below it. The
+  iPhone shows the list, and a tapped item opens with its map; **‹ List** goes
+  back.
+
+### Icon
+
+`macos/icon-layers/` holds the icon as three white layers on a 1024 px canvas
+(map, pin, link, back to front) for Icon Composer. `macos/icon.svg` and the
+icon sets are an interim icon drawn from the same layers on green.
+
 Linux and Windows builds use the same code. `.github/workflows/build.yml`
 builds all three platforms once the repo is pushed to GitHub.
 
 ## Layout
 
 - `core/`: the matching library. It covers PBF reading (`pbf.rs`), Wikidata
-  (`wikidata.rs`), scoring (`matching.rs`) and the JOSM export (`export.rs`).
-- `cli/`: the `owm` command.
+  (`wikidata.rs`), scoring (`matching.rs`), saving and uploading (`export.rs`) and the OSM login (`oauth.rs`).
+- `cli/`: the `bme` command.
 - `src-tauri/`: the app's Tauri commands and decision storage.
 - `src/`: the UI, written in TypeScript with MapLibre (basemap from OpenFreeMap).

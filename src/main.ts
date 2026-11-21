@@ -6,10 +6,12 @@ import maplibregl, { GeoJSONSource, LngLatBounds } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type * as GeoJSON from "geojson";
 import "./styles.css";
+import iconUrl from "../macos/icon.svg";
 import type {
   BoundaryInfo,
   Candidate,
   Decision,
+  Change,
   ExportReport,
   Feature,
   MatchItem,
@@ -19,7 +21,11 @@ import type {
   Progress,
   Session,
   StartInfo,
+  Review,
+  Skipped,
   StatusReport,
+  UploadResult,
+  UploadXml,
 } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -44,6 +50,9 @@ const TABS: { id: string; label: string; states: ViewState[] }[] = [
   },
 ];
 
+/** iPhone and iPad (from start_info). */
+let mobile = false;
+
 const state = {
   file: null as OpenedFile | null,
   boundary: null as BoundaryInfo | null,
@@ -63,6 +72,8 @@ const state = {
   tagVisible: [] as TagSuggestion[],
   tagSelected: null as TagSuggestion | null,
   entityIdx: 0,
+  // The selected row's sibling rows (same object and key): chosen candidate, or null when unticked.
+  alsoPick: {} as Record<string, number | null>,
   // Per item: which proposed tags are switched on and their chosen value.
   tagChoice: {} as Record<string, Record<string, TagChoice>>,
 };
@@ -386,7 +397,10 @@ async function openFile(path: string) {
 $("open-btn").addEventListener("click", async () => {
   const path = await openDialog({
     multiple: false, directory: false,
-    filters: [{ name: "OSM PBF", extensions: ["pbf"] }],
+    // iOS knows no .pbf type, so a filter would grey every extract out there.
+    filters: mobile ? [] : [{ name: "OSM PBF", extensions: ["pbf"] }],
+    // iOS: open the file where it is instead of copying hundreds of MB.
+    fileAccessMode: "scoped",
   });
   if (typeof path === "string") await openFile(path);
 });
@@ -583,9 +597,19 @@ function select(it: MatchItem | null, fit: boolean) {
   });
   renderDetail();
   $("detail").scrollTop = 0;
+  if (it) showDetailPane();
   refreshSelection();
   if (it && fit) fitItem(it);
 }
+
+/** iPhone: the list and the item (map and detail) are separate screens. */
+function showDetailPane() {
+  if (document.body.classList.contains("pane-detail")) return;
+  document.body.classList.add("pane-detail");
+  map.resize();
+}
+
+$("back-btn").addEventListener("click", () => document.body.classList.remove("pane-detail"));
 
 function pickCandidate(i: number) {
   const it = state.selected;
@@ -732,7 +756,7 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
     <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
     <div class="cand-actions">
       ${link(osmUrl(c.primary), c.primary)}
-      <button class="btn small" data-josm="${i}">Load in JOSM</button>
+      <button class="btn small josm-only" data-josm="${i}">Load in JOSM</button>
       <button class="btn small primary" data-accept="${i}">${accepted ? "Accepted ✓" : "Accept"}</button>
     </div>
     ${chosen ? `<details><summary>All tags</summary><table class="tags">${tags}</table></details>` : ""}
@@ -856,7 +880,7 @@ function renderDetail() {
           ? ""
           : `<div class="nocoord-note">No coordinates on Wikidata. Placed here through ${
               w.located_via ? link(`https://www.wikidata.org/wiki/${w.located_via}`, w.located_via) : "the settlement"
-            }; candidates are found by name${w.address ? " and address" : ""} anywhere in the area.</div>`
+            }; candidates are found by name${w.address ? " and address" : ""} within that place.</div>`
       }
       ${w.address ? `<div class="desc">Address: ${esc(w.address)}</div>` : ""}
       ${companyNote(it)}
@@ -1011,56 +1035,331 @@ function updateExportButton() {
   const n = pendingCount();
   const b = $("export-btn") as HTMLButtonElement;
   b.disabled = n === 0;
-  b.textContent = n ? `Export ${n} for JOSM…` : "Export for JOSM…";
+  b.textContent = n ? `Save ${n}…` : "Save…";
 }
 
-$("export-btn").addEventListener("click", async () => {
-  const area = state.session?.area.name ?? "osm";
-  const date = new Date().toISOString().slice(0, 10);
-  const path = await saveDialog({
-    defaultPath: `${area.replace(/[^\p{L}\p{N}]+/gu, "-")}-wikidata-${date}.osm`,
-    filters: [{ name: "JOSM file", extensions: ["osm"] }],
-  });
-  if (!path) return;
-  const r = await busy("Exporting", () => invoke<ExportReport>("export", { path, areaName: area }));
-  if (!r) return;
+$("export-btn").addEventListener("click", () => openReview());
+
+/** The comment typed in the review, kept when the review is reopened. */
+let reviewComment = "";
+
+async function openReview(notice?: string) {
+  const r = await busy("Reading the current state from OSM", () => invoke<Review>("prepare_save"));
+  if (r) showReview(r, notice);
+}
+
+function markExported() {
   for (const d of Object.values(state.decisions)) if (d.kind === "accepted") d.kind = "exported";
   updateExportButton();
   renderList();
-  showReport(r);
-});
+}
 
-function showReport(r: ExportReport) {
+/** Every changed object with all its tags before and after. */
+function changeTable(c: Change) {
+  const keys = [...new Set([...Object.keys(c.before), ...Object.keys(c.after)])].sort();
+  const label = (q: string) =>
+    state.session?.items.find((i) => i.item.qid === q)?.item.label ?? state.session?.entity_labels[q] ?? "";
+  const sources = c.sources
+    .map((q) => (/^Q\d+$/.test(q) ? `${link(`https://www.wikidata.org/wiki/${q}`, q)} ${esc(label(q))}` : esc(q)))
+    .join(", ");
+  const rows = keys
+    .map((k) => {
+      const b = c.before[k];
+      const a = c.after[k];
+      const cls = b === undefined ? "added" : a === undefined ? "removed" : a !== b ? "changed" : "";
+      return `<tr class="${cls}"><td>${esc(k)}</td><td>${b === undefined ? "" : esc(b)}</td><td>${a === undefined ? "" : esc(a)}</td></tr>`;
+    })
+    .join("");
+  return `<section class="chg">
+    <h4>${link(osmUrl(c.osm), c.osm)} v${c.version}${c.before.name ? ` · ${esc(c.before.name)}` : ""}<span class="muted"> · ${sources}</span></h4>
+    <table class="tagdiff"><tr><th>Key</th><th>Before</th><th>After</th></tr>${rows}</table>
+  </section>`;
+}
+
+function showReview(r: Review, notice?: string) {
   const dlg = $("report-dialog") as HTMLDialogElement;
-  const rows = (xs: { qid: string; osm: string; reason: string }[]) =>
-    xs.map((x) => `<li><code>${esc(x.qid)}</code> ${esc(x.osm)}: ${esc(x.reason)}</li>`).join("");
+  const rows = (xs: Skipped[]) =>
+    xs.map((x) => `<li><code>${esc(x.qid)}</code> ${link(osmUrl(x.osm), x.osm)}: ${esc(x.reason)}</li>`).join("");
+  const added = r.changes.reduce((n, c) => n + Object.keys(c.after).filter((k) => !(k in c.before)).length, 0);
+  dlg.className = "review";
   dlg.innerHTML = `
-    <h2>Export written</h2>
-    <p><b>${r.modified}</b> objects changed in <code>${esc(r.path)}</code>.</p>
-    ${r.skipped.length ? `<h3>Skipped</h3><ul>${rows(r.skipped)}</ul>` : ""}
-    ${r.kept.length ? `<h3>Existing values kept</h3><ul>${rows(r.kept)}</ul>` : ""}
+    <h2>Review: ${r.changes.length} objects, ${added} tags added</h2>
+    ${notice ? `<p class="dlg-error">${esc(notice)}</p>` : ""}
+    <div class="modes" id="review-tabs">
+      <button class="mode on" data-tab="table">Diff (before vs. after)</button>
+      <button class="mode" data-tab="xml">Upload XML</button>
+    </div>
+    <div class="review-body" id="review-table">
+      ${r.changes.map(changeTable).join("")}
+      ${r.skipped.length ? `<h3>Skipped</h3><ul>${rows(r.skipped)}</ul>` : ""}
+      ${r.kept.length ? `<h3>Existing values kept</h3><ul>${rows(r.kept)}</ul>` : ""}
+    </div>
+    <div class="review-body" id="review-xml" hidden>
+      <h3>Changeset</h3><pre id="xml-changeset"></pre>
+      <h3>osmChange <span class="muted">(changeset="0" becomes the number of the changeset opened above)</span></h3>
+      <pre id="xml-osc"></pre>
+    </div>
     <h3>Changeset comment</h3>
-    <textarea readonly rows="3">${esc(r.changeset_comment)}</textarea>
-    <p class="muted">Suggested changeset source: <code>Wikidata; OpenStreetMap</code></p>
+    <textarea id="cs-comment" rows="2" placeholder="Required for the upload"></textarea>
+    <div class="upload-row">
+      <label>Upload to <select id="cs-server">${r.servers
+        .map((s) => `<option value="${s.key}"${s.key === r.server ? " selected" : ""}>${esc(s.label)}</option>`)
+        .join("")}</select></label>
+      <span id="osm-user" class="muted"></span>
+    </div>
+    <div class="login-row" id="login-row" hidden>
+      <input id="login-code" type="text" placeholder="Paste the code OSM shows after you log in" />
+      <button class="btn" id="login-done">Done</button>
+    </div>
+    <p id="dlg-status" class="muted"></p>
     <div class="dlg-actions">
-      <button class="btn" id="copy-comment">Copy comment</button>
-      <button class="btn" id="josm-open">Open in JOSM</button>
+      <button class="btn" id="close-dlg">Cancel</button>
+      <button class="btn" id="save-josm">${mobile ? "Share JOSM file…" : "Save for JOSM…"}</button>
+      <button class="btn primary" id="upload-osm" disabled>Upload to OSM</button>
+    </div>`;
+  const q = <T extends HTMLElement>(sel: string) => dlg.querySelector(sel) as T;
+  const comment = q<HTMLTextAreaElement>("#cs-comment");
+  const server = q<HTMLSelectElement>("#cs-server");
+  const status = q<HTMLElement>("#dlg-status");
+  const uploadBtn = q<HTMLButtonElement>("#upload-osm");
+  comment.value = reviewComment;
+  let user: string | null = null;
+
+  const setStatus = (msg: string, error = false) => {
+    status.textContent = msg;
+    status.className = error ? "dlg-error" : "muted";
+  };
+  const refreshButtons = () => {
+    uploadBtn.disabled = !user || !comment.value.trim();
+    const test = r.servers.find((s) => s.key === server.value)?.test;
+    uploadBtn.textContent = test ? "Upload copies to the test server" : "Upload to OSM";
+  };
+  const refreshXml = async () => {
+    try {
+      const x = await invoke<UploadXml>("upload_xml", { comment: comment.value, server: server.value });
+      q("#xml-changeset").textContent = x.changeset;
+      q("#xml-osc").textContent = x.osmchange;
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  };
+  const refreshUser = async () => {
+    const who = q<HTMLElement>("#osm-user");
+    who.textContent = "checking login…";
+    user = await invoke<string | null>("osm_user", { server: server.value }).catch(() => null);
+    who.innerHTML = user
+      ? `as <b>${esc(user)}</b> · <a href="#" id="logout">log out</a>`
+      : `<a href="#" id="login">Log in…</a>`;
+    who.querySelector("#logout")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      await invoke("osm_logout", { server: server.value });
+      refreshUser();
+    });
+    who.querySelector("#login")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      try {
+        const url = await invoke<string>("osm_login_url", { server: server.value });
+        await openUrl(url);
+        q("#login-row").hidden = false;
+        q<HTMLInputElement>("#login-code").focus();
+      } catch (err) {
+        setStatus(String(err), true);
+      }
+    });
+    refreshButtons();
+  };
+
+  q("#review-tabs").addEventListener("click", (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-tab]");
+    if (!b) return;
+    q("#review-tabs").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    q("#review-table").hidden = b.dataset.tab !== "table";
+    q("#review-xml").hidden = b.dataset.tab !== "xml";
+  });
+  dlg.onclick = (e) => {
+    const a = (e.target as HTMLElement).closest<HTMLAnchorElement>("a[data-url]");
+    if (a) {
+      e.preventDefault();
+      openUrl(a.dataset.url!);
+    }
+  };
+  comment.addEventListener("input", () => {
+    reviewComment = comment.value;
+    refreshButtons();
+    refreshXml();
+  });
+  server.addEventListener("change", () => {
+    invoke("set_upload_server", { server: server.value });
+    q("#login-row").hidden = true;
+    refreshXml();
+    refreshUser();
+  });
+  q("#login-done").addEventListener("click", async () => {
+    const code = q<HTMLInputElement>("#login-code").value.trim();
+    if (!code) return;
+    setStatus("Logging in…");
+    try {
+      user = await invoke<string>("osm_login_code", { server: server.value, code });
+      q("#login-row").hidden = true;
+      setStatus("");
+      refreshUser();
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  });
+  q("#close-dlg").addEventListener("click", () => dlg.close());
+  q("#save-josm").addEventListener("click", async () => {
+    const area = state.session?.area.name ?? "osm";
+    const date = new Date().toISOString().slice(0, 10);
+    const name = `${area.replace(/[^\p{L}\p{N}]+/gu, "-")}-wikidata-${date}.osm`;
+    if (mobile) return shareJosm(name, setStatus);
+    const path = await saveDialog({ defaultPath: name, filters: [{ name: "JOSM file", extensions: ["osm"] }] });
+    if (!path) return;
+    try {
+      const rep = await invoke<ExportReport>("save_josm", { path });
+      markExported();
+      showSaved(rep);
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  });
+  uploadBtn.addEventListener("click", async () => {
+    dlg.querySelectorAll<HTMLButtonElement>(".dlg-actions button").forEach((b) => (b.disabled = true));
+    setStatus("Uploading…");
+    try {
+      const res = await invoke<UploadResult>("upload", { comment: comment.value, server: server.value });
+      if (!res.test) {
+        markExported();
+        reviewComment = "";
+      }
+      showUploaded(res);
+    } catch (e) {
+      const msg = String(e);
+      if (msg.startsWith("Changed on OSM since the review")) {
+        dlg.close();
+        openReview(`${msg}. The review below shows the current state.`);
+        return;
+      }
+      setStatus(msg, true);
+      dlg.querySelectorAll<HTMLButtonElement>(".dlg-actions button").forEach((b) => (b.disabled = false));
+      refreshButtons();
+    }
+  });
+
+  refreshXml();
+  refreshUser();
+  if (!dlg.open) dlg.showModal();
+}
+
+/** iPhone and iPad: the JOSM file goes to the Share sheet (AirDrop, iCloud Drive). */
+async function shareJosm(name: string, setStatus: (msg: string, error?: boolean) => void) {
+  try {
+    const { xml, report } = await invoke<{ xml: string; report: ExportReport }>("josm_share", { name });
+    const file = new File([xml], name, { type: "application/xml" });
+    try {
+      await navigator.share({ files: [file] });
+    } catch (e) {
+      if ((e as DOMException).name === "AbortError") return; // closed without sharing
+      throw e;
+    }
+    await invoke("josm_shared");
+    markExported();
+    showSaved(report, true);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+function showSaved(r: ExportReport, shared = false) {
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "";
+  dlg.innerHTML = `
+    <h2>${shared ? "Shared for JOSM" : "Saved for JOSM"}</h2>
+    <p><b>${r.modified}</b> objects changed in <code>${esc(r.path)}</code>.</p>
+    <p id="dlg-status" class="muted"></p>
+    <div class="dlg-actions">
+      ${shared ? "" : `<button class="btn" id="josm-open">Open in JOSM</button>`}
       <button class="btn primary" id="close-dlg">Close</button>
     </div>`;
-  dlg.querySelector("#copy-comment")!.addEventListener("click", () => {
-    navigator.clipboard.writeText(r.changeset_comment);
-    toast("Copied");
-  });
-  dlg.querySelector("#josm-open")!.addEventListener("click", async () => {
+  dlg.querySelector("#josm-open")?.addEventListener("click", async () => {
+    const st = dlg.querySelector("#dlg-status")!;
     try {
       await invoke("josm_open_file", { path: r.path });
-      toast("Opened in JOSM");
+      st.textContent = "Opened in JOSM";
     } catch (e) {
-      toast(String(e), true);
+      st.textContent = String(e);
+      st.className = "dlg-error";
     }
   });
   dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  if (!dlg.open) dlg.showModal();
+}
+
+// ---------------------------------------------------------------------------
+// About
+
+/** The company, as in the Heritage app's About box (Company in AboutView.swift). */
+const COMPANY: [string, string][] = [
+  ["Company", "Basilical e.U."],
+  ["Proprietor", "Peter Kristof Velösy, BA MA MSc"],
+  ["Registered seat", "Vienna, Austria"],
+  ["Address", "Roschegasse 26/2/7, 1110 Vienna, Austria"],
+  ["Commercial register", "Firmenbuch FN 632621 a"],
+  ["Register court", "Handelsgericht Wien"],
+];
+
+/** Every source the app shows or writes from, under the licence that asks to be named. */
+const CREDITS: [string, string, string][] = [
+  ["OpenStreetMap", "Map data © OpenStreetMap contributors, ODbL", "https://www.openstreetmap.org/copyright"],
+  ["Wikidata", "Items and their links, CC0", "https://www.wikidata.org"],
+  ["Wikimedia Commons", "Images and categories, each under its own licence", "https://commons.wikimedia.org"],
+  ["QLever", "Wikidata queries, University of Freiburg", "https://qlever.dev"],
+  ["OpenFreeMap", "Basemap, with OpenMapTiles", "https://openfreemap.org"],
+  ["MapLibre GL JS", "Map display, BSD licence", "https://maplibre.org"],
+];
+
+async function showAbout() {
+  const a = await invoke<{ version: string; build: string | null }>("about_info");
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "about";
+  dlg.innerHTML = `
+    <div class="about-head">
+      <img src="${iconUrl}" alt="" width="96" height="96" />
+      <h2>Basilical Map Enricher</h2>
+      <p class="muted">Version ${esc(a.version)}${a.build ? ` (${esc(a.build)})` : ""}</p>
+      <p>Adds Wikidata, Wikipedia and Wikimedia Commons links to OpenStreetMap objects.</p>
+      <p>© 2026 Basilical e.U. · ${link("https://basilical.com", "basilical.com")} · ${link("mailto:info@basilical.com", "info@basilical.com")}</p>
+    </div>
+    <h3>Legal</h3>
+    <dl class="about-list">${COMPANY.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    <h3>Data and maps</h3>
+    <dl class="about-list">${CREDITS.map(([k, v, u]) => `<dt>${link(u, k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    <p class="muted">Not affiliated with the OpenStreetMap Foundation or the Wikimedia Foundation.</p>
+    <div class="dlg-actions"><button class="btn primary" id="close-dlg">Close</button></div>`;
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  // Replaces the review's handler, which stays on the shared dialog.
+  dlg.onclick = (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLAnchorElement>("a[data-url]");
+    if (el) {
+      e.preventDefault();
+      openUrl(el.dataset.url!);
+    }
+  };
   dlg.showModal();
+}
+
+$("about-btn").addEventListener("click", showAbout);
+
+function showUploaded(r: UploadResult) {
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "";
+  dlg.innerHTML = `
+    <h2>${r.test ? "Uploaded to the test server" : "Uploaded"}</h2>
+    <p><b>${r.elements}</b> objects in changeset ${link(r.url, String(r.changeset))}.</p>
+    ${r.test ? `<p class="muted">Copies on the test server; your decisions are still waiting to be saved.</p>` : ""}
+    <div class="dlg-actions"><button class="btn primary" id="close-dlg">Close</button></div>`;
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  if (!dlg.open) dlg.showModal();
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,8 +1403,11 @@ document.addEventListener("keydown", (e) => {
 (async () => {
   renderTabs();
   const info = await invoke<StartInfo>("start_info");
+  mobile = info.mobile;
+  document.documentElement.classList.toggle("mobile", mobile);
   state.decisions = info.decisions;
   updateExportButton();
+  if (info.autorun === "about") return showAbout();
   if (info.last_pbf && (await openFile(info.last_pbf))) {
     const b = state.file?.boundaries.find((x) => x.id === info.last_relation);
     if (b) {
@@ -1118,6 +1420,19 @@ document.addEventListener("keydown", (e) => {
           renderList();
         }
         if (state.visible[0]) select(state.visible[0], true);
+        if (info.autorun === "tags") {
+          document.querySelector<HTMLButtonElement>('#modes button[data-mode="tags"]')?.click();
+          const t = state.tagVisible.find((x) => tagSiblings(x).length);
+          if (t) selectTag(t, true);
+        }
+        if (info.autorun === "review") {
+          for (const it of state.visible.filter((x) => x.status === "suggested").slice(0, 3)) {
+            select(it, false);
+            accept(0);
+            await new Promise((r) => setTimeout(r, 300));
+          }
+          await openReview();
+        }
       }
     }
   }
@@ -1244,9 +1559,19 @@ function renderTagList() {
   refreshMap();
 }
 
+/// The other open names on the same object for the same key: a second
+/// architect, the other patron saint.
+function tagSiblings(t: TagSuggestion) {
+  return (state.session?.tag_suggestions ?? []).filter(
+    (x) => x !== t && x.primary === t.primary && x.key === t.key && open_(x) && x.candidates.length,
+  );
+}
+
 function selectTag(t: TagSuggestion | null, fit: boolean) {
   state.tagSelected = t;
   state.entityIdx = 0;
+  state.alsoPick = {};
+  for (const x of t ? tagSiblings(t) : []) state.alsoPick[x.id] = x.confident ? 0 : null;
   const d = t ? state.decisions[t.id] : undefined;
   if (t && d && d.kind !== "rejected") {
     const i = t.candidates.findIndex((c) => c.qid === d.tags[t.key]);
@@ -1259,6 +1584,7 @@ function selectTag(t: TagSuggestion | null, fit: boolean) {
   });
   renderTagDetail();
   $("detail").scrollTop = 0;
+  if (t) showDetailPane();
   refreshTagSelection();
   if (t && fit) {
     const b = new LngLatBounds();
@@ -1336,6 +1662,26 @@ function renderTagDetail() {
       </div>`;
     })
     .join("");
+  const sibs = t.linked || d ? [] : tagSiblings(t);
+  const also = sibs.length
+    ? `<h3>Also on this object</h3>
+    <div class="also">${sibs
+      .map((x) => {
+        const pick = state.alsoPick[x.id];
+        const opts = x.candidates
+          .map((c, i) => {
+            const years = c.born || c.died ? ` (${c.born ?? "?"}–${c.died ?? ""})` : "";
+            return `<option value="${i}" ${i === (pick ?? 0) ? "selected" : ""}>${esc(c.label + years)} · ${c.qid}</option>`;
+          })
+          .join("");
+        return `<div class="also-row">
+          <label><input type="checkbox" data-also="${esc(x.id)}" ${pick !== null ? "checked" : ""} /> ${esc(x.text)}</label>
+          <select data-also-pick="${esc(x.id)}">${opts}</select>
+        </div>`;
+      })
+      .join("")}</div>
+    <div class="also-hint">Ticked names are accepted together with this one, as one ${esc(t.key)} list.</div>`
+    : "";
   el.innerHTML = `
     ${banner}
     <div class="item-head">
@@ -1349,6 +1695,7 @@ function renderTagDetail() {
     <ul class="members">${members}${t.members.length > 40 ? `<li>… and ${t.members.length - 40} more</li>` : ""}</ul>
     <h3>${t.linked ? "On OSM" : "Who or what is meant"}</h3>
     <div class="cands">${ents}</div>
+    ${also}
     <div class="item-actions">
       ${t.linked ? "" : `<button class="btn" id="reject-btn">Reject (X)</button>`}
       <button class="btn" id="next-btn">Next ↓</button>
@@ -1369,6 +1716,19 @@ function renderTagDetail() {
     b.addEventListener("click", () => {
       state.entityIdx = Number(b.dataset.accept);
       acceptTag();
+    }),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-also]").forEach((b) =>
+    b.addEventListener("change", () => {
+      const sel = el.querySelector<HTMLSelectElement>(`[data-also-pick="${CSS.escape(b.dataset.also!)}"]`);
+      state.alsoPick[b.dataset.also!] = b.checked ? Number(sel?.value ?? 0) : null;
+    }),
+  );
+  el.querySelectorAll<HTMLSelectElement>("[data-also-pick]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      state.alsoPick[sel.dataset.alsoPick!] = Number(sel.value);
+      const b = el.querySelector<HTMLInputElement>(`[data-also="${CSS.escape(sel.dataset.alsoPick!)}"]`);
+      if (b) b.checked = true;
     }),
   );
   el.querySelector("#reject-btn")?.addEventListener("click", () => decideTag("rejected"));
@@ -1395,6 +1755,14 @@ async function decideTag(kind: "accepted" | "rejected") {
   const i = before.indexOf(t);
   try {
     await setDecision(t.id, decision);
+    // Each ticked sibling is its own decision; the export joins them into one list.
+    if (kind === "accepted") {
+      for (const x of tagSiblings(t)) {
+        const pick = state.alsoPick[x.id];
+        if (pick === null || pick === undefined) continue;
+        await setDecision(x.id, { kind, members: x.members, tags: { [x.key]: x.candidates[pick].qid }, at: 0 });
+      }
+    }
   } catch (e) {
     toast(String(e), true);
     return;

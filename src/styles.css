@@ -51,6 +51,8 @@ body {
 body {
   display: flex;
   flex-direction: column;
+  /* iPhone and iPad: clear the status bar, home indicator and rounded corners. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 a {
@@ -214,7 +216,7 @@ textarea {
   color: var(--muted);
 }
 
-.lang input {
+.lang input[type="text"] {
   width: 52px;
 }
 
@@ -665,6 +667,38 @@ table.tags td:first-child {
   margin-top: 14px;
 }
 
+.also {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.also-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.also-row label {
+  width: 40%;
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.also-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.also-hint {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 4px;
+}
+
 /* Overlays */
 
 .overlay {
@@ -755,6 +789,104 @@ dialog textarea {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
+}
+
+.dlg-error {
+  color: var(--rejected);
+}
+
+/* Review before saving: every object's tags before and after, and the XML. */
+dialog.review {
+  width: min(1100px, 92vw);
+  max-height: 92vh;
+}
+
+dialog.review[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Only the tables and XML scroll; the tabs, comment and buttons keep their size. */
+dialog.review[open] > * {
+  flex-shrink: 0;
+}
+
+dialog.review[open] > .review-body {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: auto;
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.chg h4 {
+  margin: 14px 0 4px;
+  font-size: 13px;
+}
+
+table.tagdiff {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+table.tagdiff th,
+table.tagdiff td {
+  text-align: left;
+  padding: 2px 6px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+table.tagdiff th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+table.tagdiff td:first-child,
+table.tagdiff th:first-child {
+  width: 26%;
+}
+
+table.tagdiff tr.added td {
+  background: color-mix(in srgb, var(--suggested) 16%, transparent);
+  font-weight: 600;
+}
+
+table.tagdiff tr.changed td {
+  background: color-mix(in srgb, var(--ambiguous) 18%, transparent);
+}
+
+table.tagdiff tr.removed td {
+  background: color-mix(in srgb, var(--rejected) 16%, transparent);
+}
+
+.review-body pre {
+  margin: 0;
+  padding: 8px;
+  font-size: 11px;
+  background: var(--hover);
+  border-radius: 6px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.upload-row,
+.login-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.login-row[hidden] {
+  display: none;
+}
+
+.login-row input {
+  flex: 1;
 }
 
 .toast {
@@ -891,4 +1023,152 @@ dialog textarea {
   font-size: 12px;
   margin: 0;
   padding-left: 18px;
+}
+
+/* iPad and iPhone */
+
+.back-btn {
+  display: none;
+  position: absolute;
+  z-index: 5;
+  top: 10px;
+  left: 10px;
+}
+
+html.mobile .josm-only {
+  display: none;
+}
+
+/* Touch: bigger targets; 16px inputs keep iOS from zooming in on focus. */
+@media (pointer: coarse) {
+  :root {
+    font-size: 15px;
+  }
+
+  .btn {
+    padding: 8px 14px;
+  }
+
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* iPad portrait: the list beside the map, the detail under the map. */
+@media (max-width: 1099px) {
+  .toolbar {
+    flex-wrap: wrap;
+  }
+
+  .layout {
+    grid-template-columns: minmax(280px, 38%) 1fr;
+    grid-template-rows: 45% 55%;
+  }
+
+  .sidebar {
+    grid-row: 1 / 3;
+  }
+
+  .detail {
+    border-left: none;
+    border-top: 1px solid var(--line);
+  }
+
+  dialog.review {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);
+    margin: calc(env(safe-area-inset-top) + 8px) auto auto;
+    padding: 14px;
+  }
+}
+
+/* iPhone: the list, or the selected item with its map. */
+@media (max-width: 699px) {
+  .toolbar {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .file-info,
+  .spacer,
+  .legend {
+    display: none;
+  }
+
+  .area-picker {
+    flex: 1 1 150px;
+    min-width: 0;
+  }
+
+  .area-picker input {
+    width: 100%;
+  }
+
+  .layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: 40% 60%;
+  }
+
+  .sidebar {
+    border-right: none;
+  }
+
+  body:not(.pane-detail) .map-wrap,
+  body:not(.pane-detail) .detail,
+  body.pane-detail .sidebar,
+  body.pane-detail .toolbar {
+    display: none;
+  }
+
+  .back-btn {
+    display: block;
+  }
+
+  dialog {
+    width: calc(100vw - 16px);
+    max-width: none;
+    padding: 14px;
+  }
+
+  .dlg-actions .btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+}
+
+/* About */
+
+dialog.about {
+  width: min(480px, calc(100vw - 16px));
+}
+
+.about-head {
+  text-align: center;
+}
+
+.about-head h2 {
+  margin: 6px 0 2px;
+}
+
+.about-head p {
+  margin: 6px 0;
+}
+
+.about-list {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 14px;
+  margin: 0 0 10px;
+}
+
+.about-list dt {
+  color: var(--muted);
+}
+
+.about-list dd {
+  margin: 0;
 }

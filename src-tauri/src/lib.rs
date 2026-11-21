@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod bookmark;
+mod token;
+
 #[derive(Default)]
 struct AppState {
     pbf: Option<PathBuf>,
@@ -15,6 +18,10 @@ struct AppState {
     decisions: Decisions,
     data_dir: PathBuf,
     cache_dir: PathBuf,
+    /// The reviewed changes, saved or uploaded as shown.
+    plan: Option<Arc<matcher_core::export::Plan>>,
+    /// PKCE verifier of the login in progress, by server.
+    login: Option<(String, String)>,
 }
 
 type Shared = Mutex<AppState>;
@@ -22,7 +29,27 @@ type Shared = Mutex<AppState>;
 #[derive(Default, Serialize, Deserialize)]
 struct Settings {
     last_pbf: Option<String>,
+    /// Security-scoped bookmark of last_pbf, for the sandboxed build.
+    #[serde(default)]
+    last_pbf_bookmark: Option<String>,
     last_relation: Option<i64>,
+    /// Where uploads go: "osm" or "dev" (the test server).
+    #[serde(default)]
+    upload_server: Option<String>,
+}
+
+/// The app's status file for an extract. The sandbox lets the app read only
+/// the picked .pbf, not write next to it, so it lives in the data folder; a
+/// file left next to the extract by the CLI or an older build is taken over.
+fn status_file(data_dir: &Path, pbf: &Path) -> PathBuf {
+    let p = data_dir.join("status").join(matcher_core::status::status_name(pbf));
+    if !p.exists() {
+        let old = matcher_core::status::status_path(pbf);
+        if old.exists() && std::fs::create_dir_all(data_dir.join("status")).is_ok() {
+            let _ = std::fs::copy(old, &p);
+        }
+    }
+    p
 }
 
 fn settings_path(data_dir: &Path) -> PathBuf {
@@ -59,9 +86,14 @@ struct StartInfo {
     last_pbf: Option<String>,
     last_relation: Option<i64>,
     decisions: std::collections::BTreeMap<String, Decision>,
-    /// OWM_AUTORUN=1 re-runs the last area on start (for testing);
-    /// OWM_AUTORUN=nocoords also shows only items without coordinates.
+    /// BME_AUTORUN=1 re-runs the last area on start (for testing);
+    /// BME_AUTORUN=nocoords also shows only items without coordinates;
+    /// BME_AUTORUN=review accepts the first three suggestions and opens the review;
+    /// BME_AUTORUN=tags opens the first tag row with sibling names on its object;
+    /// BME_AUTORUN=about only opens the About box.
     autorun: Option<String>,
+    /// iPhone and iPad: no save dialog, JOSM files go to the app's folder in Files.
+    mobile: bool,
 }
 
 #[tauri::command]
@@ -69,11 +101,42 @@ fn start_info(state: State<Shared>) -> StartInfo {
     let s = state.lock().unwrap();
     let st = load_settings(&s.data_dir);
     StartInfo {
-        last_pbf: st.last_pbf,
+        // A bookmark follows the file into the Trash: deleted means gone.
+        last_pbf: st
+            .last_pbf_bookmark
+            .as_deref()
+            .and_then(bookmark::open)
+            .or(st.last_pbf)
+            .filter(|p| !p.contains("/.Trash/") && Path::new(p).exists()),
         last_relation: st.last_relation,
         decisions: s.decisions.items.clone(),
-        autorun: std::env::var("OWM_AUTORUN").ok(),
+        autorun: std::env::var("BME_AUTORUN").ok(),
+        mobile: cfg!(mobile),
     }
+}
+
+#[derive(Serialize)]
+struct AboutInfo {
+    version: String,
+    /// The App Store build number (CFBundleVersion); none outside Xcode builds.
+    build: Option<String>,
+}
+
+#[tauri::command]
+fn about_info(app: AppHandle) -> AboutInfo {
+    AboutInfo { version: app.package_info().version.to_string(), build: bundle_build() }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn bundle_build() -> Option<String> {
+    use objc2_foundation::{NSBundle, NSString};
+    let v = NSBundle::mainBundle().objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))?;
+    Some(v.downcast::<NSString>().ok()?.to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn bundle_build() -> Option<String> {
+    None
 }
 
 #[derive(Serialize)]
@@ -88,8 +151,23 @@ struct OpenedFile {
 
 #[tauri::command]
 async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
-    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    let (cache_dir, data_dir) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.cache_dir.clone(), s.data_dir.clone())
+    };
+    // iOS's picker hands over a file URL whose access must be opened.
+    let path = match path.strip_prefix("file://") {
+        Some(p) => urlencoding::decode(p).map_err(err)?.into_owned(),
+        None => path,
+    };
+    let mark = bookmark::create(&path);
+    let path = mark.as_deref().and_then(bookmark::open).unwrap_or(path);
     let p = PathBuf::from(&path);
+    // The index may come from the cache without reading the file, and the
+    // sandboxed build may read only files picked in it: fail here, not in
+    // the analysis.
+    std::fs::File::open(&p).map_err(|e| format!("{path}: {e}. Pick it with Open."))?;
     let progress = emitter(&app);
     let index = tauri::async_runtime::spawn_blocking(move || matcher_core::load_index(&p, &cache_dir, &progress))
         .await
@@ -99,29 +177,33 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
         path: path.clone(),
         boundaries: index.boundaries.clone(),
         timestamp: index.timestamp.clone(),
-        status_timestamp: matcher_core::status::load(Path::new(&path)).and_then(|s| s.data_timestamp),
+        status_timestamp: matcher_core::status::load_for(Path::new(&path), &status_file(&data_dir, Path::new(&path))).and_then(|s| s.data_timestamp),
         linked_items: index.wikidata.len(),
     };
     let state = app.state::<Shared>();
     let mut s = state.lock().unwrap();
     s.pbf = Some(PathBuf::from(&path));
     s.index = Some(Arc::new(index));
-    save_settings(&s.data_dir, |st| st.last_pbf = Some(path));
+    save_settings(&s.data_dir, |st| {
+        st.last_pbf = Some(path);
+        st.last_pbf_bookmark = mark;
+    });
     Ok(out)
 }
 
 #[tauri::command]
 async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>, by_name: bool) -> Result<Session, String> {
-    let (pbf, index, cache_dir) = {
+    let (status, pbf, index, cache_dir) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
         let none = || "open an extract first".to_string();
-        (s.pbf.clone().ok_or_else(none)?, s.index.clone().ok_or_else(none)?, s.cache_dir.clone())
+        let pbf = s.pbf.clone().ok_or_else(none)?;
+        (status_file(&s.data_dir, &pbf), pbf, s.index.clone().ok_or_else(none)?, s.cache_dir.clone())
     };
     let progress = emitter(&app);
     let opts = matcher_core::AnalyzeOptions { relation_id, primary_lang: lang.filter(|l| !l.is_empty()), by_name };
     let session = tauri::async_runtime::spawn_blocking(move || {
-        matcher_core::analyze(&pbf, &index, &cache_dir, &opts, &progress)
+        matcher_core::analyze(&pbf, &index, &status, &cache_dir, &opts, &progress)
     })
     .await
     .map_err(err)?
@@ -148,12 +230,29 @@ fn set_decision(state: State<Shared>, qid: String, decision: Option<Decision>) -
     s.decisions.save(&dir).map_err(err)
 }
 
+#[derive(Serialize)]
+struct ServerInfo {
+    key: &'static str,
+    label: &'static str,
+    test: bool,
+}
+
+#[derive(Serialize)]
+struct Review {
+    #[serde(flatten)]
+    plan: matcher_core::export::Plan,
+    servers: Vec<ServerInfo>,
+    server: String,
+}
+
+/// The accepted decisions checked against OSM, for the review before saving.
 #[tauri::command]
-async fn export(app: AppHandle, path: String, area_name: String) -> Result<ExportReport, String> {
-    let edits: Vec<Edit> = {
+async fn prepare_save(app: AppHandle) -> Result<Review, String> {
+    let (edits, data_dir): (Vec<Edit>, PathBuf) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
-        s.decisions
+        let edits = s
+            .decisions
             .items
             .iter()
             .filter(|(_, d)| d.kind == DecisionKind::Accepted)
@@ -166,20 +265,49 @@ async fn export(app: AppHandle, path: String, area_name: String) -> Result<Expor
                 members: d.members.clone(),
                 tags: d.tags.clone(),
             })
-            .collect()
+            .collect();
+        (edits, s.data_dir.clone())
     };
     if edits.is_empty() {
         return Err("Nothing is accepted yet.".into());
     }
     let progress = emitter(&app);
-    let out = PathBuf::from(&path);
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        matcher_core::export::export_josm(&edits, &out, &area_name, &progress)
+    let plan = tauri::async_runtime::spawn_blocking(move || matcher_core::export::prepare(&edits, &progress))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    app.state::<Shared>().lock().unwrap().plan = Some(Arc::new(plan.clone()));
+    let server = load_settings(&data_dir).upload_server.unwrap_or_else(|| "osm".into());
+    Ok(Review {
+        plan,
+        servers: matcher_core::oauth::SERVERS.iter().map(|s| ServerInfo { key: s.key, label: s.label, test: s.test }).collect(),
+        server,
     })
-    .await
-    .map_err(err)?
-    .map_err(err)?;
-    // Everything that went into the file (or was found already done) is no longer pending.
+}
+
+fn current_plan(state: &State<Shared>) -> Result<Arc<matcher_core::export::Plan>, String> {
+    state.lock().unwrap().plan.clone().ok_or_else(|| "Review the changes first.".to_string())
+}
+
+#[derive(Serialize)]
+struct UploadXml {
+    changeset: String,
+    osmchange: String,
+}
+
+/// Exactly what an upload sends (the changeset number is known only once it is open).
+#[tauri::command]
+fn upload_xml(state: State<Shared>, comment: String, server: String) -> Result<UploadXml, String> {
+    let plan = current_plan(&state)?;
+    let srv = matcher_core::oauth::server(&server).map_err(err)?;
+    Ok(UploadXml {
+        changeset: matcher_core::export::changeset_xml(comment.trim()),
+        osmchange: matcher_core::export::osmchange(&plan, 0, srv.test),
+    })
+}
+
+/// The reviewed decisions are done: Accepted becomes Exported.
+fn mark_exported(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Shared>();
     let mut s = state.lock().unwrap();
     for d in s.decisions.items.values_mut() {
@@ -188,16 +316,124 @@ async fn export(app: AppHandle, path: String, area_name: String) -> Result<Expor
             d.at = matcher_core::now_secs();
         }
     }
+    s.plan = None;
     let dir = s.data_dir.clone();
-    s.decisions.save(&dir).map_err(err)?;
-    Ok(report)
+    s.decisions.save(&dir).map_err(err)
 }
 
-/// Reads OSM changes since the extract into the status file next to it and
+#[tauri::command]
+fn save_josm(app: AppHandle, path: String) -> Result<ExportReport, String> {
+    let plan = current_plan(&app.state::<Shared>())?;
+    let modified = matcher_core::export::write_josm(&plan, Path::new(&path)).map_err(err)?;
+    mark_exported(&app)?;
+    Ok(ExportReport { path, modified, kept: plan.kept.clone(), skipped: plan.skipped.clone() })
+}
+
+#[derive(Serialize)]
+struct JosmShare {
+    xml: String,
+    report: ExportReport,
+}
+
+/// iPhone and iPad have no JOSM: the file goes to the Share sheet (AirDrop to
+/// a Mac, iCloud Drive). Marked saved only once shared (`josm_shared`).
+#[tauri::command]
+fn josm_share(app: AppHandle, name: String) -> Result<JosmShare, String> {
+    let plan = current_plan(&app.state::<Shared>())?;
+    let tmp = app.state::<Shared>().lock().unwrap().cache_dir.join("share.osm");
+    let modified = matcher_core::export::write_josm(&plan, &tmp).map_err(err)?;
+    let xml = std::fs::read_to_string(&tmp).map_err(err)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(JosmShare { xml, report: ExportReport { path: name, modified, kept: plan.kept.clone(), skipped: plan.skipped.clone() } })
+}
+
+#[tauri::command]
+fn josm_shared(app: AppHandle) -> Result<(), String> {
+    mark_exported(&app)
+}
+
+#[tauri::command]
+async fn upload(app: AppHandle, comment: String, server: String) -> Result<matcher_core::export::UploadResult, String> {
+    let plan = current_plan(&app.state::<Shared>())?;
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let srv = matcher_core::oauth::server(&server).map_err(err)?;
+    let token = token::get(&data_dir, srv.key).ok_or_else(|| format!("Log in to {} first.", srv.label))?;
+    let progress = emitter(&app);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        matcher_core::export::upload(&plan, &comment, srv, &token, &progress)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    // A test upload changes nothing on the real map: the decisions stay pending.
+    if !result.test {
+        mark_exported(&app)?;
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+fn set_upload_server(state: State<Shared>, server: String) {
+    let dir = state.lock().unwrap().data_dir.clone();
+    save_settings(&dir, |st| st.upload_server = Some(server));
+}
+
+/// The login page to open in the browser; the code it shows goes to osm_login_code.
+#[tauri::command]
+fn osm_login_url(state: State<Shared>, server: String) -> Result<String, String> {
+    let srv = matcher_core::oauth::server(&server).map_err(err)?;
+    let (url, verifier) = matcher_core::oauth::authorize_url(srv).map_err(err)?;
+    state.lock().unwrap().login = Some((server, verifier));
+    Ok(url)
+}
+
+#[tauri::command]
+async fn osm_login_code(app: AppHandle, server: String, code: String) -> Result<String, String> {
+    let (verifier, data_dir) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        let v = match &s.login {
+            Some((k, v)) if *k == server => v.clone(),
+            _ => return Err("Start the login again.".into()),
+        };
+        (v, s.data_dir.clone())
+    };
+    let srv = matcher_core::oauth::server(&server).map_err(err)?;
+    let (token, name) = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+        let t = matcher_core::oauth::exchange(srv, &code, &verifier)?;
+        let n = matcher_core::oauth::user_name(srv, &t)?;
+        Ok((t, n))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    token::set(&data_dir, srv.key, Some(&token)).map_err(err)?;
+    app.state::<Shared>().lock().unwrap().login = None;
+    Ok(name)
+}
+
+/// The logged-in account on that server, if its saved token still works.
+#[tauri::command]
+async fn osm_user(app: AppHandle, server: String) -> Result<Option<String>, String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let srv = matcher_core::oauth::server(&server).map_err(err)?;
+    let Some(token) = token::get(&data_dir, srv.key) else { return Ok(None) };
+    tauri::async_runtime::spawn_blocking(move || matcher_core::oauth::user_name(srv, &token).ok())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn osm_logout(state: State<Shared>, server: String) -> Result<(), String> {
+    let dir = state.lock().unwrap().data_dir.clone();
+    token::set(&dir, &server, None).map_err(err)
+}
+
+/// Reads OSM changes since the extract into its status file and
 /// checks the objects exported from here on the OSM API.
 #[tauri::command]
 async fn update_status(app: AppHandle) -> Result<matcher_core::status::UpdateReport, String> {
-    let (pbf, index, check) = {
+    let (status, pbf, index, check) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
         let none = || "open an extract first".to_string();
@@ -210,10 +446,11 @@ async fn update_status(app: AppHandle) -> Result<matcher_core::status::UpdateRep
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        (s.pbf.clone().ok_or_else(none)?, s.index.clone().ok_or_else(none)?, check)
+        let pbf = s.pbf.clone().ok_or_else(none)?;
+        (status_file(&s.data_dir, &pbf), pbf, s.index.clone().ok_or_else(none)?, check)
     };
     let progress = emitter(&app);
-    tauri::async_runtime::spawn_blocking(move || matcher_core::status::update(&pbf, &index, &check, &progress))
+    tauri::async_runtime::spawn_blocking(move || matcher_core::status::update(&pbf, &status, &index, &check, &progress))
         .await
         .map_err(err)?
         .map_err(err)
@@ -268,10 +505,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             start_info,
+            about_info,
             open_pbf,
             analyze,
             set_decision,
-            export,
+            prepare_save,
+            upload_xml,
+            save_josm,
+            josm_share,
+            josm_shared,
+            upload,
+            set_upload_server,
+            osm_login_url,
+            osm_login_code,
+            osm_user,
+            osm_logout,
             update_status,
             image_categories,
             josm_open_file,

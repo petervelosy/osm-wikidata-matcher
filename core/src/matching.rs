@@ -390,6 +390,26 @@ pub fn is_line(class_tags: &[String]) -> bool {
     class_tags.iter().any(|t| t.starts_with("route=") || t.starts_with("route_master="))
 }
 
+/// Wikipedias by readership, roughly (Wikimedia page view statistics): without
+/// a local article these are offered first, the rest alphabetically after
+/// them. By article count Cebuano would lead, with bot-written stubs few read.
+const READ_WIKIPEDIAS: &[&str] = &["en", "de", "fr", "es", "it", "ru", "ja", "zh", "pt", "pl", "nl"];
+
+/// The item's articles as "lang:title": the area's language, then the most
+/// read Wikipedias, then the rest.
+fn wikipedia_values(item: &WdItem, primary_lang: &str) -> Vec<String> {
+    let rank = |l: &str| {
+        if l == primary_lang {
+            0
+        } else {
+            READ_WIKIPEDIAS.iter().position(|r| *r == l).map_or(READ_WIKIPEDIAS.len() + 1, |i| i + 1)
+        }
+    };
+    let mut all: Vec<(&String, &String)> = item.sitelinks.iter().collect();
+    all.sort_by_key(|(l, _)| rank(l)); // stable: alphabetical within a rank
+    all.into_iter().map(|(l, t)| format!("{l}:{t}")).collect()
+}
+
 pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind, line: bool) -> Vec<ProposedTag> {
     let company = kind == ItemKind::Company;
     let mut out = vec![ProposedTag {
@@ -400,12 +420,11 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind, line: bo
         ..Default::default()
     }];
     if !item.sitelinks.is_empty() {
-        let all: Vec<String> = item.sitelinks.iter().map(|(l, t)| format!("{l}:{t}")).collect();
-        // OSM wiki: link the article in the local language; other languages only when it lacks one.
-        let (value, on) = match item.sitelinks.get(primary_lang) {
-            Some(t) => (format!("{primary_lang}:{t}"), true),
-            None => (all[0].clone(), false),
-        };
+        let all = wikipedia_values(item, primary_lang);
+        // OSM wiki: link the article in the local language. Without one, English
+        // is ticked too (most readers); other languages are offered unticked.
+        let on = item.sitelinks.contains_key(primary_lang) || item.sitelinks.contains_key("en");
+        let value = all[0].clone();
         out.push(ProposedTag {
             key: if company { "operator:wikipedia" } else { "wikipedia" }.into(),
             alternatives: all.into_iter().filter(|a| *a != value).collect(),
@@ -417,20 +436,6 @@ pub fn proposed_tags(item: &WdItem, primary_lang: &str, kind: ItemKind, line: bo
     // The company's pictures, founders and parents say nothing about the building.
     if company {
         return out;
-    }
-    // An institution's inception is its founding: the University of Salzburg
-    // dates from 1622, its faculty building from 2006.
-    if kind == ItemKind::Thing {
-        if let Some(first) = item.inception.first() {
-            out.push(ProposedTag {
-                key: "start_date".into(),
-                value: first.clone(),
-                alternatives: item.inception[1..].to_vec(),
-                // Two dates on Wikidata (built, rebuilt): the mapper picks.
-                default_on: item.inception.len() == 1,
-                ..Default::default()
-            });
-        }
     }
     // OSM wiki: prefer the object's own Commons category over a single file.
     let mut commons: Vec<String> = Vec::new();
@@ -545,6 +550,76 @@ const SECONDARY: &[(&str, &[&str], bool)] = &[
     ("network:wikidata", &["P16", "P361"], true),
 ];
 
+/// Where an item without coordinates may be, from the place that puts it in
+/// the area: inside that place's OSM outline, or near it when it is a street
+/// or a building.
+#[derive(Debug)]
+enum Region {
+    Inside(Vec<Vec<Coord>>),
+    Near(Vec<Geometry>, f64),
+}
+
+impl Region {
+    /// Any point of the object counts: a bus route or a stream that runs
+    /// through the village is the village's too, wherever its middle lies.
+    fn contains(&self, f: &Feature) -> bool {
+        let mut points = std::iter::once(f.center).chain(vertices(&f.geom));
+        match self {
+            Region::Inside(rings) => points.any(|p| geom::polygon_contains(rings, &[], p)),
+            Region::Near(gs, r) => points.any(|p| gs.iter().any(|g| geom::distance_m(g, p) <= *r)),
+        }
+    }
+}
+
+fn vertices(g: &Geometry) -> Box<dyn Iterator<Item = Coord> + '_> {
+    match g {
+        Geometry::Point(p) => Box::new(std::iter::once(*p)),
+        Geometry::Line(l) => Box::new(l.iter().copied()),
+        Geometry::Polygon(rs) | Geometry::Lines(rs) => Box::new(rs.iter().flatten().copied()),
+    }
+}
+
+/// The region of container `q`; None for the analysed area itself or a place
+/// nothing locates (then the whole area). A place without geometry hands over
+/// to what contains it (P131).
+fn container_region(
+    q: &str,
+    area_q: Option<&str>,
+    wd: &WdData,
+    features: &[Feature],
+    by_wikidata: &HashMap<&str, Vec<usize>>,
+    settings: &Settings,
+    depth: usize,
+) -> Option<Region> {
+    if Some(q) == area_q || depth > 5 {
+        return None;
+    }
+    if let Some(fs) = by_wikidata.get(q) {
+        let rings: Vec<Vec<Coord>> = fs
+            .iter()
+            .filter_map(|&i| match &features[i].geom {
+                Geometry::Polygon(r) => Some(r.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !rings.is_empty() {
+            return Some(Region::Inside(rings));
+        }
+        // No outline: a street or a building holds what is at it. A point says
+        // nothing of how far a place reaches (villages and neighbourhoods can be
+        // large), nor do a mountain range's line or the pieces of a boundary the
+        // extract cuts: what contains the place decides.
+        if fs.iter().all(|&i| ["highway", "building"].iter().any(|k| features[i].tags.contains_key(*k))) {
+            return Some(Region::Near(fs.iter().map(|&i| features[i].geom.clone()).collect(), settings.radius_m));
+        }
+    }
+    // Not in OSM with an outline (a parish, a museum, a town outside the
+    // extract): the place that contains it (P131), or the whole area.
+    let c = wd.containers.get(q)?;
+    c.parents.iter().find_map(|p| container_region(p, area_q, wd, features, by_wikidata, settings, depth + 1))
+}
+
 pub fn build_session(
     area: Area,
     features: Vec<Feature>,
@@ -578,6 +653,13 @@ pub fn build_session(
 
     let names = NameIndex::new(&features);
     let addresses = AddressIndex::new(&features);
+    let mut by_wikidata: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in features.iter().enumerate() {
+        for q in f.tags.get("wikidata").into_iter().flat_map(|v| v.split(';')) {
+            by_wikidata.entry(q.trim()).or_default().push(i);
+        }
+    }
+    let area_q = area.tags.get("wikidata").map(String::as_str);
 
     for item in &wd.items {
         let classes: Vec<&WdClass> = item.classes.iter().filter_map(|c| wd.classes.get(c)).collect();
@@ -641,6 +723,15 @@ pub fn build_session(
             let mut v = names.lookup(&item.names, &scorer);
             if let Some(a) = &item.address {
                 v.extend(addresses.lookup(a));
+            }
+            // Placed through a village, a suburb or a street: only what lies
+            // there (Catholic church of village A, not of village B).
+            if let Some(region) = item
+                .located_via
+                .as_deref()
+                .and_then(|q| container_region(q, area_q, wd, &features, &by_wikidata, settings, 0))
+            {
+                v.retain(|&i| region.contains(&features[i]));
             }
             v.extend(item.osm_ids.iter().filter_map(|r| by_ref.get(r).copied()));
             v
@@ -1030,6 +1121,7 @@ fn address_matches(address: &str, f: &Feature) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wikidata::Container;
 
     fn feature(tags: &[(&str, &str)]) -> Feature {
         Feature {
@@ -1065,6 +1157,67 @@ mod tests {
     }
 
     #[test]
+    fn placed_through_a_village() {
+        // Two villages side by side, each with its Catholic church.
+        let square = |x: f64| vec![[x, 0.0], [x + 0.01, 0.0], [x + 0.01, 0.01], [x, 0.01], [x, 0.0]];
+        let village = |q: &str, x: f64| Feature {
+            geom: Geometry::Polygon(vec![square(x)]),
+            center: [x + 0.005, 0.005],
+            ..feature(&[("boundary", "administrative"), ("wikidata", q)])
+        };
+        let church = |x: f64| Feature { center: [x + 0.005, 0.005], geom: Geometry::Point([x + 0.005, 0.005]), ..feature(&[]) };
+        let county = Feature { center: [0.0, 0.0], ..feature(&[("place", "county"), ("wikidata", "QK")]) };
+        let features = vec![village("QA", 0.0), village("QB", 0.02), church(0.0), church(0.02), county];
+        let mut by_wikidata: HashMap<&str, Vec<usize>> = HashMap::new();
+        by_wikidata.insert("QA", vec![0]);
+        by_wikidata.insert("QB", vec![1]);
+        by_wikidata.insert("QK", vec![4]);
+        let mut wd = WdData {
+            items: vec![],
+            containers: HashMap::new(),
+            classes: HashMap::new(),
+            entity_labels: HashMap::new(),
+            entity_wikipedia: HashMap::new(),
+            endpoint: crate::wikidata::Endpoint::QLever,
+        };
+        let s = Settings::default();
+        let region = |q: &str, wd: &WdData| container_region(q, Some("QD"), wd, &features, &by_wikidata, &s, 0);
+        let a = region("QA", &wd).unwrap();
+        assert!(a.contains(&features[2]), "village A's church");
+        assert!(!a.contains(&features[3]), "not village B's");
+        // A bus route from village B ending in village A: its middle is outside A, it still runs through.
+        let route = Feature {
+            center: [0.025, 0.005],
+            geom: Geometry::Line(vec![[0.035, 0.005], [0.005, 0.005]]),
+            ..feature(&[("type", "route")])
+        };
+        assert!(a.contains(&route), "a line through the village");
+        // The analysed area itself places anywhere, and so does a county known
+        // only by its point (Baranya placing Patacsi-vízfolyás in the Pécs district).
+        assert!(region("QD", &wd).is_none());
+        assert!(region("QK", &wd).is_none());
+        // A parish with no geometry hands over to its village (P131).
+        wd.containers.insert("QP".into(), Container { parents: vec!["QB".into()] });
+        let p = region("QP", &wd).unwrap();
+        assert!(p.contains(&features[3]) && !p.contains(&features[2]));
+        // A neighbourhood known only by its point: its village's outline, however
+        // far from the point (and a gallery placed in it: the same).
+        let mut features = features;
+        features.push(Feature { center: [0.001, 0.001], ..feature(&[("place", "neighbourhood"), ("wikidata", "QN")]) });
+        by_wikidata.insert("QN", vec![5]);
+        wd.containers.insert("QN".into(), Container { parents: vec!["QA".into()] });
+        wd.containers.insert("QG".into(), Container { parents: vec!["QN".into()] });
+        let region = |q: &str, wd: &WdData| container_region(q, Some("QD"), wd, &features, &by_wikidata, &s, 0);
+        for q in ["QN", "QG"] {
+            let r = region(q, &wd).unwrap();
+            assert!(r.contains(&features[2]) && !r.contains(&features[3]), "{q}");
+        }
+        // A point with nothing around it known: the whole area.
+        wd.containers.insert("QC".into(), Container { parents: vec![] });
+        assert!(region("QC", &wd).is_none());
+    }
+
+    #[test]
     fn coarse_coordinates() {
         // Isten-hegy (Q26232450): 47°53′N 19°25′E from GeoNames.
         let s = coarse_slack_m(&[[19.416666666667, 47.883333333333]]);
@@ -1074,17 +1227,25 @@ mod tests {
     }
 
     #[test]
-    fn dates() {
-        use crate::wikidata::osm_date;
-        assert_eq!(osm_date("1876-08-20T00:00:00Z", 11).as_deref(), Some("1876-08-20"));
-        assert_eq!(osm_date("+1848-07-01T00:00:00Z", 10).as_deref(), Some("1848-07"));
-        // Before the Gregorian calendar only the year is safe.
-        assert_eq!(osm_date("1163-05-03T00:00:00Z", 11).as_deref(), Some("1163"));
-        assert_eq!(osm_date("1855-01-01T00:00:00Z", 8).as_deref(), Some("1850s"));
-        assert_eq!(osm_date("1700-01-01T00:00:00Z", 7).as_deref(), Some("C17"));
-        assert_eq!(osm_date("1701-01-01T00:00:00Z", 7).as_deref(), Some("C18"));
-        assert_eq!(osm_date("-0300-01-01T00:00:00Z", 9), None);
-        assert_eq!(osm_date("1000-01-01T00:00:00Z", 6), None);
+    fn wikipedia_without_local_article() {
+        let mut it = WdItem { qid: "Q26233656".into(), ..Default::default() };
+        for (l, t) in [("ceb", "Asszonytó"), ("eo", "Asszony-tó"), ("de", "Asszony-tó"), ("en", "Asszony Lake")] {
+            it.sitelinks.insert(l.into(), t.into());
+        }
+        let wp = |it: &WdItem, lang: &str| {
+            proposed_tags(it, lang, ItemKind::Thing, false).into_iter().find(|t| t.key == "wikipedia").unwrap()
+        };
+        let t = wp(&it, "hu");
+        assert_eq!(t.value, "en:Asszony Lake");
+        assert!(t.default_on, "English without a local article");
+        assert_eq!(t.alternatives, vec!["de:Asszony-tó", "ceb:Asszonytó", "eo:Asszony-tó"]);
+        let t = wp(&it, "eo");
+        assert_eq!(t.value, "eo:Asszony-tó");
+        assert!(t.default_on);
+        it.sitelinks.remove("en");
+        let t = wp(&it, "hu");
+        assert_eq!(t.value, "de:Asszony-tó");
+        assert!(!t.default_on, "neither local nor English");
     }
 
     #[test]
@@ -1097,7 +1258,6 @@ mod tests {
         };
         let mut it = WdItem { qid: "Q306566".into(), ..Default::default() };
         it.sitelinks.insert("de".into(), "Bundesrechenzentrum".into());
-        it.inception = vec!["1997".into()];
         it.commons_category = Some("Bundesrechenzentrum".into());
         let business = class("Q4830453", "business", &[]);
         assert_eq!(item_kind(&it, &[&business], &[]), ItemKind::Company);
@@ -1111,12 +1271,8 @@ mod tests {
         // A listed building of a company is the building.
         it.heritage = true;
         assert_ne!(item_kind(&it, &[&business], &[]), ItemKind::Company);
-        // An institution keeps wikidata but not its founding date.
         let school = class("Q3914", "organization", &["amenity=school"]);
         assert_eq!(item_kind(&it, &[&school], &["amenity=school".into()]), ItemKind::Organisation);
-        assert!(proposed_tags(&it, "de", ItemKind::Organisation, false).iter().all(|t| t.key != "start_date"));
-        let thing = proposed_tags(&it, "de", ItemKind::Thing, false);
-        assert_eq!(thing.iter().find(|t| t.key == "start_date").map(|t| (t.value.as_str(), t.default_on)), Some(("1997", true)));
     }
 
     #[test]

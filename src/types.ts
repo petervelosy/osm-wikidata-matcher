@@ -175,6 +175,7 @@ export interface StartInfo {
   last_relation: number | null;
   decisions: Record<string, Decision>;
   autorun: string | null;
+  mobile: boolean;
 }
 
 export interface Skipped {
@@ -188,7 +189,36 @@ export interface ExportReport {
   modified: number;
   kept: Skipped[];
   skipped: Skipped[];
-  changeset_comment: string;
+}
+
+/** One element as it is on OSM now and as it will be. */
+export interface Change {
+  osm: OsmRef;
+  /** Decisions adding tags here: Q-ids or tag suggestion ids. */
+  sources: string[];
+  version: number;
+  before: Record<string, string>;
+  after: Record<string, string>;
+}
+
+export interface Review {
+  changes: Change[];
+  kept: Skipped[];
+  skipped: Skipped[];
+  servers: { key: string; label: string; test: boolean }[];
+  server: string;
+}
+
+export interface UploadXml {
+  changeset: string;
+  osmchange: string;
+}
+
+export interface UploadResult {
+  changeset: number;
+  url: string;
+  elements: number;
+  test: boolean;
 }
 
 export interface Progress {
