@@ -120,11 +120,32 @@ struct AboutInfo {
     version: String,
     /// The App Store build number (CFBundleVersion); none outside Xcode builds.
     build: Option<String>,
+    /// The icon as the system draws it (on the Mac with its glass rim), as a
+    /// PNG data URL; none on iOS, where the page shows its own.
+    icon: Option<String>,
 }
 
 #[tauri::command]
 fn about_info(app: AppHandle) -> AboutInfo {
-    AboutInfo { version: app.package_info().version.to_string(), build: bundle_build() }
+    AboutInfo { version: app.package_info().version.to_string(), build: bundle_build(), icon: app_icon() }
+}
+
+#[cfg(target_os = "macos")]
+fn app_icon() -> Option<String> {
+    use base64::Engine;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
+    use objc2_foundation::{NSBundle, NSDictionary, NSSize};
+    let img = NSWorkspace::sharedWorkspace().iconForFile(&NSBundle::mainBundle().bundlePath());
+    img.setSize(NSSize::new(192.0, 192.0));
+    let tiff = img.TIFFRepresentation()?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.to_vec())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_icon() -> Option<String> {
+    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]

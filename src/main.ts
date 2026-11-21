@@ -1319,12 +1319,12 @@ const CREDITS: [string, string, string][] = [
 ];
 
 async function showAbout() {
-  const a = await invoke<{ version: string; build: string | null }>("about_info");
+  const a = await invoke<{ version: string; build: string | null; icon: string | null }>("about_info");
   const dlg = $("report-dialog") as HTMLDialogElement;
   dlg.className = "about";
   dlg.innerHTML = `
     <div class="about-head">
-      <img src="${iconUrl}" alt="" width="96" height="96" />
+      <img src="${a.icon ?? iconUrl}" alt="" width="96" height="96" />
       <h2>Basilical Map Enricher</h2>
       <p class="muted">Version ${esc(a.version)}${a.build ? ` (${esc(a.build)})` : ""}</p>
       <p>Adds Wikidata, Wikipedia and Wikimedia Commons links to OpenStreetMap objects.</p>
