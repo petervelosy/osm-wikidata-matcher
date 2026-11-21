@@ -121,6 +121,18 @@ pub fn header_replication(path: &Path) -> Option<(String, u64)> {
     None
 }
 
+/// The extract's bounding box from its header: (south, west, north, east).
+pub fn header_bbox(path: &Path) -> Option<(f64, f64, f64, f64)> {
+    let mut reader = BlobReader::from_path(path).ok()?;
+    let blob = reader.next()?.ok()?;
+    if let Ok(BlobDecode::OsmHeader(h)) = blob.decode() {
+        let b = h.bbox()?;
+        // osmpbf's docs swap top and bottom; order them here.
+        return Some((b.bottom.min(b.top), b.left.min(b.right), b.bottom.max(b.top), b.left.max(b.right)));
+    }
+    None
+}
+
 pub fn header_timestamp(path: &Path) -> Option<String> {
     let mut reader = BlobReader::from_path(path).ok()?;
     let blob = reader.next()?.ok()?;

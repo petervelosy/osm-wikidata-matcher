@@ -220,6 +220,11 @@ subclass chain.
   - **Update feed:** the extract's own update feed (named in the `.pbf`
     header; Geofabrik publishes one change file a day), covering every mapper's
     edits. It runs about a day behind.
+  - **Since the feed:** OSM's own hourly and minutely change files fill the
+    time from the feed's end to now (about 5 MB an hour, worldwide; kept only
+    until the feed catches up).
+  - **On opening:** the update also runs when an extract is opened, so edits
+    made since it was cut count from the start, from whichever computer.
   - **Your own exports:** the OSM API is asked about the objects you exported
     from this app, so your uploads show at once.
   - `bme status <pbf>` does the same from the command line.

@@ -67,8 +67,9 @@ fn main() -> Result<()> {
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
             let r = matcher_core::status::update(pbf, &matcher_core::status::status_path(pbf), &ix, &[], &progress)?;
             eprintln!(
-                "{} diffs applied, data up to {}, {} changed elements tracked in {}",
+                "{} feed and {} planet diffs applied, data up to {}, {} changed elements tracked in {}",
                 r.diffs_applied,
+                r.recent_diffs,
                 r.data_timestamp.as_deref().unwrap_or("?"),
                 r.changed_elements,
                 matcher_core::status::status_path(pbf).display()

@@ -4,7 +4,8 @@
 //! sandbox keeps out of the extract's folder.
 //!
 //! Sources: the extract's replication feed (Geofabrik daily diffs; every
-//! mapper's edits, a day behind) and the OSM API for the objects exported
+//! mapper's edits, a day behind), then OSM's own hourly and minutely diffs
+//! from where the feed ends to now, and the OSM API for the objects exported
 //! from this app (immediate).
 
 use crate::model::*;
@@ -13,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,11 +36,43 @@ pub struct StatusFile {
     /// or None when deleted. Elements are listed when they now carry such
     /// tags or carried a wikidata tag in the extract.
     pub changes: BTreeMap<OsmRef, Option<Tags>>,
+    /// Edits newer than the feed, from the planet's diffs and the API. They
+    /// override `changes`, and each is dropped once the feed has caught up
+    /// with it: the planet's diffs are worldwide, so only the gap is kept.
+    #[serde(default)]
+    pub recent: BTreeMap<OsmRef, Recent>,
+    /// Data time the planet's diffs were read to.
+    #[serde(default)]
+    pub recent_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recent {
+    /// The wikidata-related tags, None when deleted.
+    pub tags: Option<Tags>,
+    /// When the element got this state ("2026-11-21T10:00:00Z").
+    pub at: String,
+}
+
+impl StatusFile {
+    /// Data time of the newest OSM edits taken in.
+    pub fn edits_to(&self) -> Option<String> {
+        self.data_timestamp.clone().max(self.recent_to.clone())
+    }
+
+    /// `changes` with `recent` over them.
+    fn merged(&self) -> BTreeMap<&OsmRef, &Option<Tags>> {
+        let mut m: BTreeMap<&OsmRef, &Option<Tags>> = self.changes.iter().collect();
+        m.extend(self.recent.iter().map(|(r, e)| (r, &e.tags)));
+        m
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateReport {
     pub diffs_applied: u64,
+    /// Planet diff files read for the time since the feed.
+    pub recent_diffs: u64,
     pub data_timestamp: Option<String>,
     pub api_checked: usize,
     pub changed_elements: usize,
@@ -124,13 +157,24 @@ fn diff_path(seq: u64) -> String {
     format!("{:03}/{:03}/{:03}", seq / 1_000_000, (seq / 1000) % 1000, seq % 1000)
 }
 
-/// Every element in an .osc file: (ref, tags) or (ref, None) when deleted.
-fn parse_osc(bytes: &[u8]) -> Result<Vec<(OsmRef, Option<Tags>)>> {
+/// An element in an .osc file.
+#[derive(Debug, PartialEq)]
+struct OscElement {
+    r: OsmRef,
+    /// None when deleted.
+    tags: Option<Tags>,
+    at: Option<String>,
+    /// A node's (lat, lon).
+    pos: Option<(f64, f64)>,
+}
+
+/// Every element in an .osc file.
+fn parse_osc(bytes: &[u8]) -> Result<Vec<OscElement>> {
     let mut reader = quick_xml::Reader::from_reader(BufReader::new(GzDecoder::new(bytes)));
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut deleting = false;
-    let mut cur: Option<(OsmRef, Tags)> = None;
+    let mut cur: Option<OscElement> = None;
     loop {
         let ev = reader.read_event_into(&mut buf)?;
         let (start, empty) = match &ev {
@@ -143,26 +187,33 @@ fn parse_osc(bytes: &[u8]) -> Result<Vec<(OsmRef, Option<Tags>)>> {
                 b"delete" => deleting = true,
                 b"create" | b"modify" => deleting = false,
                 n @ (b"node" | b"way" | b"relation") => {
-                    let id = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == b"id")
-                        .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<i64>().ok());
+                    let (mut id, mut at, mut lat, mut lon) = (None, None, None, None);
+                    for a in e.attributes().flatten() {
+                        let v = std::str::from_utf8(&a.value).ok();
+                        match a.key.as_ref() {
+                            b"id" => id = v.and_then(|v| v.parse::<i64>().ok()),
+                            b"timestamp" => at = v.map(String::from),
+                            b"lat" => lat = v.and_then(|v| v.parse::<f64>().ok()),
+                            b"lon" => lon = v.and_then(|v| v.parse::<f64>().ok()),
+                            _ => {}
+                        }
+                    }
                     if let Some(id) = id {
                         let r = match n {
                             b"node" => OsmRef::node(id),
                             b"way" => OsmRef::way(id),
                             _ => OsmRef::relation(id),
                         };
+                        let el = OscElement { r, tags: (!deleting).then(Tags::new), at, pos: lat.zip(lon) };
                         if empty {
-                            out.push((r, if deleting { None } else { Some(Tags::new()) }));
+                            out.push(el);
                         } else {
-                            cur = Some((r, Tags::new()));
+                            cur = Some(el);
                         }
                     }
                 }
                 b"tag" => {
-                    if let Some((_, tags)) = cur.as_mut() {
+                    if let Some(tags) = cur.as_mut().and_then(|c| c.tags.as_mut()) {
                         let (mut k, mut v) = (None, None);
                         for a in e.attributes().flatten() {
                             let val = a.unescape_value().map(|c| c.to_string()).ok();
@@ -182,8 +233,8 @@ fn parse_osc(bytes: &[u8]) -> Result<Vec<(OsmRef, Option<Tags>)>> {
         }
         match ev {
             Event::End(e) if matches!(e.name().as_ref(), b"node" | b"way" | b"relation") => {
-                if let Some((r, tags)) = cur.take() {
-                    out.push((r, if deleting { None } else { Some(tags) }));
+                if let Some(el) = cur.take() {
+                    out.push(el);
                 }
             }
             Event::Eof => break,
@@ -239,10 +290,10 @@ pub fn update(
                 .error_for_status()
                 .with_context(|| format!("downloading diff {seq}"))?
                 .bytes()?;
-            for (r, tags) in parse_osc(&bytes)? {
-                let tags = tags.map(|t| subset(&t));
-                if keep(&r, &tags, &st) {
-                    st.changes.insert(r, tags);
+            for el in parse_osc(&bytes)? {
+                let tags = el.tags.map(|t| subset(&t));
+                if keep(&el.r, &tags, &st) {
+                    st.changes.insert(el.r, tags);
                 }
             }
             st.sequence = Some(seq);
@@ -257,30 +308,121 @@ pub fn update(
         bail!("this extract has no update feed in its header; only exported objects can be checked");
     }
 
-    // The feed is a day behind; ask the API about what was exported from here.
+    // The feed is a day behind: the planet's diffs cover the rest. What the
+    // feed now covers is dropped from them.
+    let mut recent_diffs = 0;
+    if let Some(feed_to) = st.data_timestamp.clone() {
+        st.recent.retain(|_, e| e.at > feed_to);
+        let from = st.recent_to.clone().filter(|t| *t > feed_to).unwrap_or(feed_to.clone());
+        let bbox = pbf::header_bbox(pbf_path);
+        let client = client()?;
+        recent_diffs = read_planet(&client, &from, progress, |el| {
+            let tags = el.tags.map(|t| subset(&t));
+            let outside = match (el.pos, bbox) {
+                (Some((lat, lon)), Some((s, w, n, e))) => !(s..=n).contains(&lat) || !(w..=e).contains(&lon),
+                _ => false,
+            };
+            // The first hour starts before the feed's end; the feed has those.
+            let at = el.at.unwrap_or_default();
+            if at <= feed_to || outside || !keep(&el.r, &tags, &st) || st.recent.get(&el.r).is_some_and(|e| e.at >= at) {
+                return;
+            }
+            st.recent.insert(el.r, Recent { tags, at });
+        })
+        .map(|(n, to)| {
+            st.recent_to = Some(to);
+            n
+        })?;
+    }
+
+    // Ask the API about what was exported from here: current to the second.
     if !check.is_empty() {
+        let now = iso(crate::now_secs() as i64);
         for (r, tags) in crate::export::current_tags(check, progress)? {
-            st.changes.insert(r, tags.map(|t| subset(&t)));
+            st.recent.insert(r, Recent { tags: tags.map(|t| subset(&t)), at: now.clone() });
         }
     }
     st.checked_at = crate::now_secs();
     save(path, &st)?;
     Ok(UpdateReport {
         diffs_applied,
-        data_timestamp: st.data_timestamp.clone(),
+        recent_diffs,
+        data_timestamp: st.edits_to(),
         api_checked: check.len(),
-        changed_elements: st.changes.len(),
+        changed_elements: st.merged().len(),
     })
+}
+
+const PLANET: &str = "https://planet.openstreetmap.org/replication";
+/// Beyond this the feed itself is stuck; hours of worldwide diffs would not help.
+const MAX_GAP_HOURS: i64 = 72;
+
+/// Reads the planet's diffs from data time `from` to now: whole hours, then
+/// the minutes since the last hour. `each` gets every element; overlaps are
+/// left to it. Returns the files read and the data time reached.
+fn read_planet(
+    client: &reqwest::blocking::Client,
+    from: &str,
+    progress: ProgressFn,
+    mut each: impl FnMut(OscElement),
+) -> Result<(u64, String)> {
+    let from_s = parse_iso(from).context("feed time")?;
+    let (hour, hour_ts) = read_state(client, &format!("{PLANET}/hour/state.txt"))?;
+    let (minute, minute_ts) = read_state(client, &format!("{PLANET}/minute/state.txt"))?;
+    let hour_s = hour_ts.as_deref().and_then(parse_iso).context("planet hour state without time")?;
+    let minute_s = minute_ts.as_deref().and_then(parse_iso).context("planet minute state without time")?;
+    if minute_s - from_s > MAX_GAP_HOURS * 3600 {
+        bail!("the extract's update feed ends at {from}; download a newer extract");
+    }
+    // Hour diff h holds (time(h) - 1 h, time(h)]; minute diffs likewise.
+    let mut files: Vec<String> = Vec::new();
+    if hour_s > from_s {
+        let first = hour - ((hour_s - from_s) / 3600) as u64;
+        files.extend((first..=hour).map(|h| format!("{PLANET}/hour/{}.osc.gz", diff_path(h))));
+    }
+    let start = hour_s.max(from_s);
+    if minute_s > start {
+        let first = minute - ((minute_s - start) / 60) as u64;
+        files.extend((first..=minute).map(|m| format!("{PLANET}/minute/{}.osc.gz", diff_path(m))));
+    }
+    let total = files.len();
+    for (i, url) in files.iter().enumerate() {
+        report(progress, &format!("Reading today's OSM changes {} of {total}", i + 1), Some(i as f32 / total as f32));
+        let bytes = client.get(url).send()?.error_for_status().with_context(|| format!("downloading {url}"))?.bytes()?;
+        parse_osc(&bytes)?.into_iter().for_each(&mut each);
+    }
+    Ok((total as u64, minute_ts.unwrap_or_default()))
+}
+
+/// "2026-11-21T10:00:00Z" -> Unix seconds.
+fn parse_iso(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let secs = n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?;
+    // Days-from-civil (Howard Hinnant), the inverse of pbf::format_unix.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + secs)
+}
+
+/// Unix seconds -> "2026-11-21T10:00:00Z".
+fn iso(secs: i64) -> String {
+    let label = pbf::format_unix(secs); // "2026-11-21 10:00 UTC"
+    format!("{}T{}:{:02}Z", &label[..10], &label[11..16], secs.rem_euclid(60))
 }
 
 /// Rewrites the index's wikidata links with the changes.
 pub fn apply_to_index(index: &mut FileIndex, st: &StatusFile) {
-    let changed: HashSet<&OsmRef> = st.changes.keys().collect();
+    let merged = st.merged();
+    let changed: HashSet<&OsmRef> = merged.keys().copied().collect();
     for refs in index.wikidata.values_mut() {
         refs.retain(|r| !changed.contains(r));
     }
     index.wikidata.retain(|_, v| !v.is_empty());
-    for (r, tags) in &st.changes {
+    for (r, tags) in merged {
         let Some(q) = tags.as_ref().and_then(|t| t.get("wikidata")) else { continue };
         for q in q.split(';').map(str::trim).filter(|q| q.starts_with('Q')) {
             index.wikidata.entry(q.to_string()).or_default().push(*r);
@@ -290,7 +432,7 @@ pub fn apply_to_index(index: &mut FileIndex, st: &StatusFile) {
 
 /// Replaces the wikidata-related tags of changed features; drops deleted ones.
 pub fn apply_to_features(features: &mut Vec<Feature>, st: &StatusFile) {
-    let by: HashMap<&OsmRef, &Option<Tags>> = st.changes.iter().collect();
+    let by = st.merged();
     features.retain(|f| !matches!(by.get(&f.osm), Some(None)));
     for f in features.iter_mut() {
         if let Some(Some(tags)) = by.get(&f.osm) {
@@ -348,9 +490,37 @@ mod tests {
     }
 
     #[test]
+    fn recent_edits_override_the_feed() {
+        let mut ix = FileIndex {
+            path: String::new(),
+            size: 0,
+            modified: 0,
+            boundaries: vec![],
+            wikidata: [("Q1".to_string(), vec![OsmRef::node(1)])].into(),
+            timestamp: None,
+        };
+        let mut st = StatusFile::default();
+        // The feed still has n1 on Q1; today it moved to Q7.
+        st.changes.insert(OsmRef::node(1), Some([("wikidata".to_string(), "Q1".to_string())].into()));
+        let tags = Some([("wikidata".to_string(), "Q7".to_string())].into());
+        st.recent.insert(OsmRef::node(1), Recent { tags, at: "2026-11-21T10:00:00Z".into() });
+        apply_to_index(&mut ix, &st);
+        assert!(!ix.wikidata.contains_key("Q1"));
+        assert_eq!(ix.wikidata["Q7"], vec![OsmRef::node(1)]);
+    }
+
+    #[test]
+    fn iso_times() {
+        for t in ["2026-11-21T10:00:00Z", "2024-02-29T23:59:59Z", "1970-01-01T00:00:00Z"] {
+            assert_eq!(iso(parse_iso(t).unwrap()), t);
+        }
+        assert_eq!(parse_iso("2026-11-20T21:21:21Z").unwrap() - parse_iso("2026-11-20T20:21:21Z").unwrap(), 3600);
+    }
+
+    #[test]
     fn parses_osc() {
         let xml = r#"<osmChange version="0.6">
-          <modify><node id="1" version="2" lat="0" lon="0"><tag k="wikidata" v="Q5"/><tag k="name" v="A &amp; B"/></node></modify>
+          <modify><node id="1" version="2" timestamp="2026-11-21T10:00:00Z" lat="47.5" lon="19.0"><tag k="wikidata" v="Q5"/><tag k="name" v="A &amp; B"/></node></modify>
           <create><way id="2" version="1"><nd ref="1"/></way></create>
           <delete><relation id="3" version="4"/></delete>
         </osmChange>"#;
@@ -358,9 +528,11 @@ mod tests {
         gz.write_all(xml.as_bytes()).unwrap();
         let out = parse_osc(&gz.finish().unwrap()).unwrap();
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0].0, OsmRef::node(1));
-        assert_eq!(out[0].1.as_ref().unwrap().get("name").unwrap(), "A & B");
-        assert_eq!(out[1], (OsmRef::way(2), Some(Tags::new())));
-        assert_eq!(out[2], (OsmRef::relation(3), None));
+        assert_eq!(out[0].r, OsmRef::node(1));
+        assert_eq!(out[0].tags.as_ref().unwrap().get("name").unwrap(), "A & B");
+        assert_eq!(out[0].at.as_deref(), Some("2026-11-21T10:00:00Z"));
+        assert_eq!(out[0].pos, Some((47.5, 19.0)));
+        assert_eq!((out[1].r, out[1].tags.clone()), (OsmRef::way(2), Some(Tags::new())));
+        assert_eq!((out[2].r, out[2].tags.clone()), (OsmRef::relation(3), None));
     }
 }

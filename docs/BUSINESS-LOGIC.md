@@ -35,6 +35,7 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | Language independence | rules must not list words of one language where Wikidata's data can decide |
 | Only links are written to OSM, never Wikidata's values (`start_date` was dropped) | Wikidata is CC0, but much of it comes from sources whose terms OSM cannot accept, so OSM does not copy data from it |
 | TestFlight and the Mac App Store through an Xcode project wrapping the Tauri build (`macos/`) | Xcode's automatic signing and Organizer upload, as for the Heritage app; the store requires the App Sandbox |
+| No Overpass, for anything | its slowness is why this tool exists; the status uses OSM's replication diffs instead |
 | The image's Commons categories are offered, the mapper picks | checking whose a category is cost 4–5 rate-limited requests per analysis and was still wrong one time in four; a person sees it at a glance |
 
 ## 2. Wikidata items to OSM objects
@@ -233,7 +234,17 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 - The extract's header names its replication feed (Geofabrik: daily). "Update status" reads every diff since the
   extract's sequence and keeps the objects whose `wikidata`, `wikipedia`, `wikimedia_commons` or `*:wikidata` tags
   changed, were removed, or that were deleted.
-- The feed is a day behind, so the objects exported from the app are also checked on the OSM API.
+- The feed is a day behind (Geofabrik's Hungary feed ended at 21:21 UTC the day before), so the time from its end to
+  now is read from OSM's own diffs: whole hours from `replication/hour`, then the minutes since from
+  `replication/minute`. These are worldwide: nodes outside the extract's header bounding box are dropped, ways and
+  relations (no position in a diff) kept by the same tag rule. They go into `recent` with each element's timestamp,
+  override the feed's `changes`, and are dropped once the feed's data time passes them, so only the gap stays.
+  About 5 MB per hour; a day's gap took 31 files and 11 s. Beyond 72 hours the feed itself is stuck and the update
+  stops with "download a newer extract".
+- Runs when an extract is opened as well as on "Update status", so edits made since it was cut count from the
+  start, whichever computer made them.
+- The objects exported from this app are also checked on the OSM API and go into `recent` with the time of asking.
+- Overpass is not used (Peter: its slowness is why this tool exists).
 - Saved as `<name>.status.json` and applied to every analysis of it: the app keeps it in its data folder
   (`status/`), because the sandbox lets it read the picked extract but not write next to it; the CLI keeps it next
   to the extract. The app copies a file found next to the extract when it has none.
@@ -323,3 +334,4 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 43 | A newer `hungary-latest.osm.pbf` opened under the old name (issue #6) | took over the old extract's status file: its recorded tags overrode newer data, and updates resumed at the old feed position | the status file records its extract; another extract ignores it and starts at its own sequence | `status::status_of_another_extract`; the app's file from the 18 Nov extract (3,819 changes, sequence 4974) against the 19 Nov extract: ignored, restarted at 4975 with 0 changes |
 | 44 | Several architects, artists, subjects or patron saints on one object (issue #10) | each name a row accepted on its own; the export dropped the second value for the same key as a conflict. Pécs Cathedral (Péter apostol, Pál apostol), architects Dajka Péter and Puhl Antal, subjects Szent István and Boldog Gizella | siblings accepted together from one row; `*:wikidata` values join into a list | `export::several_architects_make_one_list`; measured in the Pécs, Szentendre, Balatonfüred and Sopron districts |
 | 45 | "Szűz Mária és Szent Ányos-templom", Balatonfüred district | only Szűz Mária was looked up: "Ányos-templom" is not a capitalised word | capitalised runs read the word before a hyphenated lowercase suffix, as titled runs already did | `secondary::names_inside_other_names` |
+| 46 | Eger on another computer with the 20 Nov extract, after the day's uploads from this one | "Update status" found nothing: Geofabrik's feed ended at 21:21 UTC the day before, and the API check covers only the exports of the computer asking. The day's uploads came back as tasks | the time since the feed's end is read from the planet's hourly and minutely diffs; the update also runs when an extract is opened | `status::recent_edits_override_the_feed`, `status::iso_times`; the 19 Nov extract, Eger (r1418156): the 92 decisions (115 objects) exported after the feed's end all present; 53 items offered again (35 suggested, 18 ambiguous) and 10 tag rows become linked |

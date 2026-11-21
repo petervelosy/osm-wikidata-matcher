@@ -228,6 +228,7 @@ export interface Progress {
 
 export interface StatusReport {
   diffs_applied: number;
+  recent_diffs: number;
   data_timestamp: string | null;
   api_checked: number;
   changed_elements: number;

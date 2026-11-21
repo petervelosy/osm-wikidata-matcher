@@ -385,7 +385,7 @@ async function openFile(path: string) {
   const name = path.split(/[\\/]/).pop();
   $("file-info").innerHTML =
     `<b>${esc(name ?? path)}</b><span>${f.timestamp ? `data from ${esc(f.timestamp)}` : ""}${
-      f.status_timestamp ? `, OSM edits to ${esc(f.status_timestamp.replace("T", " ").replace(":00Z", " UTC"))}` : ""
+      f.status_timestamp ? `, OSM edits to ${esc(f.status_timestamp.replace("T", " ").replace(/:\d\dZ$/, " UTC"))}` : ""
     } · ` +
     `${f.boundaries.length} boundaries · ${f.linked_items.toLocaleString()} items already linked</span>`;
   $("file-info").title = path;
@@ -402,7 +402,7 @@ $("open-btn").addEventListener("click", async () => {
     // iOS: open the file where it is instead of copying hundreds of MB.
     fileAccessMode: "scoped",
   });
-  if (typeof path === "string") await openFile(path);
+  if (typeof path === "string" && (await openFile(path))) await updateStatus();
 });
 
 const areaInput = $("area-input") as HTMLInputElement;
@@ -1409,6 +1409,8 @@ document.addEventListener("keydown", (e) => {
   updateExportButton();
   if (info.autorun === "about") return showAbout();
   if (info.last_pbf && (await openFile(info.last_pbf))) {
+    // Autorun is for checking the screens in the simulator, offline alike.
+    if (!info.autorun) await updateStatus();
     const b = state.file?.boundaries.find((x) => x.id === info.last_relation);
     if (b) {
       chooseBoundary(b);
@@ -1786,12 +1788,14 @@ async function undoTag() {
 // ---------------------------------------------------------------------------
 // Update status from OSM
 
-$("status-btn").addEventListener("click", async () => {
+/** Brings the status file to now; also run when an extract is opened, so
+ * edits made since it was cut (from any computer) count. */
+async function updateStatus() {
   const r = await busy("Reading OSM changes", () => invoke<StatusReport>("update_status"));
   if (!r) return;
   toast(
-    `${r.diffs_applied} day${r.diffs_applied === 1 ? "" : "s"} of OSM changes read` +
-      (r.data_timestamp ? ` (to ${r.data_timestamp.replace("T", " ").replace(":00Z", " UTC")})` : "") +
+    "OSM changes read" +
+      (r.data_timestamp ? ` to ${r.data_timestamp.replace("T", " ").replace(/:\d\dZ$/, " UTC")}` : "") +
       (r.api_checked ? `, ${r.api_checked} exported objects checked` : ""),
   );
   if (state.file) await openFile(state.file.path);
@@ -1807,4 +1811,6 @@ $("status-btn").addEventListener("click", async () => {
       if (t) selectTag(t, false);
     }
   }
-});
+}
+
+$("status-btn").addEventListener("click", updateStatus);

@@ -198,7 +198,7 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
         path: path.clone(),
         boundaries: index.boundaries.clone(),
         timestamp: index.timestamp.clone(),
-        status_timestamp: matcher_core::status::load_for(Path::new(&path), &status_file(&data_dir, Path::new(&path))).and_then(|s| s.data_timestamp),
+        status_timestamp: matcher_core::status::load_for(Path::new(&path), &status_file(&data_dir, Path::new(&path))).and_then(|s| s.edits_to()),
         linked_items: index.wikidata.len(),
     };
     let state = app.state::<Shared>();
