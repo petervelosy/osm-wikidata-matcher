@@ -4,6 +4,8 @@ pub mod export;
 pub mod geom;
 pub mod matching;
 pub mod model;
+pub mod models;
+pub mod names;
 pub mod pbf;
 pub mod secondary;
 pub mod status;
@@ -122,7 +124,9 @@ pub fn analyze(
     }
     let wd = wikidata::fetch(&sparql, &area, &if opts.by_name { lookup_names(&features) } else { Vec::new() }, &langs, progress)?;
     report(progress, "Matching", None);
-    let tag_suggestions = secondary::find(&features, &area, &sparql, &langs, progress)?;
+    let mut tag_suggestions = secondary::find(&features, &area, &sparql, &langs, progress)?;
+    report(progress, "Looking up vehicle models", None);
+    tag_suggestions.extend(models::find(&features, &sparql, &langs)?);
     let keep = tag_suggestions.iter().flat_map(|t| t.members.iter().copied()).collect();
     let settings = matching::Settings { primary_lang: lang, ..Default::default() };
     let mut session = matching::build_session(area, features, &wd, index, &settings, &keep);

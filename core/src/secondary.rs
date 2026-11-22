@@ -3,6 +3,7 @@
 //! by exact label on Wikidata.
 
 use crate::model::*;
+use crate::names::words as name_words;
 use crate::wikidata::{lang_list, pick_lang, qid, values, Sparql};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -57,24 +58,6 @@ pub struct TagSuggestion {
     pub linked: bool,
 }
 
-/// Words that make a name a street (or square, park...) name.
-const STREET_WORDS: &[&str] = &[
-    // Hungarian
-    "utca", "út", "útja", "tér", "tere", "köz", "köze", "sor", "sétány", "körút", "rakpart", "lépcső", "lejtő",
-    "dűlő", "fasor", "liget", "park", "sugárút", "udvar", "lakótelep", "telep", "határút", "árok", "kert", "híd",
-    "átjáró", "ösvény", "parkja", "tanösvény", "körtér",
-    // German
-    "straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer", "steig", "damm", "markt",
-    "promenade", "hof", "park",
-    // English
-    "street", "road", "avenue", "square", "lane", "drive", "boulevard", "place", "way", "court", "bridge",
-    // Others common in the region
-    "ulica", "ulice", "trg", "náměstí", "námestie", "strada", "via", "piazza", "rue", "place", "avenue",
-];
-
-/// German style glued street words: "Goethestraße", "Schillerplatz".
-const GLUED: &[&str] = &["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer"];
-
 /// Text tags and the secondary key they feed.
 const TEXT_TAGS: &[(&str, &str)] = &[
     ("name:etymology", "name:etymology:wikidata"),
@@ -112,23 +95,73 @@ fn borrowed_name(f: &Feature) -> bool {
         || f.name().is_some_and(names_a_street)
 }
 
-/// Hungarian adjectives of street words: "Kodály Zoltán Utcai Óvoda" is the
-/// kindergarten of Kodály Zoltán Street.
-const STREET_ADJECTIVES: &[&str] =
-    &["utcai", "úti", "téri", "közi", "sori", "sétányi", "körúti", "rakparti", "fasori", "lakótelepi"];
-
-/// Words naming a road, not a park or bridge that may have its own namesake.
-const ROAD_WORDS: &[&str] = &[
-    "utca", "út", "útja", "tér", "tere", "köz", "sor", "sétány", "körút", "rakpart", "fasor", "lakótelep",
-    "straße", "strasse", "gasse", "platz", "allee", "street", "road", "avenue", "square",
-];
-
 /// The name mentions a street, so a person in it is the street's namesake.
 fn names_a_street(name: &str) -> bool {
     name.split(|c: char| c.is_whitespace() || c == '-').any(|w| {
         let w = w.to_lowercase();
-        STREET_ADJECTIVES.contains(&w.as_str()) || ROAD_WORDS.contains(&w.as_str())
+        name_words().street_adjectives.contains(w.as_str())
+            || name_words().road_words.contains(w.as_str())
+            || name_words().glued_road_words.iter().any(|g| w.strip_suffix(g).is_some_and(|stem| stem.chars().count() >= 3))
     })
+}
+
+/// Splits "Beethoven-Haus" and "Rodin-Museum" into the name and the museum word.
+fn museum_tokens(name: &str) -> Vec<&str> {
+    name.split_whitespace()
+        .flat_map(|w| match w.rsplit_once('-') {
+            Some((a, b)) if !name_words().museum_words.contains(&w.to_lowercase()) && name_words().museum_words.contains(&b.to_lowercase()) => {
+                vec![a, b]
+            }
+            _ => vec![w],
+        })
+        .collect()
+}
+
+/// The person a museum is about: its name is the person and museum words
+/// only. "Varga Imre Gyűjtemény", "Maison natale de Victor Hugo", "Musée
+/// Rodin". A topic word makes the museum only named after someone ("Kresz
+/// Géza Mentőmúzeum" is about ambulances, "Völgyes Ferenc Helytörténeti
+/// Gyűjtemény" about local history), and so does a particle before a single
+/// word ("Museo del Prado").
+fn museum_person(name: &str) -> Option<(String, Source)> {
+    let mut words = museum_tokens(name);
+    let museum = |w: &str| name_words().museum_words.contains(&w.to_lowercase());
+    let lower = |w: &str| w.to_lowercase();
+    let particle_word = |w: &str| name_words().museum_particles.contains(&lower(w));
+    let filler = |w: &str| name_words().museum_fillers.contains(&lower(w)) || particle_word(w);
+    let (mut found, mut particle) = (false, false);
+    loop {
+        let (first, last) = (words.first().copied(), words.last().copied());
+        if let Some(w) = first.filter(|w| museum(w) || found && filler(w)) {
+            found |= museum(w);
+            particle |= particle_word(w);
+            words.remove(0);
+        } else if let Some(w) = last.filter(|w| museum(w) || found && filler(w)) {
+            found |= museum(w);
+            particle |= particle_word(w);
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    // Titles: "Dr. Zsitvay Tibor".
+    while words.len() > 1 && words[0].ends_with('.') {
+        words.remove(0);
+    }
+    let caps = |w: &str| w.chars().next().is_some_and(|c| c.is_uppercase()) && w.chars().all(|c| c.is_alphabetic() || c == '-');
+    let ok = found
+        && (1..=5).contains(&words.len())
+        && words.first().is_some_and(|w| caps(w))
+        && words.last().is_some_and(|w| caps(w))
+        && words.iter().all(|w| caps(w) || name_words().name_particles.contains(*w));
+    if !ok {
+        return None;
+    }
+    match words.as_slice() {
+        [w] if !particle && w.chars().count() >= 3 => Some((w.to_string(), Source::Surname)),
+        [_] => None,
+        _ => Some((words.join(" "), Source::Name)),
+    }
 }
 
 /// The key a person's name in this object's name implies.
@@ -152,43 +185,66 @@ pub fn name_lookups(name: &str, street: bool) -> Vec<(String, Source)> {
         let mut words = words;
         if let Some(last) = words.last().copied() {
             if let Some((head, tail)) = last.rsplit_once('-') {
-                if STREET_WORDS.contains(&tail.to_lowercase().as_str()) && !head.is_empty() {
+                if name_words().street_after.contains(&tail.to_lowercase()) && !head.is_empty() {
                     words.pop();
                     words.push(head);
                     words.push(tail);
                 }
             }
         }
+        // "Goethestraße", "Van Goghstraat": the glued street word is the last word.
+        let street_word = |w: &str| name_words().street_after.contains(&w.to_lowercase());
+        let mut words = words;
+        if let Some(last) = words.last().copied().filter(|w| !street_word(w)) {
+            let lower = last.to_lowercase();
+            if let Some(g) = name_words().glued.iter().find(|g| lower.strip_suffix(g.as_str()).is_some_and(|s| !s.is_empty())) {
+                let cut = last.len() - g.len();
+                words.pop();
+                words.push(&last[..cut]);
+                words.push(&last[cut..]);
+            }
+        }
         let mut core: Vec<&str> = words.clone();
-        while core.last().is_some_and(|w| STREET_WORDS.contains(&w.to_lowercase().as_str())) {
+        while core.last().is_some_and(|w| street_word(w)) {
             core.pop();
         }
         if core.len() < words.len() && !core.is_empty() {
             let mut text = core.join(" ").trim_end_matches('-').to_string();
+            let after = words[core.len()].to_lowercase();
             // German writes "Johann-Sebastian-Bach-Straße"; a Hungarian hyphen is
             // part of the surname ("Bajcsy-Zsilinszky utca").
-            let german = GLUED.contains(&words[core.len()].to_lowercase().as_str());
-            if german {
+            if name_words().glued.contains(&after) {
                 text = text.replace('-', " ");
+            }
+            if name_words().genitive.contains(&after) && text.chars().count() > 4 {
+                if let Some(t) = text.strip_suffix('s') {
+                    text = t.to_string();
+                }
             }
             push_name(&mut out, &text);
             return out;
         }
-        // "Johann-Sebastian-Bach-Straße", "Goethestraße"
-        if words.len() == 1 {
-            let w = words[0];
-            let lower = w.to_lowercase();
-            for g in GLUED {
-                if let Some(stem) = lower.strip_suffix(g) {
-                    let stem = &w[..stem.len()];
-                    let stem = stem.trim_end_matches('-');
-                    if stem.contains('-') {
-                        out.push((stem.replace('-', " "), Source::Name));
-                    } else if stem.chars().count() >= 3 {
-                        out.push((stem.to_string(), Source::Surname));
+        // "Rue Victor Hugo", "Calle de Miguel de Cervantes". After a
+        // preposition a single word is a place or a thing: "Rue de la Gare",
+        // "Place de Metz", "Rue d'Amsterdam" (Luxembourg: 71 of 85 such rows).
+        if words.len() > 1 && name_words().street_before.contains(&words[0].to_lowercase()) {
+            let mut rest = &words[1..];
+            let mut particle = false;
+            while rest.len() > 1 && name_words().street_particles.contains(&rest[0].to_lowercase()) {
+                rest = &rest[1..];
+                particle = true;
+            }
+            let mut rest: Vec<&str> = rest.to_vec();
+            if let Some(first) = rest.first_mut() {
+                for p in ["d'", "d’", "l'", "l’", "dell'", "dell’"] {
+                    if let Some(s) = first.strip_prefix(p) {
+                        *first = s;
+                        particle = true;
                     }
-                    return out;
                 }
+            }
+            if rest.len() > 1 || !particle {
+                push_name(&mut out, &rest.join(" "));
             }
         }
         return out;
@@ -701,12 +757,23 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
                 });
             }
         }
-        let key = name_key(f);
-        if f.tags.contains_key(key) || f.tags.contains_key("name:etymology") || borrowed_name(f) {
+        if f.tags.contains_key("name:etymology") || borrowed_name(f) {
             continue;
         }
         if let Some(n) = f.name() {
-            for (text, source) in name_lookups(n, false) {
+            // A museum about a person: the person is its subject (OSM wiki,
+            // Key:subject:wikidata); another name in it is only a namesake.
+            let person = if f.tags.get("tourism").is_some_and(|t| t == "museum") { museum_person(n) } else { None };
+            let mut lookups = name_lookups(n, false);
+            if let Some(p) = person.as_ref().filter(|p| !lookups.iter().any(|(t, _)| *t == p.0)) {
+                lookups.push(p.clone());
+            }
+            for (text, source) in lookups {
+                let key = if person.as_ref().is_some_and(|p| p.0 == text) { "subject:wikidata" } else { name_key(f) };
+                // A museum linked to its person under either key has it.
+                if f.tags.contains_key(key) || person.is_some() && f.tags.contains_key("name:etymology:wikidata") {
+                    continue;
+                }
                 out.push(Want {
                     key,
                     primary: f.osm,
@@ -874,6 +941,106 @@ mod tests {
         );
         assert_eq!(name_lookups("Fő utca", true), vec![]);
         assert_eq!(name_lookups("Bajcsy-Zsilinszky utca", true), vec![("Bajcsy-Zsilinszky".into(), Source::Surname)]);
+        let name = |n: &str| name_lookups(n, true).first().map(|l| l.0.clone()).unwrap_or_default();
+        assert_eq!(name("Rue Victor Hugo"), "Victor Hugo");
+        assert_eq!(name("Calle de Miguel de Cervantes"), "Miguel de Cervantes");
+        assert_eq!(name("Place Charles de Gaulle"), "Charles de Gaulle");
+        assert_eq!(name("Via Giuseppe Garibaldi"), "Giuseppe Garibaldi");
+        assert_eq!(name("Rua Augusta"), "Augusta");
+        assert_eq!(name("Bulevardul Nicolae Bălcescu"), "Nicolae Bălcescu");
+        assert_eq!(name("Aleja Jana Pawła II"), "Jana Pawła II");
+        assert_eq!(name("Van Goghstraat"), "Van Gogh");
+        assert_eq!(name("Strindbergsgatan"), "Strindberg");
+        assert_eq!(name("Karl Johans gate"), "Karl Johan");
+        assert_eq!(name("Atatürk Caddesi"), "Atatürk");
+        assert_eq!(name("Mannerheimintie"), "");
+        assert_eq!(name("Rue Nennig"), "Nennig");
+        assert_eq!(name("Rue de la Paix"), "");
+        assert_eq!(name("Rue d'Amsterdam"), "");
+        assert_eq!(name("Fifth Avenue"), "Fifth");
+    }
+
+    /// The examples the Rules table shows for each language.
+    #[test]
+    fn language_examples() {
+        let mut wrong = Vec::new();
+        for l in crate::names::languages() {
+            for e in &l.examples {
+                let want = e.person.clone().unwrap_or_default();
+                let source = if e.surname { Source::Surname } else { Source::Name };
+                let ok = match e.kind.as_str() {
+                    "street" => match name_lookups(&e.name, true).first() {
+                        Some((t, s)) => *t == want && *s == source,
+                        None => want.is_empty(),
+                    },
+                    "museum" => match museum_person(&e.name) {
+                        Some((t, s)) => t == want && s == source,
+                        None => want.is_empty(),
+                    },
+                    "other" => {
+                        let found = name_lookups(&e.name, false);
+                        if want.is_empty() {
+                            found.is_empty()
+                        } else {
+                            found.iter().any(|(t, _)| *t == want)
+                        }
+                    }
+                    "borrowed" => names_a_street(&e.name),
+                    k => panic!("unknown kind {k}"),
+                };
+                if !ok {
+                    let got = match e.kind.as_str() {
+                        "street" => format!("{:?}", name_lookups(&e.name, true)),
+                        "museum" => format!("{:?}", museum_person(&e.name)),
+                        "other" => format!("{:?}", name_lookups(&e.name, false)),
+                        _ => "not a street".into(),
+                    };
+                    wrong.push(format!("{} {:?}: want {want:?} {source:?}, got {got}", l.code, e.name));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn museums_about_a_person() {
+        let p = |n: &str| museum_person(n).map(|p| p.0);
+        assert_eq!(p("Varga Imre Gyűjtemény").as_deref(), Some("Varga Imre"));
+        assert_eq!(p("Fekete István Emlékmúzeum").as_deref(), Some("Fekete István"));
+        assert_eq!(p("Petőfi Sándor Emlékház és Múzeum").as_deref(), Some("Petőfi Sándor"));
+        assert_eq!(p("Dr. Zsitvay Tibor Emlékház").as_deref(), Some("Zsitvay Tibor"));
+        assert_eq!(p("Maison natale de Victor Hugo").as_deref(), Some("Victor Hugo"));
+        assert_eq!(p("Casa Museo Joaquín Sorolla").as_deref(), Some("Joaquín Sorolla"));
+        assert_eq!(p("Van Gogh Museum").as_deref(), Some("Van Gogh"));
+        assert_eq!(p("Beethoven-Haus").as_deref(), Some("Beethoven"));
+        assert_eq!(museum_person("Musée Rodin"), Some(("Rodin".into(), Source::Surname)));
+        assert_eq!(p("The Freud Museum").as_deref(), Some("Freud"));
+        assert_eq!(p("Musée national Picasso").as_deref(), Some("Picasso"));
+        assert_eq!(p("Atatürk Evi").as_deref(), Some("Atatürk"));
+        // Named after someone, about something else.
+        assert_eq!(p("Kresz Géza Mentőmúzeum"), None);
+        assert_eq!(p("Museo del Prado"), None);
+        assert_eq!(p("Musée du Louvre"), None);
+        assert_eq!(p("Musée d'Orsay"), None);
+    }
+
+    #[test]
+    fn museum_person_is_its_subject() {
+        let m = |name: &str, extra: &[(&str, &str)]| {
+            let mut tags = vec![("tourism", "museum"), ("name", name)];
+            tags.extend_from_slice(extra);
+            let wants = collect_wants(&[feature(OsmRef::relation(2586811), &tags, vec![])]);
+            wants.iter().map(|w| (w.key, w.text.clone())).collect::<Vec<_>>()
+        };
+        let w = m("Varga Imre Gyűjtemény", &[]);
+        assert!(w.contains(&("subject:wikidata", "Varga Imre".into())), "{w:?}");
+        assert!(!w.iter().any(|(k, t)| *k == "name:etymology:wikidata" && t == "Varga Imre"), "{w:?}");
+        let w = m("Völgyes Ferenc Helytörténeti Gyűjtemény", &[]);
+        assert!(w.contains(&("name:etymology:wikidata", "Völgyes Ferenc".into())), "{w:?}");
+        assert!(!w.contains(&("subject:wikidata", "Völgyes Ferenc".into())), "{w:?}");
+        // Linked under the other key already.
+        let w = m("Madách Imre Emlékmúzeum", &[("name:etymology:wikidata", "Q366331")]);
+        assert!(!w.iter().any(|(k, t)| t == "Madách Imre" && *k != "name:etymology:wikidata"), "{w:?}");
     }
 
     fn feature(osm: OsmRef, tags: &[(&str, &str)], street_ways: Vec<i64>) -> Feature {

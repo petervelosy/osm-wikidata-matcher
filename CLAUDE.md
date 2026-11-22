@@ -4,7 +4,9 @@ Matches Wikidata items to OSM objects from a local `.pbf` and exports JOSM files
 Basilical Heritage app (`../basilical_explorer`), a separate project: do not change or build that app from here.
 
 - Rules, reasons, Peter's decisions and the anomaly catalogue: `docs/BUSINESS-LOGIC.md`. Every rule change and
-  anomaly gets its section update and catalogue row in the same commit. Usage: `README.md`.
+  anomaly gets its section update and catalogue row in the same commit; a rule change also updates the Rules table
+  shown in the app (`src/rules.ts`). Name words per language are in `core/src/names.json`;
+  a new word or language gets an example there, which runs as a test. Usage: `README.md`.
 - Layout: `core` (matcher-core), `cli` (`bme`), `src-tauri`; UI in `src/main.ts`, `src/types.ts`, `src/styles.css`.
 
 ## Building and checking
@@ -40,7 +42,7 @@ cd src-tauri/gen/apple && xcodebuild -project basilical-map-enricher.xcodeproj -
   -configuration release -sdk iphonesimulator -derivedDataPath ../../../target/ios-sim build
 ```
 
-Install with `xcrun simctl install`, launch with `SIMCTL_CHILD_BME_AUTORUN=1|nocoords|review|tags|about xcrun simctl launch`
+Install with `xcrun simctl install`, launch with `SIMCTL_CHILD_BME_AUTORUN=1|nocoords|review|tags|about|rules|names xcrun simctl launch`
 (a `settings.json` with `last_pbf` in the app's data container opens the extract). Leave the simulators the Heritage
 sessions have booted alone. iOS icons must have no alpha channel: `tauri icon` adds one, flatten them after it.
 

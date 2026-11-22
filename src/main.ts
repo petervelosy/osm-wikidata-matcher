@@ -7,6 +7,8 @@ import "maplibre-gl/dist/maplibre-gl.css";
 import type * as GeoJSON from "geojson";
 import "./styles.css";
 import iconUrl from "../macos/icon.svg";
+import { NAME_METHOD, RULES, WORD_LISTS } from "./rules";
+import names from "../core/src/names.json";
 import type {
   BoundaryInfo,
   Candidate,
@@ -15,6 +17,7 @@ import type {
   ExportReport,
   Feature,
   MatchItem,
+  OsmRef,
   ProposedTag,
   TagSuggestion,
   OpenedFile,
@@ -76,7 +79,38 @@ const state = {
   alsoPick: {} as Record<string, number | null>,
   // Per item: which proposed tags are switched on and their chosen value.
   tagChoice: {} as Record<string, Record<string, TagChoice>>,
+  // Per item: the optional objects (a stop's other directions) left out.
+  leftOut: {} as Record<string, string[]>,
 };
+
+/// The objects a decision goes to, without the optional ones left out.
+function keptMembers(qid: string, members: OsmRef[]): OsmRef[] {
+  const out = state.leftOut[qid] ?? [];
+  return members.filter((m) => !out.includes(m));
+}
+
+function metres(a: [number, number], b: [number, number]) {
+  const r = Math.PI / 180;
+  const x = (b[0] - a[0]) * r * Math.cos(((a[1] + b[1]) / 2) * r);
+  return Math.hypot(x, (b[1] - a[1]) * r) * 6371000;
+}
+
+/// Ticks for a stop's other directions, which get the item as well.
+function optionalBox(qid: string, primary: OsmRef | undefined, optional: OsmRef[]) {
+  if (!optional.length) return "";
+  const s = state.session!;
+  const from = primary ? s.features[primary] : undefined;
+  const out = state.leftOut[qid] ?? [];
+  const rows = optional
+    .map((r) => {
+      const f = s.features[r];
+      const d = f && from ? ` · ${Math.round(metres(from.center, f.center))} m` : "";
+      return `<label class="tagrow"><input type="checkbox" data-optional="${esc(r)}" ${out.includes(r) ? "" : "checked"}>
+        <span>${esc(featureName(f) || r)} <span class="muted">${f ? esc(typeSummary(f)) : ""}${d}</span> ${link(osmUrl(r), r)}</span></label>`;
+    })
+    .join("");
+  return `<div class="optional"><div class="sub">Also the stop's other direction${optional.length > 1 ? "s" : ""}:</div>${rows}</div>`;
+}
 
 /// A proposed tag's state; `picked` holds the ticked items of a multi-item tag.
 interface TagChoice {
@@ -311,7 +345,7 @@ function chosenMembers(it: MatchItem): Set<string> {
   const d = state.decisions[it.item.qid];
   if (d && d.kind !== "rejected") return new Set(d.members);
   const c = it.candidates[state.candidateIdx];
-  return new Set(c ? c.members : []);
+  return new Set(c ? keptMembers(it.item.qid, c.members) : []);
 }
 
 function refreshSelection() {
@@ -742,7 +776,7 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
         .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`)
         .join("")
     : "";
-  const parts = c.primary.startsWith("r") ? "routes" : "ways";
+  const parts = c.optional?.length ? "stops" : c.primary.startsWith("r") ? "routes" : "ways";
   const more = c.members.length > 1 ? ` <span class="badge">${c.members.length} ${parts}</span>` : "";
   return `<div class="cand ${chosen ? "chosen" : ""} ${accepted ? "accepted" : ""}" data-i="${i}">
     <div class="cand-head">
@@ -754,6 +788,7 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
       <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
     </div>
     <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
+    ${chosen ? optionalBox(it.item.qid, c.primary, c.optional ?? []) : ""}
     <div class="cand-actions">
       ${link(osmUrl(c.primary), c.primary)}
       <button class="btn small josm-only" data-josm="${i}">Load in JOSM</button>
@@ -850,15 +885,18 @@ function renderDetail() {
     })
     .join("");
   const enrichCount = Object.entries(choices).filter(([k, c]) => c.on && it.missing.includes(k)).length;
-  const sameTargets = it.targets.length === it.linked.length && it.targets.every((r) => it.linked.includes(r));
+  const optionalTargets = it.optional_targets ?? [];
+  const mainTargets = it.targets.filter((r) => !optionalTargets.includes(r));
+  const sameTargets = mainTargets.length === it.linked.length && mainTargets.every((r) => it.linked.includes(r));
   const targetNote = sameTargets
     ? ""
-    : `<p class="muted">Tags go to the street relation${it.targets.length > 1 ? "s" : ""} ${it.targets
+    : `<p class="muted">Tags go to the street relation${mainTargets.length > 1 ? "s" : ""} ${mainTargets
         .map((r) => link(osmUrl(r), r))
-        .join(", ")}, not to ${it.targets.length > 1 ? "their" : "its"} ways.</p>`;
+        .join(", ")}, not to ${mainTargets.length > 1 ? "their" : "its"} ways.</p>`;
   const cands = isLinked
     ? `<p class="muted">Linked object${it.linked.length > 1 ? "s" : ""}: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</p>
        ${targetNote}
+       ${optionalBox(it.item.qid, it.linked[0], optionalTargets)}
        <button class="btn primary" id="enrich-btn" ${enrichCount ? "" : "disabled"}>Add ${enrichCount} tag${enrichCount === 1 ? "" : "s"} to ${it.targets.length > 1 ? "them" : "it"} (A)</button>`
     : it.candidates.length
       ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
@@ -903,7 +941,7 @@ function renderDetail() {
   );
   el.querySelectorAll<HTMLDivElement>(".cand").forEach((c) =>
     c.addEventListener("click", (e) => {
-      if ((e.target as HTMLElement).closest("button,a,details")) return;
+      if ((e.target as HTMLElement).closest("button,a,details,label")) return;
       pickCandidate(Number(c.dataset.i));
     }),
   );
@@ -912,6 +950,15 @@ function renderDetail() {
   );
   el.querySelectorAll<HTMLButtonElement>("[data-josm]").forEach((b) =>
     b.addEventListener("click", () => loadInJosm(it.candidates[Number(b.dataset.josm)])),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-optional]").forEach((cb) =>
+    cb.addEventListener("change", () => {
+      const r = cb.dataset.optional!;
+      const out = (state.leftOut[it.item.qid] ?? []).filter((x) => x !== r);
+      if (!cb.checked) out.push(r);
+      state.leftOut[it.item.qid] = out;
+      refreshSelection();
+    }),
   );
   el.querySelectorAll<HTMLInputElement>("[data-tagon]").forEach((cb) =>
     cb.addEventListener("change", () => {
@@ -985,7 +1032,7 @@ function enrich() {
   const tags: Record<string, string> = {};
   for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && it.missing.includes(k)) tags[k] = v.value;
   if (!Object.keys(tags).length) return;
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: it.targets, tags, at: 0 });
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, it.targets), tags, at: 0 });
 }
 
 function accept(i: number) {
@@ -996,7 +1043,7 @@ function accept(i: number) {
   if (!c) return;
   const tags: Record<string, string> = {};
   for (const [k, v] of Object.entries(tagChoices(it))) if (v.on) tags[k] = v.value;
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: c.members, tags, at: 0 });
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, c.members), tags, at: 0 });
 }
 
 function reject() {
@@ -1350,6 +1397,58 @@ async function showAbout() {
 
 $("about-btn").addEventListener("click", showAbout);
 
+// ---------------------------------------------------------------------------
+// Rules
+
+type NameExample = { kind: string; name: string; person?: string; surname?: boolean };
+type NameLanguage = { code: string; name: string; examples?: NameExample[] } & Record<string, unknown>;
+const LANGUAGES = names.languages as NameLanguage[];
+
+const rulesTable = (rows: [string, string][]) =>
+  `<table class="rules-table">${rows.map(([rule, what]) => `<tr><th>${esc(rule)}</th><td>${what}</td></tr>`).join("")}</table>`;
+
+/** A language's word lists and its examples, each with what is looked up. */
+function languageRules(l: NameLanguage): string {
+  const lists = WORD_LISTS.filter(([k]) => (l[k] as string[] | undefined)?.length).map(
+    ([k, label]): [string, string] => [label, (l[k] as string[]).map(esc).join(", ")],
+  );
+  const looks = (e: NameExample) =>
+    e.kind === "borrowed"
+      ? "names a street: nothing"
+      : e.person
+        ? `<b>${esc(e.person)}</b>${e.surname ? " (surname)" : ""}`
+        : "nothing";
+  const examples = (l.examples ?? []).map((e): [string, string] => [esc(e.name), looks(e)]);
+  return `${rulesTable(lists)}${examples.length ? `<h3>Examples: the name, and what is looked up</h3>${rulesTable(examples)}` : ""}`;
+}
+
+function showRules() {
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "rules";
+  dlg.innerHTML = `
+    <h2>Rules</h2>
+    <div class="rules-body">${RULES.map(
+      ([title, rows]) => `<h3>${esc(title)}</h3>${rulesTable(rows.map(([r, w]) => [esc(r), esc(w)]))}`,
+    ).join("")}
+      <h3>Names in each language</h3>
+      ${rulesTable(NAME_METHOD.map(([r, w]) => [esc(r), esc(w)]))}
+      <nav class="rules-langs">${LANGUAGES.map((l) => `<a href="#" data-lang="${l.code}">${esc(l.name)}</a>`).join("")}</nav>
+      ${LANGUAGES.map((l) => `<h4 class="rules-lang" id="rules-${l.code}">${esc(l.name)}</h4>${languageRules(l)}`).join("")}
+    </div>
+    <div class="dlg-actions"><button class="btn primary" id="close-dlg">Close</button></div>`;
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  dlg.onclick = (e) => {
+    const a = (e.target as HTMLElement).closest<HTMLAnchorElement>("a[data-lang]");
+    if (a) {
+      e.preventDefault();
+      $(`rules-${a.dataset.lang}`).scrollIntoView({ behavior: "smooth" });
+    }
+  };
+  dlg.showModal();
+}
+
+$("rules-btn").addEventListener("click", showRules);
+
 function showUploaded(r: UploadResult) {
   const dlg = $("report-dialog") as HTMLDialogElement;
   dlg.className = "";
@@ -1408,6 +1507,11 @@ document.addEventListener("keydown", (e) => {
   state.decisions = info.decisions;
   updateExportButton();
   if (info.autorun === "about") return showAbout();
+  if (info.autorun === "rules") return showRules();
+  if (info.autorun === "names") {
+    showRules();
+    return document.querySelector(".rules-langs")?.scrollIntoView();
+  }
   if (info.last_pbf && (await openFile(info.last_pbf))) {
     // Autorun is for checking the screens in the simulator, offline alike.
     if (!info.autorun) await updateStatus();

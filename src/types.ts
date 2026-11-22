@@ -67,6 +67,8 @@ export interface WdItem {
 export interface Candidate {
   primary: OsmRef;
   members: OsmRef[];
+  /** Members the user may leave out: the other directions of a stop. */
+  optional?: OsmRef[];
   score: number;
   distance_m: number | null;
   name_score: number;
@@ -104,6 +106,8 @@ export interface MatchItem {
   missing: string[];
   /** For linked items: where added tags go (a street relation, not its ways). */
   targets: OsmRef[];
+  /** Targets the user may leave out: a linked stop's other directions. */
+  optional_targets?: OsmRef[];
   /** "company": linked through operator:wikidata, not wikidata. */
   kind: "thing" | "organisation" | "company";
   /** Same-named objects nearby carrying another item: likely a duplicate on Wikidata. */

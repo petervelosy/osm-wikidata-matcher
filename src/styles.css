@@ -1172,3 +1172,74 @@ dialog.about {
 .about-list dd {
   margin: 0;
 }
+
+.optional {
+  margin: 6px 0 2px;
+}
+.optional .tagrow {
+  font-size: 12px;
+}
+
+/* Rules */
+
+dialog.rules {
+  width: min(760px, calc(100vw - 16px));
+  max-height: min(86vh, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px));
+}
+
+dialog.rules[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.rules-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.rules-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.rules-table th,
+.rules-table td {
+  padding: 5px 8px 5px 0;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+  text-align: left;
+}
+
+.rules-table th {
+  width: 32%;
+  font-weight: 600;
+}
+
+@media (max-width: 699px) {
+  .rules-table tr {
+    display: block;
+    border-top: 1px solid var(--line);
+    padding: 5px 0;
+  }
+
+  .rules-table th,
+  .rules-table td {
+    display: block;
+    width: auto;
+    border: none;
+    padding: 0;
+  }
+}
+
+.rules-langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 10px 0 4px;
+}
+
+h4.rules-lang {
+  margin: 22px 0 6px;
+  font-size: 15px;
+}

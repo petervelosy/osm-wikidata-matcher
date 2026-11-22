@@ -90,7 +90,8 @@ struct StartInfo {
     /// BME_AUTORUN=nocoords also shows only items without coordinates;
     /// BME_AUTORUN=review accepts the first three suggestions and opens the review;
     /// BME_AUTORUN=tags opens the first tag row with sibling names on its object;
-    /// BME_AUTORUN=about only opens the About box.
+    /// BME_AUTORUN=about only opens the About box; BME_AUTORUN=rules only the Rules table
+    /// (=names: at its languages).
     autorun: Option<String>,
     /// iPhone and iPad: no save dialog, JOSM files go to the app's folder in Files.
     mobile: bool,

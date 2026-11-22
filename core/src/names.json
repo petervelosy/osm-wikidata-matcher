@@ -1,0 +1,384 @@
+{
+  "languages": [
+    {
+      "code": "hu",
+      "name": "Hungarian",
+      "street_after": ["utca", "út", "útja", "tér", "tere", "köz", "köze", "sor", "sétány", "körút", "rakpart", "lépcső", "lejtő", "dűlő", "fasor", "liget", "park", "sugárút", "udvar", "lakótelep", "telep", "határút", "árok", "kert", "híd", "átjáró", "ösvény", "parkja", "tanösvény", "körtér"],
+      "road_words": ["utca", "út", "útja", "tér", "tere", "köz", "sor", "sétány", "körút", "rakpart", "fasor", "lakótelep"],
+      "street_adjectives": ["utcai", "úti", "téri", "közi", "sori", "sétányi", "körúti", "rakparti", "fasori", "lakótelepi"],
+      "museum_words": ["múzeum", "múzeuma", "emlékmúzeum", "emlékház", "emlékháza", "emlékszoba", "emlékhely", "emlékkiállítás", "gyűjtemény", "gyűjteménye", "kiállítás", "szülőház", "szülőháza", "lakóháza", "műterem", "alkotóház"],
+      "museum_fillers": ["és", "a"],
+      "class_after": ["sorozat", "sorozatú"],
+      "examples": [
+        {"kind": "street", "name": "Petőfi Sándor utca", "person": "Petőfi Sándor"},
+        {"kind": "street", "name": "Szent István-tér", "person": "Szent István"},
+        {"kind": "street", "name": "Kossuth utca", "person": "Kossuth", "surname": true},
+        {"kind": "street", "name": "Fő utca", "person": ""},
+        {"kind": "museum", "name": "Varga Imre Gyűjtemény", "person": "Varga Imre"},
+        {"kind": "museum", "name": "Petőfi Sándor Emlékház és Múzeum", "person": "Petőfi Sándor"},
+        {"kind": "museum", "name": "Kresz Géza Mentőmúzeum", "person": ""},
+        {"kind": "other", "name": "Szent István szobor", "person": "Szent István"},
+        {"kind": "borrowed", "name": "Kodály Zoltán Utcai Óvoda"}
+      ]
+    },
+    {
+      "code": "de",
+      "name": "German",
+      "street_after": ["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer", "steig", "damm", "markt", "promenade", "hof"],
+      "glued": ["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer"],
+      "road_words": ["straße", "strasse", "gasse", "platz", "allee"],
+      "glued_road_words": ["straße", "strasse", "gasse", "platz", "allee"],
+      "museum_words": ["museum", "haus", "gedenkstätte", "geburtshaus", "sterbehaus", "wohnhaus", "gedenkhaus", "sammlung", "stube", "gedenkstube", "atelier", "archiv"],
+      "museum_particles": ["der", "dem", "zum", "im", "am", "an"],
+      "museum_fillers": ["und"],
+      "name_particles": ["von", "zu", "der"],
+      "class_before": ["Baureihe", "BR", "Serie"],
+      "examples": [
+        {"kind": "street", "name": "Goethestraße", "person": "Goethe", "surname": true},
+        {"kind": "street", "name": "Johann-Sebastian-Bach-Straße", "person": "Johann Sebastian Bach"},
+        {"kind": "street", "name": "Mozartgasse", "person": "Mozart", "surname": true},
+        {"kind": "museum", "name": "Beethoven-Haus", "person": "Beethoven", "surname": true},
+        {"kind": "other", "name": "Kaiserin-Elisabeth-Denkmal", "person": ""},
+        {"kind": "borrowed", "name": "Grundschule Goethestraße"}
+      ]
+    },
+    {
+      "code": "en",
+      "name": "English",
+      "street_after": ["street", "road", "avenue", "square", "lane", "drive", "boulevard", "place", "way", "court", "bridge", "crescent", "terrace", "close", "gardens"],
+      "road_words": ["street", "road", "avenue", "square"],
+      "museum_words": ["house", "home", "birthplace", "memorial", "collection", "cottage", "studio"],
+      "museum_particles": ["of"],
+      "museum_fillers": ["the", "national", "and"],
+      "class_after": ["class", "series"],
+      "class_before": ["Class"],
+      "examples": [
+        {"kind": "street", "name": "Baker Street", "person": "Baker", "surname": true},
+        {"kind": "street", "name": "Abraham Lincoln Avenue", "person": "Abraham Lincoln"},
+        {"kind": "museum", "name": "The Freud Museum", "person": "Freud", "surname": true},
+        {"kind": "museum", "name": "Charles Dickens Birthplace", "person": "Charles Dickens"},
+        {"kind": "other", "name": "Statue of Winston Churchill", "person": "Winston Churchill"},
+        {"kind": "borrowed", "name": "Baker Street Primary School"}
+      ]
+    },
+    {
+      "code": "nl",
+      "name": "Dutch",
+      "street_after": ["straat", "laan", "plein", "gracht", "kade", "singel", "dreef", "steeg", "brug"],
+      "glued": ["straat", "laan", "plein", "gracht", "kade", "singel", "dreef"],
+      "road_words": ["straat", "laan", "plein", "gracht"],
+      "glued_road_words": ["straat", "laan", "plein", "gracht"],
+      "museum_words": ["huis", "geboortehuis", "verzameling"],
+      "name_particles": ["van", "der", "den", "ten", "ter"],
+      "examples": [
+        {"kind": "street", "name": "Van Goghstraat", "person": "Van Gogh"},
+        {"kind": "street", "name": "Rembrandtplein", "person": "Rembrandt", "surname": true},
+        {"kind": "museum", "name": "Van Gogh Museum", "person": "Van Gogh"},
+        {"kind": "museum", "name": "Rembrandthuis", "person": ""}
+      ]
+    },
+    {
+      "code": "sv",
+      "name": "Swedish",
+      "street_after": ["gata", "gatan", "väg", "vägen", "torg", "torget"],
+      "glued": ["gatan", "gata", "vägen", "torget"],
+      "genitive": ["gata", "gatan", "väg", "vägen", "torg", "torget"],
+      "road_words": ["gata", "gatan", "vägen", "torget"],
+      "museum_words": ["museet", "hem", "gården", "hus"],
+      "museum_fillers": ["och"],
+      "examples": [
+        {"kind": "street", "name": "Strindbergsgatan", "person": "Strindberg", "surname": true},
+        {"kind": "street", "name": "Olof Palmes gata", "person": "Olof Palme"}
+      ]
+    },
+    {
+      "code": "da",
+      "name": "Danish",
+      "street_after": ["gade", "vej", "plads"],
+      "glued": ["gade", "vej", "plads"],
+      "genitive": ["gade", "vej", "plads"],
+      "road_words": ["gade", "vej", "plads"],
+      "museum_words": ["museet", "hus", "hjem"],
+      "museum_fillers": ["og"],
+      "examples": [
+        {"kind": "street", "name": "H.C. Andersens Boulevard", "person": "H.C. Andersens"},
+        {"kind": "street", "name": "Niels Bohrs vej", "person": "Niels Bohr"}
+      ]
+    },
+    {
+      "code": "nb",
+      "name": "Norwegian",
+      "street_after": ["gate", "gaten", "vei", "veien", "plass", "plassen"],
+      "glued": ["gaten", "veien", "plassen"],
+      "genitive": ["gate", "gaten", "vei", "veien", "plass", "plassen"],
+      "road_words": ["gate", "gaten", "veien"],
+      "museum_words": ["museet", "hus", "hjem", "gården"],
+      "museum_fillers": ["og"],
+      "examples": [
+        {"kind": "street", "name": "Karl Johans gate", "person": "Karl Johan"},
+        {"kind": "street", "name": "Henrik Ibsens gate", "person": "Henrik Ibsen"}
+      ]
+    },
+    {
+      "code": "fi",
+      "name": "Finnish",
+      "street_after": ["katu", "tie", "kuja", "tori", "aukio", "polku"],
+      "road_words": ["katu"],
+      "museum_words": ["koti", "talo", "kotimuseo"],
+      "museum_fillers": ["ja"],
+      "examples": [
+        {"kind": "street", "name": "Sibeliuksen katu", "person": "Sibeliuksen", "surname": true},
+        {"kind": "street", "name": "Mannerheimintie", "person": ""}
+      ]
+    },
+    {
+      "code": "fr",
+      "name": "French",
+      "street_before": ["rue", "avenue", "boulevard", "place", "quai", "allée", "impasse", "chemin", "cours", "square", "passage", "route", "esplanade", "promenade", "rond-point", "sentier", "parvis"],
+      "street_particles": ["de", "des", "du", "la", "le", "les"],
+      "road_words": ["rue", "boulevard", "quai", "impasse"],
+      "museum_words": ["musée", "maison", "natale", "demeure", "mémorial"],
+      "museum_particles": ["de", "du", "des", "la", "le", "les"],
+      "museum_fillers": ["nationale", "municipale", "et"],
+      "name_particles": ["de", "du", "la", "le"],
+      "class_after": ["série"],
+      "class_before": ["Série"],
+      "examples": [
+        {"kind": "street", "name": "Rue Victor Hugo", "person": "Victor Hugo"},
+        {"kind": "street", "name": "Place Charles de Gaulle", "person": "Charles de Gaulle"},
+        {"kind": "street", "name": "Rue de la Paix", "person": ""},
+        {"kind": "street", "name": "Rue d'Amsterdam", "person": ""},
+        {"kind": "museum", "name": "Maison natale de Victor Hugo", "person": "Victor Hugo"},
+        {"kind": "museum", "name": "Musée Rodin", "person": "Rodin", "surname": true},
+        {"kind": "museum", "name": "Musée national Picasso", "person": "Picasso", "surname": true},
+        {"kind": "museum", "name": "Musée du Louvre", "person": ""},
+        {"kind": "borrowed", "name": "École de la rue Victor Hugo"}
+      ]
+    },
+    {
+      "code": "es",
+      "name": "Spanish",
+      "street_before": ["calle", "avenida", "plaza", "paseo", "camino", "carrera", "ronda", "travesía", "glorieta", "callejón", "pasaje", "bulevar", "carretera", "rambla"],
+      "street_particles": ["de", "del", "la"],
+      "road_words": ["calle", "avenida", "paseo"],
+      "museum_words": ["museo", "casa", "natal", "colección", "casa-museo"],
+      "museum_particles": ["de", "del", "la"],
+      "museum_fillers": ["nacional", "municipal", "y"],
+      "name_particles": ["de", "del", "la", "y"],
+      "class_after": ["serie"],
+      "class_before": ["Serie"],
+      "examples": [
+        {"kind": "street", "name": "Calle de Miguel de Cervantes", "person": "Miguel de Cervantes"},
+        {"kind": "street", "name": "Avenida de la Constitución", "person": ""},
+        {"kind": "museum", "name": "Casa Museo Joaquín Sorolla", "person": "Joaquín Sorolla"},
+        {"kind": "museum", "name": "Museo del Prado", "person": ""}
+      ]
+    },
+    {
+      "code": "ca",
+      "name": "Catalan",
+      "street_before": ["carrer", "plaça", "passeig", "avinguda"],
+      "street_particles": ["de", "del", "dels"],
+      "road_words": ["carrer", "plaça"],
+      "museum_words": ["museu", "casa", "col·lecció", "casa-museu"],
+      "museum_fillers": ["i"],
+      "examples": [
+        {"kind": "street", "name": "Carrer de Pau Claris", "person": "Pau Claris"},
+        {"kind": "museum", "name": "Casa-Museu Gaudí", "person": "Gaudí", "surname": true}
+      ]
+    },
+    {
+      "code": "it",
+      "name": "Italian",
+      "street_before": ["via", "viale", "piazza", "piazzale", "piazzetta", "corso", "largo", "vicolo", "lungomare", "lungotevere", "strada", "contrada", "salita"],
+      "street_particles": ["di", "della", "delle", "dello", "dei", "degli", "da", "dal"],
+      "road_words": ["viale", "piazza", "piazzale", "corso", "vicolo", "strada"],
+      "museum_words": ["museo", "casa", "collezione", "raccolta"],
+      "museum_particles": ["di", "della", "da", "del"],
+      "museum_fillers": ["nazionale", "civico", "e"],
+      "name_particles": ["di", "da", "della", "del"],
+      "class_before": ["Serie"],
+      "examples": [
+        {"kind": "street", "name": "Via Giuseppe Garibaldi", "person": "Giuseppe Garibaldi"},
+        {"kind": "street", "name": "Piazza della Signoria", "person": ""},
+        {"kind": "museum", "name": "Casa di Giulietta", "person": ""},
+        {"kind": "museum", "name": "Museo Leonardo da Vinci", "person": "Leonardo da Vinci"},
+        {"kind": "other", "name": "Monumento a Vittorio Emanuele II", "person": "Vittorio Emanuele"}
+      ]
+    },
+    {
+      "code": "pt",
+      "name": "Portuguese",
+      "street_before": ["rua", "praça", "travessa", "alameda", "estrada", "beco", "calçada", "ladeira", "praceta", "rodovia"],
+      "street_particles": ["de", "da", "do", "dos", "das"],
+      "road_words": ["rua", "praça", "travessa"],
+      "museum_words": ["museu", "casa", "coleção", "casa-museu"],
+      "museum_particles": ["de", "da", "do", "dos", "das"],
+      "museum_fillers": ["nacional", "municipal", "e"],
+      "name_particles": ["de", "da", "do", "dos", "das"],
+      "examples": [
+        {"kind": "street", "name": "Rua Augusta", "person": "Augusta", "surname": true},
+        {"kind": "street", "name": "Avenida da Liberdade", "person": ""},
+        {"kind": "street", "name": "Praça Luís de Camões", "person": "Luís de Camões"},
+        {"kind": "museum", "name": "Casa Fernando Pessoa", "person": "Fernando Pessoa"}
+      ]
+    },
+    {
+      "code": "ro",
+      "name": "Romanian",
+      "street_before": ["bulevardul", "piața", "piata", "calea", "aleea", "splaiul", "șoseaua", "soseaua", "intrarea", "strada"],
+      "road_words": ["strada", "strazii", "străzii", "bulevardul", "piața", "calea"],
+      "museum_words": ["muzeul", "muzeu", "casă", "memorială", "memoriala"],
+      "class_before": ["Seria"],
+      "examples": [
+        {"kind": "street", "name": "Bulevardul Nicolae Bălcescu", "person": "Nicolae Bălcescu"},
+        {"kind": "street", "name": "Strada Mihai Eminescu", "person": "Mihai Eminescu"},
+        {"kind": "museum", "name": "Casa Memorială George Enescu", "person": "George Enescu"}
+      ]
+    },
+    {
+      "code": "pl",
+      "name": "Polish",
+      "street_after": ["ulica", "aleja"],
+      "street_before": ["ulica", "aleja", "aleje", "plac", "rondo", "skwer", "osiedle"],
+      "road_words": ["ulica", "ulicy", "aleja", "alei", "plac", "placu"],
+      "museum_words": ["muzeum", "dom", "dworek", "izba", "pamięci", "pracownia"],
+      "museum_particles": ["w"],
+      "museum_fillers": ["i"],
+      "class_before": ["Seria"],
+      "examples": [
+        {"kind": "street", "name": "Aleja Jana Pawła II", "person": "Jana Pawła II"},
+        {"kind": "street", "name": "Plac Józefa Piłsudskiego", "person": "Józefa Piłsudskiego"},
+        {"kind": "museum", "name": "Muzeum Fryderyka Chopina", "person": "Fryderyka Chopina"},
+        {"kind": "borrowed", "name": "Szkoła Podstawowa przy ulicy Długiej"}
+      ]
+    },
+    {
+      "code": "cs",
+      "name": "Czech",
+      "street_after": ["ulice", "náměstí"],
+      "street_before": ["náměstí", "nábřeží", "třída"],
+      "road_words": ["ulice", "náměstí", "nábřeží", "námestí"],
+      "museum_words": ["muzeum", "památník", "dům", "rodný", "síň", "pamětní"],
+      "museum_particles": ["s"],
+      "class_before": ["řada"],
+      "examples": [
+        {"kind": "street", "name": "Náměstí Míru", "person": "Míru", "surname": true},
+        {"kind": "museum", "name": "Památník Karla Čapka", "person": "Karla Čapka"}
+      ]
+    },
+    {
+      "code": "sk",
+      "name": "Slovak",
+      "street_after": ["námestie"],
+      "street_before": ["námestie", "nábrežie", "trieda"],
+      "road_words": ["námestie"],
+      "museum_words": ["muzeum", "dom", "pamätná", "pamätník"],
+      "class_before": ["rad"],
+      "examples": [
+        {"kind": "street", "name": "Námestie SNP", "person": "SNP", "surname": true}
+      ]
+    },
+    {
+      "code": "hr",
+      "name": "Croatian, Serbian (Latin), Bosnian",
+      "street_after": ["ulica", "trg"],
+      "street_before": ["ulica", "trg", "šetalište", "obala", "avenija", "prilaz"],
+      "road_words": ["ulica", "ulici", "trg", "trgu"],
+      "museum_words": ["muzej", "kuća", "spomen-kuća", "rodna", "zbirka", "soba"],
+      "museum_fillers": ["i"],
+      "examples": [
+        {"kind": "street", "name": "Trg bana Jelačića", "person": "bana Jelačića"},
+        {"kind": "street", "name": "Ulica Ivana Gundulića", "person": "Ivana Gundulića"},
+        {"kind": "museum", "name": "Spomen-kuća Nikole Tesle", "person": "Nikole Tesle"}
+      ]
+    },
+    {
+      "code": "sl",
+      "name": "Slovenian",
+      "street_after": ["cesta"],
+      "road_words": ["cesta", "cesti", "ulica"],
+      "museum_words": ["hiša", "rojstna", "spominska"],
+      "examples": [
+        {"kind": "street", "name": "Prešernova cesta", "person": "Prešernova", "surname": true},
+        {"kind": "museum", "name": "Rojstna hiša Franceta Prešerna", "person": "Franceta Prešerna"}
+      ]
+    },
+    {
+      "code": "ru",
+      "name": "Russian",
+      "street_after": ["улица", "проспект", "площадь", "переулок", "бульвар", "набережная", "шоссе", "проезд"],
+      "street_before": ["улица", "проспект", "площадь", "переулок", "бульвар", "набережная", "шоссе", "проезд"],
+      "road_words": ["улица", "улице", "улицы", "проспект", "проспекте", "площадь", "площади", "переулок", "бульвар", "набережная"],
+      "museum_words": ["музей", "дом-музей", "музей-квартира", "музей-усадьба", "дом", "квартира", "усадьба", "мемориальный"],
+      "examples": [
+        {"kind": "street", "name": "Улица Пушкина", "person": "Пушкина", "surname": true},
+        {"kind": "street", "name": "Пушкинская улица", "person": "Пушкинская", "surname": true},
+        {"kind": "museum", "name": "Дом-музей Петра Чайковского", "person": "Петра Чайковского"}
+      ]
+    },
+    {
+      "code": "uk",
+      "name": "Ukrainian",
+      "street_after": ["вулиця", "площа", "провулок"],
+      "street_before": ["вулиця", "площа", "провулок"],
+      "road_words": ["вулиця", "вулиці", "площа"],
+      "museum_words": ["музей", "будинок-музей", "музей-садиба", "будинок", "садиба", "меморіальний"],
+      "examples": [
+        {"kind": "street", "name": "Вулиця Тараса Шевченка", "person": "Тараса Шевченка"},
+        {"kind": "museum", "name": "Будинок-музей Михайла Булгакова", "person": "Михайла Булгакова"}
+      ]
+    },
+    {
+      "code": "bg",
+      "name": "Bulgarian",
+      "street_after": ["булевард"],
+      "street_before": ["булевард"],
+      "road_words": ["булевард"],
+      "museum_words": ["къща-музей", "къща"],
+      "examples": [
+        {"kind": "museum", "name": "Къща-музей Иван Вазов", "person": "Иван Вазов"}
+      ]
+    },
+    {
+      "code": "sr",
+      "name": "Serbian (Cyrillic)",
+      "street_after": ["булевар", "трг"],
+      "street_before": ["булевар", "трг"],
+      "road_words": ["булевар", "трг"],
+      "museum_words": ["музеј", "кућа", "спомен-кућа"],
+      "examples": [
+        {"kind": "street", "name": "Булевар Михајла Пупина", "person": "Михајла Пупина"}
+      ]
+    },
+    {
+      "code": "tr",
+      "name": "Turkish",
+      "street_after": ["sokak", "sokağı", "sokagi", "cadde", "caddesi", "bulvarı", "bulvari", "meydanı", "meydani", "yolu"],
+      "road_words": ["sokak", "sokağı", "cadde", "caddesi", "bulvarı"],
+      "museum_words": ["müzesi", "müze", "evi", "ev"],
+      "examples": [
+        {"kind": "street", "name": "Atatürk Caddesi", "person": "Atatürk", "surname": true},
+        {"kind": "museum", "name": "Atatürk Evi", "person": "Atatürk", "surname": true}
+      ]
+    },
+    {
+      "code": "el",
+      "name": "Greek",
+      "street_before": ["οδός", "λεωφόρος", "πλατεία"],
+      "road_words": ["οδός", "οδού", "λεωφόρος", "πλατεία"],
+      "museum_words": ["μουσείο", "οικία"],
+      "examples": [
+        {"kind": "street", "name": "Λεωφόρος Βασιλίσσης Σοφίας", "person": "Βασιλίσσης Σοφίας"}
+      ]
+    },
+    {
+      "code": "ar",
+      "name": "Arabic (in Latin script)",
+      "name_particles": ["bin", "ibn"],
+      "examples": [
+        {"kind": "museum", "name": "Ibn Khaldun House", "person": "Ibn Khaldun"}
+      ]
+    }
+  ]
+}

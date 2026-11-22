@@ -29,6 +29,9 @@ pub struct Candidate {
     /// The closest/best element; `members` also holds the rest of a street or river.
     pub primary: OsmRef,
     pub members: Vec<OsmRef>,
+    /// Members the user may leave out: the other directions of a stop.
+    #[serde(default)]
+    pub optional: Vec<OsmRef>,
     pub score: f64,
     /// None for items without coordinates.
     pub distance_m: Option<f64>,
@@ -77,6 +80,10 @@ pub struct MatchItem {
     /// except that a way of a street relation gives way to the relation.
     #[serde(default)]
     pub targets: Vec<OsmRef>,
+    /// Targets the user may leave out: a linked stop's other directions that
+    /// lack the item.
+    #[serde(default)]
+    pub optional_targets: Vec<OsmRef>,
     #[serde(default)]
     pub kind: ItemKind,
     /// Same-named objects nearby that already carry another item: most
@@ -265,8 +272,46 @@ fn chain_key(f: &Feature) -> Option<&'static str> {
     CHAIN_KEYS.iter().copied().find(|k| f.tags.contains_key(*k))
 }
 
+/// How far apart one stop's directions and modes may be: Budapest's stop
+/// items on several stop positions span up to 90 m (90th percentile), Vienna's
+/// up to 195 m.
+const STOP_SPREAD_M: f64 = 200.0;
+
+/// More same-named stops than this are a terminus's bays, not directions
+/// (Népliget: 25 platforms); Vienna's stop items span up to 7 stop positions.
+const STOP_GROUP_MAX: usize = 8;
+
+/// A stop that comes once per direction, and its modes: the item goes on each
+/// direction (Budapest and Vienna tag every stop position, hardly ever the
+/// stop_area), but not on another mode's stop of the same name: Vienna's tram
+/// stop items leave the bus and U-Bahn stops beside them alone (308 of 313).
+fn stop_kind(f: &Feature) -> Option<(&'static str, String)> {
+    let t = |k: &str| f.tags.get(k).map(|s| s.as_str());
+    let kind = match t("public_transport") {
+        Some("stop_position") => "stop_position",
+        Some("platform") => "platform",
+        _ if t("railway") == Some("tram_stop") => "stop_position",
+        _ if t("highway") == Some("bus_stop") => "platform",
+        _ => return None,
+    };
+    let mut modes: Vec<&str> = ["tram", "bus", "trolleybus", "subway", "light_rail", "train", "ferry", "monorail"]
+        .into_iter()
+        .filter(|m| t(m) == Some("yes"))
+        .collect();
+    if modes.is_empty() {
+        if t("railway") == Some("tram_stop") {
+            modes.push("tram");
+        } else if t("highway") == Some("bus_stop") {
+            modes.push("bus");
+        }
+    }
+    Some((kind, modes.join(";")))
+}
+
 struct Chains {
     by_name: HashMap<(&'static str, String), Vec<usize>>,
+    /// (stop kind, modes, name) -> the stops of that name.
+    stops: HashMap<(&'static str, String, String), Vec<usize>>,
     /// (route, ref) -> the direction routes of one line.
     routes: HashMap<(String, String), Vec<usize>>,
 }
@@ -294,7 +339,13 @@ impl Chains {
                 routes.entry(k).or_default().push(i);
             }
         }
-        Chains { by_name, routes }
+        let mut stops: HashMap<(&'static str, String, String), Vec<usize>> = HashMap::new();
+        for (i, f) in features.iter().enumerate() {
+            if let (Some((k, m)), Some(n)) = (stop_kind(f), f.name()) {
+                stops.entry((k, m, n.to_string())).or_default().push(i);
+            }
+        }
+        Chains { by_name, routes, stops }
     }
 
     /// The connected run of same-named ways that contains feature `i`.
@@ -304,6 +355,15 @@ impl Chains {
             if let Some(v) = self.routes.get(&key) {
                 return v.clone();
             }
+        }
+        if let (Some((k, m)), Some(n)) = (stop_kind(f), f.name()) {
+            let near = |&j: &usize| crate::geom::haversine_m(features[j].center, f.center) <= STOP_SPREAD_M;
+            let mut v: Vec<usize> = self.stops[&(k, m, n.to_string())].iter().copied().filter(near).collect();
+            if v.len() > STOP_GROUP_MAX {
+                return vec![i];
+            }
+            v.sort_unstable();
+            return v;
         }
         let (Some(k), Some(n)) = (chain_key(f), f.name()) else { return vec![i] };
         let Some(group) = self.by_name.get(&(k, n.to_string())) else { return vec![i] };
@@ -863,9 +923,11 @@ pub fn build_session(
                     .filter(|&j| !features[j].tags.contains_key(link_key))
                     .map(|j| features[j].osm)
                     .collect();
+                let optional = if stop_kind(f).is_some() { members.iter().copied().filter(|m| *m != f.osm).collect() } else { vec![] };
                 cands.push(Candidate {
                     primary: f.osm,
                     members,
+                    optional,
                     score,
                     distance_m: d,
                     name_score: best_name.0,
@@ -907,7 +969,17 @@ pub fn build_session(
             ItemStatus::NoCandidate
         } else {
             let best = cands[0].score;
-            let second = cands.get(1).map(|c| c.score).unwrap_or(0.0);
+            // A stop item goes on the stop positions (Budapest, Vienna); the
+            // same stop's platforms and stop_area are no rival to them.
+            let top = &features[by_ref[&cands[0].primary]];
+            let same_stop = |c: &Candidate| {
+                let f = &features[by_ref[&c.primary]];
+                stop_kind(top).is_some_and(|(k, _)| k == "stop_position")
+                    && (stop_kind(f).is_some() || f.tags.get("public_transport").is_some_and(|p| p == "stop_area"))
+                    && f.name() == top.name()
+                    && crate::geom::haversine_m(f.center, top.center) <= STOP_SPREAD_M
+            };
+            let second = cands.iter().skip(1).find(|c| !same_stop(c)).map(|c| c.score).unwrap_or(0.0);
             // A match on the name alone is never more than a lead. Nor is one
             // whose namesake nearby already carries another item.
             // Nor is a dissolved village or monastery: whether the suburb or
@@ -932,12 +1004,27 @@ pub fn build_session(
             .iter()
             .filter_map(|r| by_ref.get(r).map(|&i| street_of.get(r).copied().unwrap_or(i)))
             .collect();
+        // A stop linked in one direction only: the others are offered too.
+        let mut optional_ix: Vec<usize> = Vec::new();
+        for &i in &target_ix {
+            if stop_kind(&features[i]).is_some() {
+                for j in chains.chain(&features, i) {
+                    if !features[j].tags.contains_key(link_key) && !target_ix.contains(&j) && !used.contains(&j) {
+                        optional_ix.push(j);
+                    }
+                }
+            }
+        }
+        optional_ix.sort_unstable();
+        optional_ix.dedup();
+        target_ix.extend(&optional_ix);
         target_ix.sort_unstable();
         target_ix.dedup();
         for &i in &target_ix {
             used.insert(i);
         }
         let targets: Vec<OsmRef> = target_ix.iter().map(|&i| features[i].osm).collect();
+        let optional_targets: Vec<OsmRef> = optional_ix.iter().map(|&i| features[i].osm).collect();
         let lacks = |k: &str| target_ix.iter().any(|&i| !features[i].tags.contains_key(k));
         let mut missing: Vec<String> = proposed.iter().filter(|p| lacks(&p.key)).map(|p| p.key.clone()).collect();
         // operator:wikipedia and the like, when every operator has an article.
@@ -953,6 +1040,7 @@ pub fn build_session(
             proposed,
             missing,
             targets,
+            optional_targets,
             kind,
             twins,
             item: item.clone(),
@@ -1297,5 +1385,24 @@ mod tests {
         assert!(!address_matches("Új Fő tér 9", &f));
         let g = feature(&[("addr:street", "Fő tér"), ("addr:housenumber", "8/A")]);
         assert!(address_matches("Fő tér 8/a", &g));
+    }
+
+    #[test]
+    fn stop_directions_are_one_candidate() {
+        // Zsil utca (Q117359086): one stop position per direction, 40 m apart;
+        // a bus stop of the same name and another Zsil utca 2 km away.
+        let stop = |id: i64, lon: f64, tags: &[(&str, &str)]| {
+            let mut f = feature(tags);
+            f.osm = OsmRef::node(id);
+            f.center = [lon, 47.48];
+            f
+        };
+        let tram = [("public_transport", "stop_position"), ("tram", "yes"), ("name", "Zsil utca")];
+        let bus = [("public_transport", "stop_position"), ("bus", "yes"), ("name", "Zsil utca")];
+        let fs = vec![stop(1, 19.0600, &tram), stop(2, 19.0605, &tram), stop(3, 19.0602, &bus), stop(4, 19.09, &tram)];
+        let chains = Chains::new(&fs);
+        assert_eq!(chains.chain(&fs, 0), vec![0, 1]);
+        assert_eq!(chains.chain(&fs, 2), vec![2]);
+        assert_eq!(chains.chain(&fs, 3), vec![3]);
     }
 }

@@ -4,7 +4,8 @@ What the matcher does, why, and the cases that made each rule. The README says h
 says why it behaves as it does, so that a rule is not undone without knowing what it was for.
 
 **Standing rule:** every anomaly found in use becomes an entry in the catalogue below, with the change it led to
-and the test or measurement that pins it, in the same commit as the fix.
+and the test or measurement that pins it, in the same commit as the fix. A rule changed here is also changed in
+the app's Rules table (`src/rules.ts`), a short form of sections 2 to 6 for the mapper.
 
 Sources of truth, in order: the OSM wiki for what a tag means and how its value is written; Wikidata's own
 statements for what an item is; measurement on real extracts (Sopron r1491393, Pécs r575380, Veszprém r1078442,
@@ -36,6 +37,11 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | Only links are written to OSM, never Wikidata's values (`start_date` was dropped) | Wikidata is CC0, but much of it comes from sources whose terms OSM cannot accept, so OSM does not copy data from it |
 | TestFlight and the Mac App Store through an Xcode project wrapping the Tauri build (`macos/`) | Xcode's automatic signing and Organizer upload, as for the Heritage app; the store requires the App Sandbox |
 | No Overpass, for anything | its slowness is why this tool exists; the status uses OSM's replication diffs instead |
+| One stop item may go on several stops: its other directions are offered, ticked, and can be left out (21 November) | Budapest and Vienna map a stop once per direction and put the item on each stop position, hardly ever on the `stop_area` (§ 2.9) |
+| `model:wikidata` for vehicles on display (21 November) | the OSM wiki approves it for aircraft, locomotives and tanks; their `wikidata` belongs to the one vehicle, and is often the model by mistake (§ 4.5) |
+| A vehicle's `wikidata` holding its model is not moved to `model:wikidata` (22 November) | exports never remove or overwrite tags; the model is only added beside it (§ 4.5) |
+| The rules are shown in the app as a table (Rules, beside About; 22 November), with every language's name words and examples | the mapper sees why a match is suggested or a tag offered; all languages are listed, as the area's language need not be the mapper's |
+| Name words are kept per language in one data file (22 November) | the table shows exactly what the matcher uses, and the rules can later be extended per language |
 | The image's Commons categories are offered, the mapper picks | checking whose a category is cost 4–5 rate-limited requests per analysis and was still wrong one time in four; a person sees it at a glance |
 
 ## 2. Wikidata items to OSM objects
@@ -153,6 +159,24 @@ its ways' `highway=*`, and tags added to a linked street go to it (`targets`), n
 a school's tags went to the street. Measured in Budapest: 601 street relations, 399 with `wikidata`; 98 with
 `wikidata` on some ways as well, 6 only on the ways (then the relation is offered it).
 
+### 2.9 Stops in both directions
+
+A stop is mapped once per direction, and Wikidata's item for it goes on each. Measured on the 19 November
+extracts: in Hungary 107 stop items sit on two or more stop positions or platforms of one kind (Budapest: 54 with
+a `stop_area` per direction, so no relation holds both; 19 with one shared `stop_area`); in Vienna 392 (302 on
+two, up to seven), against 11 `stop_area` relations carrying `wikidata` although 1,374 hold both directions.
+The directions lie a median 39 m apart in Hungary (90 % within 90 m) and 49 m in Vienna (all within 195 m).
+
+- **One candidate:** a stop position or platform takes in the same-named stops of the same kind and modes within
+  200 m (`STOP_SPREAD_M`); each extra one is optional, shown ticked, and can be left out. More than 8 are a
+  terminus's bays (Népliget: 25 platforms), not directions, and stay apart.
+- **Same modes only:** Vienna's tram stop items leave the bus and U-Bahn stops of the same name alone (308 of 313
+  untagged same-named stops beside a linked one were another mode).
+- **Stop positions first:** when the best candidate is a stop position, the same stop's platforms and `stop_area`
+  are no rival for the lead (Budapest IX: 7 stop items from ambiguous to suggested).
+- **Linked in one direction only:** the stop's other directions without the item join the targets of *Add tags*,
+  ticked and optional (Hungary 24 such items, Vienna 5).
+
 ## 3. Tags proposed for an item
 
 | Key | From | Ticked |
@@ -191,6 +215,16 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 - Names: a street's name without its street word gives the namesake; other names are searched for runs of two
   to four words that may be a person (§ 4.3). Graves give `buried:wikidata`, memorials and artworks
   `subject:wikidata`, everything else `name:etymology:wikidata`.
+- **Museums about a person** give `subject:wikidata` (the OSM wiki lists `tourism=museum` under
+  Key:subject:wikidata; Hungarian museums carrying either key: 15 `subject:wikidata`, 5 `name:etymology:wikidata`).
+  The name must be the person and museum words only (`museum_words`: múzeum, gyűjtemény, emlékház, Haus, musée,
+  maison natale, casa museo, дом-музей…), with fillers between them ("és", "national", "de"): "Varga Imre
+  Gyűjtemény", "Maison natale de Victor Hugo", "Beethoven-Haus". A topic word means the museum is only named after
+  someone and keeps `name:etymology:wikidata`: "Kresz Géza Mentőmúzeum" (ambulances), "Völgyes Ferenc
+  Helytörténeti Gyűjtemény" (local history). A single word after a preposition is a place or a thing ("Museo del
+  Prado", "Musée du Louvre"); without one it is a surname ("Musée Rodin"). A museum linked under either key gets
+  nothing new. Glued German names ("Goethehaus") are not split: "Stadtmuseum" and "Bergbaumuseum" would become
+  surnames.
 - Existing `*:wikidata` keys give *Linked* rows.
 
 ### 4.2 Objects
@@ -228,6 +262,55 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 - **Architects and artists:** the person's occupations are checked against architect (Q42973) and the artist
   roots (Q483501, Q3391743, Q108289408, Q1294787; sculptors were missing before the last two).
 - **Sure** when not a surname, score ≥ 0.55 and a single candidate or a lead ≥ 0.15.
+
+### 4.4 Languages
+
+The word lists are kept per language in `core/src/names.json` (`names.rs`), which the matcher and the app's Rules
+table both read; each language's examples there are tests (`language_examples`), and the table shows them with
+what is looked up. They cover Hungarian, German, English, Dutch, the Scandinavian languages, Finnish,
+French, Spanish, Catalan, Italian, Portuguese, Romanian, Polish, Czech, Slovak, the South Slavic languages,
+Russian, Ukrainian, Bulgarian, Turkish and Greek. Names in scripts without spaces (Chinese, Japanese) are not
+split.
+
+- **Street word last** (`street_after`): "Petőfi Sándor utca", "Baker Street", "Atatürk Caddesi".
+- **Street word first** (`street_before`), prepositions and articles after it dropped: "Rue Victor Hugo",
+  "Calle de Miguel de Cervantes", "Aleja Jana Pawła II". After a preposition a single word is a place or a thing,
+  not a surname: in Luxembourg City 71 of 85 such rows were "Rue de la Gare", "Place de Metz", "Rue d'Amsterdam".
+- **Glued** (`glued`), on the last word: "Goethestraße", "Van Goghstraat", "Strindbergsgatan". Scandinavian street
+  words take the name in the genitive, so its s is dropped ("Karl Johans gate" → Karl Johan).
+- **Slavic and Russian street names in the genitive** ("Jana Pawła II", "улица Пушкина") are looked up as they
+  stand and rarely match a label; Russian adjective names ("Пушкинская улица") never do.
+- **Other names mentioning a street** (`road_words`, with the cases a school or stop takes them in: "ulicy", "на
+  улице"; glued German and Dutch ones too): the person is the street's namesake, so nothing is looked up. Words
+  that are common words elsewhere ("via", "place", "plaza", "tie") are left out. Hungarian also marks it with an
+  adjective ("Utcai", `street_adjectives`).
+
+### 4.5 Vehicle models
+
+Vehicles on display (`historic=aircraft|locomotive|railway_car|wagon|tram|tank|cannon|vehicle|ship|boat`, or the
+same as `memorial=*`) get `model:wikidata`, the OSM wiki's key for the model (approved; Key:model:wikidata), in
+`models.rs`.
+
+- **Text:** `model=*`, else the name, when it holds a designation (a number and a letter: "MiG-21", "MÁV 375";
+  "Phoenix" and "1" are a vehicle's own name). Dropped: what follows a comma (a registration: "An-2, HA-MHI";
+  "MÁV 375,1032"), quotes and brackets (nicknames: `MiG-21 "Fishbed"`), trailing lowercase words (type words in
+  any language: "gőzmozdony", "main battle tank"), and a suffix or noun after the number ("T-34-es", "T34-Panzer").
+  Every leading run of words holding the designation is tried ("MiG-21 Bisz 75A" → "MiG-21", "MiG-21 Bisz"…).
+- **Spellings:** Wikidata writes en dashes ("MiG–21"), a dash between letters and number ("T-34" for "T34"),
+  and mixed case ("An-24" for "AN-24"); underscores in `model=*` are spaces. Rolling stock classes carry a class
+  word: "MÁV 424 sorozat", "MÁV 424 class", "Baureihe 52", "řada 498".
+- **Lookup:** exact label or alias in the area's languages and `mul`, among items that are models: vehicle model,
+  product model, product family, aircraft model and type, tram, truck, artillery, radar, combat and military
+  vehicle models, ship class (`MODEL_ROOTS`; Wikidata files locomotive classes under the first two, aircraft and
+  tank models only under product family).
+- **Ranking:** label 0.6, alias 0.5, +0.05 a word for longer texts; +0.3 for a model of the vehicle's kind ("T-34"
+  is a tank and a Beechcraft trainer), −0.2 otherwise; up to +0.2 for Wikipedia articles (Wikidata often has a
+  family with the articles beside a bare item of the same label: MiG–21, 60 articles; MiG-21, 1). Below 0.4 a
+  candidate is dropped ("V60,003", a locomotive, is no Volvo V60). Sure at 0.8 with a lead of 0.15, counted
+  before the score is capped at 1.
+- **`wikidata=*` holding a model:** offered as `model:wikidata` (0.95). The wrong `wikidata` stays: nothing is ever
+  removed (§ 3), and Peter decided on 22 November not to move it either (29 such vehicles in Hungary).
+- **Existing `model:wikidata`** gives a *Linked* row.
 
 ## 5. Status since the extract
 
@@ -335,3 +418,7 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 | 44 | Several architects, artists, subjects or patron saints on one object (issue #10) | each name a row accepted on its own; the export dropped the second value for the same key as a conflict. Pécs Cathedral (Péter apostol, Pál apostol), architects Dajka Péter and Puhl Antal, subjects Szent István and Boldog Gizella | siblings accepted together from one row; `*:wikidata` values join into a list | `export::several_architects_make_one_list`; measured in the Pécs, Szentendre, Balatonfüred and Sopron districts |
 | 45 | "Szűz Mária és Szent Ányos-templom", Balatonfüred district | only Szűz Mária was looked up: "Ányos-templom" is not a capitalised word | capitalised runs read the word before a hyphenated lowercase suffix, as titled runs already did | `secondary::names_inside_other_names` |
 | 46 | Eger on another computer with the 20 Nov extract, after the day's uploads from this one | "Update status" found nothing: Geofabrik's feed ended at 21:21 UTC the day before, and the API check covers only the exports of the computer asking. The day's uploads came back as tasks | the time since the feed's end is read from the planet's hourly and minutely diffs; the update also runs when an extract is opened | `status::recent_edits_override_the_feed`, `status::iso_times`; the 19 Nov extract, Eger (r1418156): the 92 decisions (115 objects) exported after the feed's end all present; 53 items offered again (35 suggested, 18 ambiguous) and 10 tag rows become linked |
+| 47 | Varga Imre Gyűjtemény (r2586811, Óbuda), the sculptor's museum | Imre Varga was offered only as `name:etymology:wikidata`, unsure beside a judoka of the same name; `subject:wikidata` was never proposed for a museum | a museum named after a person and museum words only gets `subject:wikidata`; a topic word keeps `name:etymology:wikidata` (§ 4.1) | `secondary::museums_about_a_person`, `secondary::museum_person_is_its_subject`; Óbuda: Varga Imre, Victor Vasarely, Kassák Lajos move to `subject:wikidata`, Sopron: Soproni Horváth József, Budapest VI: no change. All 1,775 named Hungarian museums: 619 give a person to look up; of the 206 single words, 96 have people with that family name, about half of them right (Beethoven, Barcsay, Munkácsy) and half place adjectives or nouns (Balatoni, Tokaji, Posta), unsure surname rows |
+| 48 | Street and road words in languages other than Hungarian, German and English | "Rue Victor Hugo", "Van Goghstraat", "Strindbergsgatan" gave nothing: only trailing street words were stripped and a glued word only when it was the whole name | street words for the major European languages, Russian, Ukrainian, Turkish and Greek; leading street words; glued words on the last word; the Scandinavian genitive; a single word after a preposition is no surname (§ 4.4) | `secondary::street_names`; Luxembourg City (r407489): 61 new rows (31 sure full names such as Elsy Jacobs and Charly Gaul, 16 unsure full names, 14 unsure surnames); 71 rows such as "Rue de la Gare" → Danny Gare avoided by the preposition rule; 5 rows gone, objects named after their street ("VdL - Belair - rue Aloyse Kayser", "Grand-Rue"). Lisbon, Misericórdia (r6427493): 16 new rows, 13 sure, saints among them ("Travessa de São Paulo" → Paulo de Tarso); Frederiksberg (r2186660): 3 new rows from the genitive ("Tommy Seebachs Plads"); Novi Zagreb - istok (r3173894): none, Croatian names the person in the genitive ("Ulica Ivana Gundulića") |
+| 49 | A tram stop mapped once per direction, the item on both (Budapest "Zsil utca", Q117359086; Vienna) | only one stop position was offered; the other direction came up as a rival candidate with the same score, so the item stayed ambiguous, or, once one direction was linked, the other was never offered | the directions form one candidate, the extra ones optional; linked stops offer their missing directions; same modes only; stop positions beat the same stop's platforms (§ 2.9) | `matching::stop_directions_are_one_candidate`; Budapest IX (r1552462): 7 stop items ambiguous → suggested with all directions, 3 linked ones offered their missing directions; Floridsdorf (r1991437): 3 items gain directions, no status changes |
+| 50 | Vehicles on display without `model:wikidata` | nothing proposed the model; 29 Hungarian vehicles carried the model's item as `wikidata` | `model:wikidata` from `model=*` or the name, by label and alias among model items of the vehicle's kind (§ 4.5) | `models::model_texts`; the 117 Hungarian vehicles with `model:wikidata` looked up with it hidden: 94 right and sure, 6 right but unsure, 8 sure on another item (mostly the variant: MiG-21U, MiG-21bis, An-24V, Li-2T; one miss, C-47B Dakota → DC-3), 9 nothing. New sure rows: Hungary 31, Austria 3, Denmark 6, Portugal 11, Croatia 4, Luxembourg 1 (F-104, Fiat G.91, Boeing 727, Bravia Chaimite, MÁV 375) |

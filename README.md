@@ -45,6 +45,7 @@ uploaded, it isn't offered again. The OSM login is kept in the Keychain.
 
 The rules below are explained, with their reasons and the cases that made them,
 in [docs/BUSINESS-LOGIC.md](docs/BUSINESS-LOGIC.md).
+In the app, **Rules** in the toolbar shows them as a table.
 
 Wikidata items are collected three ways. The first two always run:
 
@@ -99,6 +100,11 @@ subclass chain.
 - **Scoring:** names are compared with words weighted by rarity in the area. A
   matching `wikipedia` tag or an OSM ID on Wikidata gives a strong bonus. Objects
   that already have a `wikidata` tag are never candidates.
+- **Stops:** a stop mapped once per direction is one candidate: the item goes
+  on each direction's stop position (as in Budapest and Vienna). The other
+  directions are ticked and can be left out; a stop linked in one direction is
+  offered the others under *Add tags*. Stops of another mode with the same
+  name (a bus stop beside a tram stop) are left alone.
 - **Lines:** a line on Wikidata (`route=bus`) is matched to its `route_master`.
   Where OSM has no master, the line's direction routes (same `route` and `ref`)
   are offered together. A `ref` that appears in the item's name counts as a name
@@ -164,15 +170,27 @@ subclass chain.
   - **What it reads:** text tags (`name:etymology`, `architect`,
     `artist_name`/`artist`, `subject`, `buried`, `operator`, `owner`) and names.
   - **Street names:** the street words are stripped ("Petőfi Sándor utca" →
-    Petőfi Sándor, "Johann-Sebastian-Bach-Straße" → Johann Sebastian Bach). A
-    lone surname ("Kossuth utca") goes through Wikidata family-name items and is
+    Petőfi Sándor, "Johann-Sebastian-Bach-Straße" → Johann Sebastian Bach,
+    "Rue Victor Hugo" → Victor Hugo, "Van Goghstraat" → Van Gogh,
+    "Strindbergsgatan" → Strindberg). Street words are listed for the major
+    European languages, Russian, Ukrainian, Turkish and Greek; a single word
+    after a preposition ("Rue de la Gare") is a place, not a person. A lone
+    surname ("Kossuth utca") goes through Wikidata family-name items and is
     never marked sure.
   - **Other names:** a run of two or three capitalised words can be a person
     ("Petőfi Sándor Általános Iskola"). On a statue or memorial this means
     `subject:wikidata`, on a tomb `buried:wikidata`, otherwise
-    `name:etymology:wikidata`.
+    `name:etymology:wikidata`. A museum whose name is a person and museum
+    words only ("Varga Imre Gyűjtemény", "Maison natale de Victor Hugo",
+    "Musée Rodin") is about that person: `subject:wikidata`. One with a topic
+    word ("Kresz Géza Mentőmúzeum") is only named after someone.
   - **Not read:** bus stops, routes and stations, whose names come from a
     street.
+  - **Vehicle models:** an aircraft, locomotive, tank or other vehicle on
+    display gets `model:wikidata` from `model=*` or a name holding a
+    designation (`MiG-21 "Fishbed"`, "MÁV 375 gőzmozdony"), looked up by
+    Wikidata label and alias among models of its kind. A `wikidata` that is
+    the model rather than the vehicle is offered as `model:wikidata`.
   - **Lookup and ranking:** exact labels are looked up on Wikidata. Candidates
     are ranked by fitting occupation (architect, artist), citizenship of the
     area's country, being dead (for namesakes) and the number of Wikipedia
