@@ -18,6 +18,8 @@ export interface BoundaryInfo {
   place: string | null;
   wikidata: string | null;
   name_en: string | null;
+  /** The route's kind (hiking, bicycle …) when this is a route, not an area. */
+  route: string | null;
 }
 
 export interface OpenedFile {
@@ -62,6 +64,10 @@ export interface WdItem {
   address: string | null;
   /** Found only because its label equals an OSM name here. */
   found_by_name: boolean;
+  /** Wikidata has no coordinates; this article's point stands in for them. */
+  article_point?: { wiki: string; title: string; coord: [number, number] } | null;
+  /** Placed only by its article, and no class says it is a place. */
+  place_unsure?: boolean;
 }
 
 export interface Candidate {
@@ -121,6 +127,9 @@ export interface Area {
   outers: Coord[][];
   inners: Coord[][];
   bbox: BBox;
+  /** A route: its lines, and the strip either side searched. */
+  route: Coord[][];
+  radius_m: number;
 }
 
 export interface Session {
@@ -134,9 +143,34 @@ export interface Session {
   /** Operator/owner/network item -> "hu:Title". */
   entity_wikipedia: Record<string, string>;
   tag_suggestions: TagSuggestion[];
+  /** Commons categories that could be Wikidata items. */
+  new_items: NewItem[];
 }
 
-export type TagSource = "existing" | "street" | "etymology_tag" | "name" | "surname" | "text_tag";
+/** A Commons category of a thing in the area with no Wikidata item. Only Commons data: OSM data may not go into Wikidata. */
+export interface NewItem {
+  /** Without "Category:". */
+  category: string;
+  label: string;
+  /** The middle of its photos' coordinates, both kinds: to place it. */
+  coord: Coord;
+  /** The middle of its object locations: the only coordinate for Wikidata. */
+  object_coord: Coord | null;
+  object_points: number;
+  /** Where its photos were taken from. */
+  cameras: Coord[];
+  photos: number;
+  kind: "house" | "street" | "other";
+  address: string | null;
+  /** The OSM objects that get the item once it exists. */
+  objects: OsmRef[];
+  /** [Q-id, label] for "instance of". */
+  classes: [string, string][];
+  /** Items that may be this already: the category is connected to one. */
+  existing: Entity[];
+}
+
+export type TagSource = "existing" | "street" | "etymology_tag" | "name" | "surname" | "text_tag" | "commons";
 
 export interface Entity {
   qid: string;
@@ -165,7 +199,7 @@ export interface TagSuggestion {
   linked: boolean;
 }
 
-export type DecisionKind = "accepted" | "rejected" | "exported";
+export type DecisionKind = "accepted" | "rejected" | "exported" | "created";
 
 export interface Decision {
   kind: DecisionKind;

@@ -114,6 +114,9 @@ pub struct Session {
     pub entity_wikipedia: HashMap<String, String>,
     /// Secondary tags found from OSM names and text tags.
     pub tag_suggestions: Vec<crate::secondary::TagSuggestion>,
+    /// Commons categories that could be Wikidata items.
+    #[serde(default)]
+    pub new_items: Vec<crate::commons::NewItem>,
 }
 
 pub struct Settings {
@@ -735,6 +738,7 @@ pub fn build_session(
                     "organization" => item.found_by_name,
                     "business" | "government agency" => false,
                     "settlement" | "structure" | "archaeological site" | "ruins" | "destroyed building" => false,
+                    "geographical feature" | "protected area" | "embassy" | "consulate" | "transport network" => false,
                     _ => true,
                 })
                 .cloned()
@@ -910,7 +914,13 @@ pub fn build_session(
                     reasons.push(format!("ref {} in the name", f.tags.get("ref").map(|s| s.as_str()).unwrap_or("")));
                 }
                 reasons.push(match d {
+                    Some(d) if d <= 0.0 && item.article_point.is_some() => {
+                        "the point of its Wikipedia article is inside; Wikidata has no coordinates".to_string()
+                    }
                     Some(d) if d <= 0.0 => "point is inside".to_string(),
+                    Some(d) if item.article_point.is_some() => {
+                        format!("{d:.0} m from the point of its Wikipedia article; Wikidata has no coordinates")
+                    }
                     Some(d) if item.geonames_coords => format!("{d:.0} m away; Wikidata's point is from GeoNames, often a kilometre off"),
                     Some(d) if slack > 0.0 => format!("{d:.0} m away; Wikidata's point is rounded to whole arc minutes"),
                     Some(d) => format!("{d:.0} m away"),
@@ -984,7 +994,15 @@ pub fn build_session(
             // whose namesake nearby already carries another item.
             // Nor is a dissolved village or monastery: whether the suburb or
             // the ruin is the same thing is for a person to say.
-            if best >= 0.7 && best - second >= 0.12 && !item.found_by_name && twins.is_empty() && !item.demolished {
+            // Nor is an item placed only by its article whose class does not say
+            // it is a place at all.
+            if best >= 0.7
+                && best - second >= 0.12
+                && !item.found_by_name
+                && twins.is_empty()
+                && !item.demolished
+                && !item.place_unsure
+            {
                 ItemStatus::Suggested
             } else {
                 ItemStatus::Ambiguous
@@ -1071,6 +1089,7 @@ pub fn build_session(
         entity_labels: wd.entity_labels.clone(),
         entity_wikipedia: wd.entity_wikipedia.clone(),
         tag_suggestions: Vec::new(),
+        new_items: Vec::new(),
     }
 }
 

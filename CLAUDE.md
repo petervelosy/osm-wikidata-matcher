@@ -42,7 +42,7 @@ cd src-tauri/gen/apple && xcodebuild -project basilical-map-enricher.xcodeproj -
   -configuration release -sdk iphonesimulator -derivedDataPath ../../../target/ios-sim build
 ```
 
-Install with `xcrun simctl install`, launch with `SIMCTL_CHILD_BME_AUTORUN=1|nocoords|review|tags|about|rules|names xcrun simctl launch`
+Install with `xcrun simctl install`, launch with `SIMCTL_CHILD_BME_AUTORUN=1|nocoords|review|tags|create|commons|menu|area|about|rules|names xcrun simctl launch`
 (a `settings.json` with `last_pbf` in the app's data container opens the extract). Leave the simulators the Heritage
 sessions have booted alone. iOS icons must have no alpha channel: `tauri icon` adds one, flatten them after it.
 

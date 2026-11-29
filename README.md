@@ -13,15 +13,57 @@ official query service as a fallback.
 
 ## Use
 
-1. **Open extract…** and pick a `.osm.pbf` file. The first time you open a file,
+The setup (extract, area, options) shows until an area is analysed; afterwards
+the area's name at the top left brings it back. On a phone it is a screen of its
+own.
+
+1. **Open OSM extract…** and pick a `.osm.pbf` file. The first time you open a file,
    the app indexes its boundaries and every existing `wikidata=*` tag (under a
    second for Hungary). The index is cached.
-2. Type a settlement name, pick its boundary, then press **Find matches**
-   (about 5 s for a town).
-3. Work through **To review**. Keys: `↓`/`↑` move between items, `1`–`8` pick a
-   candidate, `A` accepts it, `X` rejects the item, `U` undoes, `J` loads the
-   candidate in JOSM through remote control.
-4. **Save…** fetches the current version of each element from the OSM API and
+2. Type a town, district or county, pick its boundary, then press **Find
+   matches** (about 5 s for a town). A hiking, cycling, riding or ski route
+   can be picked instead: everything within the distance you set (1 km by
+   default) of its ways is searched, across every municipality it passes
+   (about a minute the first time for a 100 km trail, 10 s after). **Options** sets the Wikipedia language and
+   the slow look-up of every OSM name.
+3. Work through the four tasks, in order. The button at the top of the list
+   shows the current task and opens the others; each task has *To do* and
+   *Done*.
+   1. **Create Wikidata items from Commons:** Commons categories of things
+      here that no Wikidata item knows: houses, streets, statues, plaques,
+      schools. *On OSM* (an OSM object matches), *Not on OSM*, *Opened*. Set
+      the labels and descriptions in English and in the area's language (the
+      title starts in English; move it when it is the local name) and the
+      class; **Create on Wikidata** opens QuickStatements with the item filled
+      in from Commons (label, Commons sitelink and category, the photos'
+      object locations as coordinates, the area, the street address). Where a
+      photo was taken from is never used as the item's coordinates; the map
+      shows object locations as a filled dot and camera locations as hollow
+      rings. Run it there;
+      QuickStatements may save even if you cancel, so fill in everything
+      first. Nothing from OSM goes into Wikidata.
+   2. **Link Commons categories to Wikidata:** categories whose item exists
+      but is not connected: an item naming the category as its Commons
+      category, or one with the same address or a like name near the photos.
+      **Connect on Wikidata** adds the category to the chosen item; **None of
+      these** sends the category to task 1.
+   3. **Link OSM to Wikidata:** Wikidata items no OSM object carries yet.
+      *Likely match* (one object clearly fits) and *Check*; under them *Not on
+      OSM* and *Not mappable* (people, events, things that are gone). Items
+      made or connected in tasks 1 and 2 come here too, marked *new*.
+   4. **Fill secondary wiki tags on OSM:** links missing on objects already
+      linked (Wikipedia, Commons…), and the people, saints and models named
+      in OSM names and tags (`name:etymology:wikidata`, `subject:wikidata`,
+      `model:wikidata`…).
+
+   After QuickStatements has run, **Check Wikidata now** (`C`) asks Wikidata
+   which item has the category as its Commons sitelink; the app also asks
+   when it comes back to the front.
+
+   Under each item: **Link**, **Not this one**, **Skip**. Keys: `↓`/`↑` move,
+   `1`–`8` pick an object or a person, `L` links, `N` not this one, `S` skips,
+   `U` undoes, `J` loads the object in JOSM through remote control.
+4. **Save… changes** fetches the current version of each element from the OSM API and
    adds only the tags the element doesn't have yet. The review shows every
    changed object with all its tags before and after, and, under **Upload
    XML**, the changeset and the osmChange exactly as they would be uploaded.
@@ -47,7 +89,7 @@ The rules below are explained, with their reasons and the cases that made them,
 in [docs/BUSINESS-LOGIC.md](docs/BUSINESS-LOGIC.md).
 In the app, **Rules** in the toolbar shows them as a table.
 
-Wikidata items are collected three ways. The first two always run:
+Wikidata items are collected four ways. The first three always run:
 
 1. **With coordinates:** every item whose coordinates fall inside the boundary.
 2. **Without coordinates, but placed here:** items Wikidata links to the
@@ -55,7 +97,13 @@ Wikidata items are collected three ways. The first two always run:
    links are located in (P131), location (P276), part of (P361), located on
    street (P669) and headquarters (P159). Bus lines, quarters, companies and
    rooms of a building arrive this way.
-3. **By name only** (optional, the *Search by name* box or `--by-name`): every
+3. **Point only on Wikipedia:** articles in the area's Wikipedia whose
+   coordinates lie inside the boundary, while their item has none. Only places
+   count: buildings, ruins, settlements, natural features, protected areas and
+   embassies, not companies, ministries or events. The article's point stands in
+   for the item's (*Coordinates only on Wikipedia* in the location filter); an
+   item with no class at all is never suggested.
+4. **By name only** (optional, the *Search by name* box or `--by-name`): every
    OSM name in the area is looked up on Wikidata, to find items with no location
    claims at all. This takes about a minute per town. In Sopron and Pécs it found
    only homonyms (films, people, companies), all of which the rules below
@@ -69,7 +117,7 @@ subclass chain.
 
 - **Items set aside:** an item is shown as *Linked* when its Q-id is already
   tagged on any element in the extract.
-- **Excluded items:** these go under *Other*:
+- **Excluded items:** these go under *Not mappable*:
   - people, paintings, films and other works;
   - teams, periodicals, seasons and terms;
   - brands and retail chains, which go into `brand:wikidata` on OSM;
@@ -103,7 +151,7 @@ subclass chain.
 - **Stops:** a stop mapped once per direction is one candidate: the item goes
   on each direction's stop position (as in Budapest and Vienna). The other
   directions are ticked and can be left out; a stop linked in one direction is
-  offered the others under *Add tags*. Stops of another mode with the same
+  offered the others under *Add links*. Stops of another mode with the same
   name (a bus stop beside a tram stop) are left alone.
 - **Lines:** a line on Wikidata (`route=bus`) is matched to its `route_master`.
   Where OSM has no master, the line's direction routes (same `route` and `ref`)
@@ -164,8 +212,8 @@ subclass chain.
   its Wikidata page, with the years it held the role; ended ones are greyed.
   Lists of more than three values start unticked. Items that are already linked
   but whose OSM object lacks some of these tags (or `wikipedia` /
-  `wikimedia_commons`) appear under **Add tags**.
-- **Tags from OSM names** (the second list mode): the app also works from
+  `wikimedia_commons`) appear under **Add links**.
+- **Links from OSM names** (also under **Add links**): the app also works from
   the OSM side.
   - **What it reads:** text tags (`name:etymology`, `architect`,
     `artist_name`/`artist`, `subject`, `buried`, `operator`, `owner`) and names.
@@ -191,6 +239,17 @@ subclass chain.
     designation (`MiG-21 "Fishbed"`, "MÁV 375 gőzmozdony"), looked up by
     Wikidata label and alias among models of its kind. A `wikidata` that is
     the model rather than the vehicle is offered as `model:wikidata`.
+  - **Commons categories without a Wikidata item:** many houses, busts,
+    memorials, streets and schools have a Commons category that no Wikidata
+    item knows (Sopron: 957 under the town's category). PetScan lists them in
+    one request; each is placed by its photos' coordinates (one Commons request
+    each, kept 30 days) and offered as `wikimedia_commons=Category:…` for
+    the OSM object it shows: a house by its address ("Ógabona tér 28
+    (Sopron)"), a street by name, anything else by name nearby. Objects that
+    have `wikimedia_commons` or `wikidata` already are left alone. The first
+    run in a town takes a minute or two more (Wikimedia allows 200 requests a
+    minute). The same categories, placed inside the area, are listed under
+    **Create items**.
   - **Lookup and ranking:** exact labels are looked up on Wikidata. Candidates
     are ranked by fitting occupation (architect, artist), citizenship of the
     area's country, being dead (for namesakes) and the number of Wikipedia
@@ -226,7 +285,7 @@ subclass chain.
     value's name.
   - **Export:** all ticks from both modes go into the same file. An object
     getting both a `wikidata` match and an `operator:wikidata` gets both.
-- **Update status from OSM:** reads the edits made since the extract was cut
+- **Check OSM for new edits** (in the ⋯ menu): reads the edits made since the extract was cut
   and saves them as `hungary-latest.status.json` for `hungary-latest.osm.pbf`:
   in the app's data folder (`status/`), next to the `.pbf` for `bme status`.
   The app takes over a file already next to the extract. Every analysis of
@@ -264,6 +323,7 @@ subclass chain.
 cargo build --release -p matcher-cli
 ./target/release/bme boundaries hungary-latest.osm.pbf sopron
 ./target/release/bme match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
+./target/release/bme match hungary-latest.osm.pbf 2195579 --radius 1000         # along a route relation
 ./target/release/bme features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has
 ./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --min-score 0.9 --limit 10
 ./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --enrich      # missing tags on linked objects

@@ -51,7 +51,7 @@ pub fn polygon_contains(outers: &[Vec<Coord>], inners: &[Vec<Coord>], p: Coord) 
     outers.iter().any(|r| ring_contains(r, p)) && !inners.iter().any(|r| ring_contains(r, p))
 }
 
-fn polyline_dist_m(line: &[Coord], p: Coord) -> f64 {
+pub fn polyline_dist_m(line: &[Coord], p: Coord) -> f64 {
     match line.len() {
         0 => f64::INFINITY,
         1 => haversine_m(p, line[0]),
@@ -175,6 +175,77 @@ pub fn assemble_rings(mut parts: Vec<Vec<(i64, Coord)>>) -> (Vec<Vec<Coord>>, Ve
     (rings, open)
 }
 
+/// The strip within some distance of a route's lines. Each segment is filed
+/// under every grid cell its buffered box touches, so a point needs only its
+/// own cell: one lookup and a few segment distances, however long the route.
+#[derive(Debug, Clone)]
+pub struct Corridor {
+    lines: Vec<Vec<Coord>>,
+    /// Furthest distance asked about (radius plus slack).
+    reach_m: f64,
+    dlat: f64,
+    dlon: f64,
+    grid: std::collections::HashMap<(i32, i32), Vec<(u32, u32)>>,
+}
+
+impl Corridor {
+    pub fn new(lines: &[Vec<Coord>], reach_m: f64) -> Corridor {
+        let lat = bbox_of(lines.iter().flatten()).center()[1];
+        // Cells about `reach_m` square; longitude cells sized for the route's
+        // middle latitude and boxes padded for each segment's own.
+        let dlat = reach_m / 111_320.0;
+        let dlon = reach_m / (111_320.0 * lat.to_radians().cos().max(0.01));
+        let mut c = Corridor { lines: lines.to_vec(), reach_m, dlat, dlon, grid: Default::default() };
+        for (li, l) in lines.iter().enumerate() {
+            let segs: Vec<(usize, Coord, Coord)> = match l.len() {
+                0 => Vec::new(),
+                1 => vec![(0, l[0], l[0])],
+                _ => l.windows(2).enumerate().map(|(i, w)| (i, w[0], w[1])).collect(),
+            };
+            for (si, a, b) in segs {
+                let bb = bbox_of([&a, &b]).buffered(reach_m);
+                let (x0, y0) = c.cell([bb.min_lon, bb.min_lat]);
+                let (x1, y1) = c.cell([bb.max_lon, bb.max_lat]);
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        c.grid.entry((x, y)).or_default().push((li as u32, si as u32));
+                    }
+                }
+            }
+        }
+        c
+    }
+
+    fn cell(&self, p: Coord) -> (i32, i32) {
+        ((p[0] / self.dlon).floor() as i32, (p[1] / self.dlat).floor() as i32)
+    }
+
+    /// Distance to the route if it is at most the corridor's reach.
+    pub fn distance_m(&self, p: Coord) -> Option<f64> {
+        let segs = self.grid.get(&self.cell(p))?;
+        let d = segs
+            .iter()
+            .map(|&(li, si)| {
+                let l = &self.lines[li as usize];
+                let a = l[si as usize];
+                seg_dist_m(p, a, *l.get(si as usize + 1).unwrap_or(&a))
+            })
+            .fold(f64::INFINITY, f64::min);
+        (d <= self.reach_m).then_some(d)
+    }
+
+    /// Whether any part of the box may lie within reach (cells only, so
+    /// it can say yes for a box just beyond).
+    pub fn touches(&self, b: &BBox) -> bool {
+        let (x0, y0) = self.cell([b.min_lon, b.min_lat]);
+        let (x1, y1) = self.cell([b.max_lon, b.max_lat]);
+        if ((x1 - x0 + 1) as i64) * ((y1 - y0 + 1) as i64) > self.grid.len() as i64 {
+            return self.grid.keys().any(|&(x, y)| x >= x0 && x <= x1 && y >= y0 && y <= y1);
+        }
+        (x0..=x1).any(|x| (y0..=y1).any(|y| self.grid.contains_key(&(x, y))))
+    }
+}
+
 /// Drops vertices so a ring or line has at most `max` points (display only).
 pub fn thin(coords: &[Coord], max: usize) -> Vec<Coord> {
     if coords.len() <= max || max < 3 {
@@ -200,6 +271,19 @@ mod tests {
         assert_eq!(rings[0].len(), 5);
         assert!(ring_contains(&rings[0], [0.5, 0.5]));
         assert!(!ring_contains(&rings[0], [1.5, 0.5]));
+    }
+
+    #[test]
+    fn corridor_along_a_bent_route() {
+        // 16.0,47.0 east to 16.1, then north to 47.1: about 7.6 km and 11 km.
+        let c = Corridor::new(&[vec![[16.0, 47.0], [16.1, 47.0], [16.1, 47.1]]], 1000.0);
+        let d = c.distance_m([16.05, 47.005]).unwrap();
+        assert!((d - 556.0).abs() < 5.0, "{d}");
+        assert!(c.distance_m([16.05, 47.01]).is_none(), "1.1 km off");
+        assert!(c.distance_m([16.11, 47.05]).is_some(), "760 m east of the northern leg");
+        assert!(c.distance_m([16.05, 47.05]).is_none(), "inside the bend, 3.8 km off");
+        assert!(c.touches(&BBox { min_lon: 16.04, min_lat: 47.004, max_lon: 16.06, max_lat: 47.006 }));
+        assert!(!c.touches(&BBox { min_lon: 17.0, min_lat: 48.0, max_lon: 17.1, max_lat: 48.1 }));
     }
 
     #[test]

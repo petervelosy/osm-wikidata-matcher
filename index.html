@@ -8,51 +8,83 @@
   </head>
   <body>
     <header class="toolbar">
-      <button id="open-btn" class="btn">Open extract…</button>
+      <button id="area-btn" class="btn area-btn" title="Change the extract or the area">
+        <b id="area-name">Choose an area</b> <span class="chev">▾</span>
+      </button>
       <div class="file-info" id="file-info">No extract opened</div>
-      <div class="area-picker">
-        <input id="area-input" type="search" placeholder="Settlement or area name" autocomplete="off" disabled />
-        <ul id="area-results" class="dropdown" hidden></ul>
-      </div>
-      <label class="lang" title="Wikipedia language for the wikipedia tag; empty = the country's language">
-        Lang <input id="lang-input" type="text" size="4" placeholder="auto" />
-      </label>
-      <label class="lang" title="Also look up every OSM name in the area on Wikidata, to find items that have no location at all. Takes about a minute and finds few real matches.">
-        <input id="byname-input" type="checkbox" /> Search by name
-      </label>
-      <button id="analyze-btn" class="btn primary" disabled>Find matches</button>
       <div class="spacer"></div>
-      <button id="status-btn" class="btn" disabled title="Read the OSM edits made since the extract (everyone's, from the extract's update feed) and check the objects exported from here on the OSM API.">Update status from OSM</button>
       <button id="export-btn" class="btn primary" disabled>Save…</button>
-      <button id="rules-btn" class="btn">Rules</button>
-      <button id="about-btn" class="btn">About</button>
+      <div class="menu-wrap">
+        <button id="menu-btn" class="btn" aria-label="More" title="More">⋯</button>
+        <div id="menu" class="menu" hidden>
+          <button id="status-btn" disabled title="Reads everyone's OSM edits since the extract was made, so objects linked since then show as done.">Check OSM for new edits</button>
+          <button id="rules-btn">Rules</button>
+          <button id="about-btn">About</button>
+        </div>
+      </div>
     </header>
+
+    <section class="setup" id="setup">
+      <div class="steps">
+        <div class="step-row">
+          <span class="step">1</span>
+          <button id="open-btn" class="btn">Open OSM extract…</button>
+          <span class="muted step-hint">A <code>.osm.pbf</code> file, e.g. from Geofabrik</span>
+        </div>
+        <div class="step-row">
+          <span class="step">2</span>
+          <div class="area-picker">
+            <input id="area-input" type="search" placeholder="Town, district, county or route" autocomplete="off" disabled />
+            <ul id="area-results" class="dropdown" hidden></ul>
+          </div>
+          <label id="radius-row" class="muted" hidden>within
+            <input id="radius-input" type="number" min="50" max="10000" step="50" value="1000" /> m of the route</label>
+        </div>
+        <div class="step-row">
+          <span class="step">3</span>
+          <button id="analyze-btn" class="btn primary" disabled>Find matches</button>
+        </div>
+      </div>
+      <details class="options">
+        <summary>Options</summary>
+        <label>Wikipedia language
+          <input id="lang-input" type="text" size="4" placeholder="auto" />
+          <span class="muted">for the <code>wikipedia</code> tag; empty means the area's language</span></label>
+        <label><input id="byname-input" type="checkbox" /> Also look up every OSM name on Wikidata
+          <span class="muted">(about a minute per town; finds items with no location, mostly homonyms)</span></label>
+      </details>
+    </section>
 
     <main class="layout">
       <aside class="sidebar">
         <div class="filters">
-          <div class="modes" id="modes">
-            <button class="mode on" data-mode="items">Wikidata items</button>
-            <button class="mode" data-mode="tags">Tags from OSM names</button>
+          <div class="task-wrap">
+            <button class="task-btn" id="task-btn"></button>
+            <div class="menu task-menu" id="task-menu" hidden></div>
           </div>
-          <div class="tabs" id="tabs"></div>
-          <input id="search-input" type="search" placeholder="Filter by name, Q-id, class" />
-          <div class="filter-row">
-            <select id="class-select"><option value="">All classes</option></select>
-            <select id="tagkey-select" hidden><option value="">All keys</option></select>
-            <select id="source-select" hidden title="Where the name came from">
-              <option value="">Any source</option>
-              <option value="text_tag">architect=*, artist=*, operator=*…</option>
-              <option value="etymology_tag">name:etymology=*</option>
-              <option value="name">Full name in the name</option>
-              <option value="surname">Surname only</option>
-            </select>
-            <select id="loc-select" title="Items with or without coordinates on Wikidata">
-              <option value="">Any location</option>
-              <option value="coords">With coordinates</option>
-              <option value="nocoords">No coordinates</option>
-            </select>
-          </div>
+          <div class="seg" id="seg"></div>
+          <input id="search-input" type="search" placeholder="Search" />
+          <details class="more-filters" id="more-filters">
+            <summary>Filters</summary>
+            <div class="filter-row">
+              <select id="class-select"><option value="">All types</option></select>
+              <select id="loc-select" title="Where the item's point comes from">
+                <option value="">Any location</option>
+                <option value="coords">With coordinates</option>
+                <option value="nocoords">No coordinates</option>
+                <option value="article">Coordinates only on Wikipedia</option>
+              </select>
+              <select id="tagkey-select" hidden><option value="">All tags</option></select>
+              <select id="source-select" hidden title="Where the name came from">
+                <option value="">Any source</option>
+                <option value="text_tag">architect=*, artist=*, operator=*…</option>
+                <option value="etymology_tag">name:etymology=*</option>
+                <option value="name">Full name in the name</option>
+                <option value="surname">Surname only</option>
+              <option value="commons">Commons category placed by its photos</option>
+              </select>
+            </div>
+          </details>
           <div class="summary" id="summary"></div>
         </div>
         <ul class="item-list" id="item-list"></ul>
@@ -62,27 +94,28 @@
         <div id="map"></div>
         <button id="back-btn" class="btn back-btn">‹ List</button>
         <div class="legend">
-          <span><i class="dot suggested"></i>suggested</span>
-          <span><i class="dot ambiguous"></i>unsure</span>
-          <span><i class="dot no_candidate"></i>no match</span>
-          <span><i class="dot accepted"></i>accepted</span>
-          <span><i class="dot linked"></i>already linked</span>
-          <span><i class="dot enrich"></i>tags to add</span>
+          <span><i class="dot suggested"></i>likely match</span>
+          <span><i class="dot ambiguous"></i>check</span>
+          <span><i class="dot no_candidate"></i>not on OSM</span>
+          <span><i class="dot accepted"></i>linked by you</span>
+          <span><i class="dot linked"></i>already on OSM</span>
+          <span><i class="dot enrich"></i>links to add</span>
         </div>
       </section>
 
       <aside class="detail" id="detail">
         <div class="empty">
-          <h2>Match Wikidata items to OpenStreetMap</h2>
+          <h2>Link OpenStreetMap to Wikidata</h2>
           <ol>
-            <li>Open a local <code>.osm.pbf</code> extract (Geofabrik or planet).</li>
-            <li>Pick a settlement or region by its boundary and press <b>Find matches</b>.</li>
-            <li>Review each item: accept a candidate or reject it.</li>
-            <li><b>Save</b>: review every change, then save a JOSM file or upload to OSM.</li>
+            <li>Open an OSM extract (<code>.osm.pbf</code>, e.g. from Geofabrik).</li>
+            <li>Choose a town, district, county or route and press <b>Find matches</b>.</li>
+            <li><b>Link objects</b>: for each Wikidata item, link the OSM object it stands for, or say it is not this one.</li>
+            <li><b>Add links</b>: add the links still missing, such as Wikipedia, Commons, or who a street or statue is named after.</li>
+            <li><b>Save</b>: check every change, then upload to OSM or save a file for JOSM.</li>
           </ol>
           <p class="keys josm-only">
-            <kbd>↓</kbd><kbd>↑</kbd> next / previous · <kbd>1</kbd>–<kbd>8</kbd> pick candidate ·
-            <kbd>A</kbd> accept · <kbd>X</kbd> reject · <kbd>U</kbd> undo · <kbd>J</kbd> load in JOSM
+            <kbd>↓</kbd><kbd>↑</kbd> next / previous · <kbd>1</kbd>–<kbd>8</kbd> pick · <kbd>L</kbd> link ·
+            <kbd>N</kbd> not this one · <kbd>S</kbd> skip · <kbd>U</kbd> undo · <kbd>J</kbd> load in JOSM
           </p>
         </div>
       </aside>

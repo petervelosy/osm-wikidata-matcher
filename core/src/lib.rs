@@ -19,11 +19,14 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+const INDEX_VERSION: u32 = 2;
+
 /// Reads the file index from the cache, or builds and caches it.
 pub fn load_index(pbf: &Path, cache_dir: &Path, progress: ProgressFn) -> Result<pbf::FileIndex> {
     let (size, modified) = pbf::file_stamp(pbf)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (pbf.display().to_string(), size, modified).hash(&mut h);
+    // The version changes when the index learns something new (routes).
+    (pbf.display().to_string(), size, modified, INDEX_VERSION).hash(&mut h);
     let path = cache_dir.join("index").join(format!("{:016x}.json", h.finish()));
     if let Ok(bytes) = std::fs::read(&path) {
         if let Ok(ix) = serde_json::from_slice::<pbf::FileIndex>(&bytes) {
@@ -90,6 +93,8 @@ fn lookup_names(features: &[Feature]) -> Vec<String> {
 
 pub struct AnalyzeOptions {
     pub relation_id: i64,
+    /// For a route: how far either side of it to search.
+    pub radius_m: f64,
     /// None: guess from the area.
     pub primary_lang: Option<String>,
     /// Also look up every OSM name in the area on Wikidata, for items with no
@@ -105,7 +110,7 @@ pub fn analyze(
     opts: &AnalyzeOptions,
     progress: ProgressFn,
 ) -> Result<matching::Session> {
-    let area = pbf::load_area(pbf_path, opts.relation_id, progress)?;
+    let area = pbf::load_area(pbf_path, opts.relation_id, opts.radius_m, progress)?;
     let mut features = pbf::extract_features(pbf_path, &area, progress)?;
     // Edits made on OSM since the extract (Update status from OSM).
     let mut index = index.clone();
@@ -127,10 +132,17 @@ pub fn analyze(
     let mut tag_suggestions = secondary::find(&features, &area, &sparql, &langs, progress)?;
     report(progress, "Looking up vehicle models", None);
     tag_suggestions.extend(models::find(&features, &sparql, &langs)?);
+    // Commons is a third-party service here; the analysis goes on without it.
+    let commons = commons::category_links(&features, &area, &wd.items, &lang, &sparql, progress).unwrap_or_else(|e| {
+        report(progress, &format!("Commons categories skipped ({e})"), None);
+        Default::default()
+    });
+    tag_suggestions.extend(commons.links);
     let keep = tag_suggestions.iter().flat_map(|t| t.members.iter().copied()).collect();
     let settings = matching::Settings { primary_lang: lang, ..Default::default() };
     let mut session = matching::build_session(area, features, &wd, index, &settings, &keep);
     session.tag_suggestions = tag_suggestions;
+    session.new_items = commons.new_items;
     Ok(session)
 }
 
@@ -142,6 +154,9 @@ pub fn analyze(
 pub enum DecisionKind {
     Accepted,
     Rejected,
+    /// A Wikidata item created for a Commons category; its link to OSM is a
+    /// separate decision keyed by the new Q-id.
+    Created,
     /// Accepted and written to an export file.
     Exported,
 }

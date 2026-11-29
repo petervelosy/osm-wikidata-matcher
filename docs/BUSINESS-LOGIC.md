@@ -42,13 +42,20 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | A vehicle's `wikidata` holding its model is not moved to `model:wikidata` (22 November) | exports never remove or overwrite tags; the model is only added beside it (§ 4.5) |
 | The rules are shown in the app as a table (Rules, beside About; 22 November), with every language's name words and examples | the mapper sees why a match is suggested or a tag offered; all languages are listed, as the area's language need not be the mapper's |
 | Name words are kept per language in one data file (22 November) | the table shows exactly what the matcher uses, and the rules can later be extended per language |
+| Articles whose item has no coordinates count only when the item is a place; with no class at all, unsure; embassies are places (22 November) | most such articles are companies, ministries and events, which rightly have no coordinates on Wikidata; OSM maps an embassy's building (§ 2.1) |
+| The app is laid out by task: Link objects, Add links, Done; setup only until an area is analysed; Link, Not this one, Skip (22 November) | the two modes and ten tabs were the data's structure, not the mapper's; setup controls filled half a phone screen. In the lists *Suggested* is "Likely match", *Unsure* "Check", *No match* "Not on OSM", *Other* "Not mappable", *Add tags* is part of "Add links" |
+| Commons categories that no Wikidata item knows are found (PetScan) and offered as `wikimedia_commons` for the OSM object they show (22 November) | a goldmine the app could not see: it reached Commons only through items; Sopron has 957 such categories, and 187 rows came out (§ 4.6) |
 | The image's Commons categories are offered, the mapper picks | checking whose a category is cost 4–5 rate-limited requests per analysis and was still wrong one time in four; a person sees it at a glance |
+| The User-Agent carries the website, Commons requests are spaced 0.3 s and category photos kept 30 days (23 November) | without contact details Wikimedia allows 10 requests a minute, not 200; a first analysis is still held to about 2 minutes per 400 categories (§ 4.6, catalogue 53) |
+| Commons categories of things in the area become Wikidata items: *Create items*, created through QuickStatements, then linked on OSM (23 November) | the item, not only a Commons tag, is what the Heritage app and others read; QuickStatements needs no login in the app; an in-app Wikimedia login is issue #13 |
+| Four tasks in the order of the work, behind one task button, each with To do and Done; an item made from Commons is linked to OSM in task 3, not at once (23 November) | the four names are long and did not fit as tabs on a phone; linking at once hid the OSM step and its check |
+| A route can be picked instead of a town: everything within a distance of it (default 1 km) is the area (23 November) | tourism organisations look after routes, not municipalities; a trail crosses dozens of them (§ 2.10) |
 
 ## 2. Wikidata items to OSM objects
 
 ### 2.1 Which items are fetched
 
-- **With coordinates:** items whose P625 lies in the area's bounding box.
+- **With coordinates:** items whose P625 lies in the area's bounding box (a route: the boxes along it, § 2.10).
 - **Without coordinates:** items tied to the settlement or to anything in it through P131 (located in), P276
   (location), P361 (part of), P669 (street), P159 (headquarters). This is how bus lines, quarters and companies
   come in. Their candidates must lie inside the place that puts them here (`located_via`): inside its OSM outline;
@@ -57,6 +64,17 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
   and neighbourhoods can be large (Peter rejected radii by place type as too strict). Where nothing of known extent
   contains it (a county's point, a boundary the extract cuts, a mountain range's line) or the place is the analysed
   area itself, anywhere in the area. Any point of an object counts: bus routes and streams run through villages.
+- **Point only on Wikipedia:** articles in the area's Wikipedia (GeoData, main point only) inside the boundary
+  whose item has no P625. The article's point stands in for the item's, and the reason says so. Only places
+  count (`article_place`): under structure, settlement, archaeological site, ruins, protected area, embassy or
+  consulate; else under geographical feature or with OSM tags (P1282), but not an organisation or anything left
+  out. Measured around Budapest, Pécs, Sopron, Vienna, Luxembourg, Lisbon and Zagreb, about 85 % of such
+  articles are not places: companies, banks, ministries, embassies, theatre companies, tennis tournaments, a
+  battle. Organisations rightly have no P625 (their headquarters has). Wikidata files government agencies under
+  geographical feature (Croatia's ministries), so an organisation outranks it; tram networks are geographical
+  features too, so a transport network is never a place. An item with no class is kept but never *Suggested*
+  (Peter, 22 November). Embassies count as places (Peter, 22 November): OSM maps the building
+  (`office=diplomatic`). Coordinates for Wikidata would come from the article, never from OSM (ODbL).
 - **By name only (optional, slow):** items with no location claim whose label equals an OSM name in the area.
   Measured in Sopron and Pécs it yields mostly homonyms (films, companies' branches), so it is off by default and
   never auto-suggested.
@@ -177,6 +195,34 @@ The directions lie a median 39 m apart in Hungary (90 % within 90 m) and 49 m in
 - **Linked in one direction only:** the stop's other directions without the item join the targets of *Add tags*,
   ticked and optional (Hungary 24 such items, Vienna 5).
 
+### 2.10 Searching along a route
+
+The area can be a route relation instead of a boundary: the strip `radius_m` either side of its ways (1000 m unless
+the mapper sets another distance, 50 m to 10 km). Everything that asks "is this in the area" asks the strip instead,
+so all four tasks work along a route as in a town.
+
+- **Which routes:** `type=route` with `route` = hiking, foot, walking, running, fitness_trail, bicycle, mtb, horse,
+  piste, ski, canoe, inline_skates or wheelchair, and any `type=superroute`; with a `name`, else a `ref`. Bus, train
+  and road routes are left out: they are transport, and every road would crowd the list. Hungary, 22 November:
+  3,655 hiking, 528 bicycle, 185 mtb, 52 foot, 20 running, 19 horse, 9 superroutes. A superroute's stages and their
+  stages are followed (three levels; the Országos Kéktúra is one).
+- **All member ways count,** whatever their role: forward, backward and alternatives are all walked or ridden.
+- **The strip test** (`geom::Corridor`): every segment of the route is filed under the cells of a grid (cells as big
+  as the strip's reach) its buffered box touches. A point looks only in its own cell: one lookup and a few segment
+  distances, however long the route. Reading the extract keeps only nodes within the strip plus 500 m (as for a
+  boundary), so memory follows the strip, not the route's bounding box.
+- **Wikidata and Wikipedia are asked box by box:** the strip is covered by rows of 0.1° (11 km) cells, each row's
+  run of touched cells merged into one box; results outside the strip are dropped (GeoNames points up to 1.5 km
+  beyond it are kept, as at a boundary). A diagonal route's bounding box would otherwise ask for a whole region.
+- **Items without coordinates** come in through the places in the strip (§ 2.1); the route's own item locates
+  nothing, so it is not asked.
+- **Commons** (§ 4.6) starts from the route item's category (P373) instead of the town's; a route without one gets
+  no Commons tasks.
+- Measured on the Balaton-felvidéki Kéktúra (r2195579, about 100 km, 4,654 points): 45,631 OSM objects and 162
+  items in the 1 km strip, all within 1,000 m of the route; 74 s cold, 11 s warm. The whole Országos Kéktúra
+  (r3020505, its stages, 49,451 points): the extract read in 5 s at 1.2 GB; 256,056 objects, 1,475 items, 187
+  Commons categories for new items (from the trail's own category); 8 min cold, 41 s warm.
+
 ## 3. Tags proposed for an item
 
 | Key | From | Ticked |
@@ -262,6 +308,17 @@ The second mode works from the OSM side: names and text tags become `*:wikidata`
 - **Architects and artists:** the person's occupations are checked against architect (Q42973) and the artist
   roots (Q483501, Q3391743, Q108289408, Q1294787; sculptors were missing before the last two).
 - **Sure** when not a surname, score ≥ 0.55 and a single candidate or a lead ≥ 0.15.
+- **Graves** (`historic=tomb|grave`, `cemetery=grave`): a person whose place of burial (P119) lies within 1.5 km
+  of the grave gains 0.35 ("buried in this cemetery"); one buried farther away loses 0.3. People with no date of
+  death born within the last 110 years are dropped: the living are not buried. Wikidata gives P119 coordinates
+  for the cemetery's item, near its middle; Kerepesi is about 1.1 km across. Two namesakes in the same cemetery
+  stay unsure (two architects named Ybl Miklós, 1814–1891 and 1895–1928, both at Kerepesi).
+  Measured on Józsefváros (Kerepesi and the Salgótarjáni utca Jewish cemetery, 92 named graves, 29 November):
+  87 rows, sure 68 → 85; four picks corrected, all better-known living namesakes before: Rubik Ernő (the
+  inventor, alive, for his father the aircraft designer), Zala György (a canoeist for the sculptor), Mészöly Géza
+  (a footballer for the painter), Láng László.
+- **A grave with `subject:wikidata`** gets no `buried:wikidata` from its name: a mapper marked it as
+  commemorating someone, not as their burial (a cenotaph, such as the Petőfi memorial grave at Kerepesi).
 
 ### 4.4 Languages
 
@@ -311,6 +368,124 @@ same as `memorial=*`) get `model:wikidata`, the OSM wiki's key for the model (ap
 - **`wikidata=*` holding a model:** offered as `model:wikidata` (0.95). The wrong `wikidata` stays: nothing is ever
   removed (§ 3), and Peter decided on 22 November not to move it either (29 such vehicles in Hungary).
 - **Existing `model:wikidata`** gives a *Linked* row.
+
+### 4.6 Commons categories without a Wikidata item
+
+Commons has categories for houses, busts, memorial trees, streets and schools that no Wikidata item knows, and
+the app reached Commons only through items (P373, P18). Under Sopron's category, five levels deep, 957 have no
+item; a random 40 of the 611 found three levels deep: 30 have photos with coordinates. A category gets
+coordinates only through a Wikidata infobox: around Sopron, Budapest VI, Vienna's Innere Stadt and Zagreb's Donji
+grad every one of the 1,231 categories GeoData knows has an item. So they are found through the category tree and
+placed by their files (`commons::category_links`):
+
+- **Found:** PetScan (petscan.toolforge.org), the categories under the area's category (its item's P373), five
+  levels, without an item, in one request (2 s for Sopron). Areas with no P373 get nothing.
+- **Asked:** only categories sharing a rarer word (≥ 4 letters, in 1 to max(60, 1 %) of the area's names and
+  addresses) with something here, at most 1,500: Sopron 384. One Commons request each, one at a time,
+  kept 30 days (a house's photos rarely move), spaced 0.3 s for Wikimedia's 200 requests a minute: Szombathely's
+  383 take 2 minutes the first time; a warm Sopron analysis takes 9 s, Commons 1.8 s of it.
+- **Placed:** the median of the files' coordinates (camera and object locations). 80 % of them within 150 m, or
+  it is a topic, not a thing ("2013 in Sopron", "Towers in Sopron"). A year in the brackets makes it an event
+  and it is not asked ("Michaelerplatz (Sommeruni Wien/Salzburg 2016)").
+- **Matched,** within 150 m plus that spread, by what the title says, in any language (`category_kind`): a street
+  word and a number after it make a house, matched only by a building with that `addr:street` and
+  `addr:housenumber` ("Ógabona tér 28 (Sopron)"; a shop's address put "Batsányi utca" on a milk vending hut),
+  and so does a name ending in a number with no separate street word ("Minoritenplatz 9", "Graben 31", which
+  had gone to the square and the street); a
+  street word alone a street, matched only by roads (not bus stops or platforms), all its ways together; anything
+  else by name, never by a road ("Bust of Zoltán Fekete" is no "Fekete Zoltán út"). The area's name and anything
+  in brackets are left out of the title. Score `0.7 name + 0.3 exp(-d/80 m)`; below 0.55 dropped (an English
+  title against a Hungarian name: "Várhely observation tower" on the peak); sure at 0.75 with a lead of 0.15,
+  and only when the names agree to 90 % ("Schweizerhof (Hofburg)" on the Schweizerhofbrunnen is a check).
+- **Offered** as `wikimedia_commons=Category:…` (the OSM wiki allows a category) under *Add links*; objects that
+  have `wikimedia_commons` are left out, so nothing is overwritten, and so are objects with a `wikidata` tag:
+  their category comes from the item, and an itemless category beside them is a part of them ("Kunsthistorisches
+  Museum Wien (Grand staircase)", "Griechenkirche … – Interior" was sure). PetScan is a third-party service: if it or
+  Commons fails, the analysis goes on without these rows.
+
+### 4.7 Creating Wikidata items for Commons categories
+
+The app's work is four tasks, in this order (§ 4.9): create Wikidata items from Commons, link Commons categories to
+Wikidata, link OSM to Wikidata, fill secondary wiki tags on OSM.
+
+The categories of § 4.6 are things that could have a Wikidata item. Those placed inside the area are listed under
+*Create Wikidata items from Commons* (`NewItem`), matched to an OSM object or not (Szombathely: 162, about 100 of
+them on OSM), unless an item may exist already (§ 4.8):
+
+- **Asked:** besides the categories sharing a rarer word with the area's OSM names, those whose title names the
+  area's category ("Old prison building in Szombathely", which nothing on OSM is named like). Szombathely: 715
+  without an item under its category, many of them villages' churches five levels down. Sopron: 957, of which 543
+  name the town; 799 asked instead of 384, about 4 minutes the first time at 200 requests a minute, then kept 30
+  days.
+- **Left out:**
+  - sets, not asked at all: Commons names them "<plural> in <place>" in every country ("Fountains in
+    Szombathely", "Aerial photographs of Szombathely"); with two or three located photos their spread can look
+    like one thing's (Sopron: 50 of 957);
+  - parts of objects that have an item: a category by an object with a `wikidata` tag whose name shares words
+    with it ("Altar of the Visitation in Szombathely Cathedral");
+  - parts and views, named the same way on Commons everywhere: titles starting "Interior", "Pulpit", "Altar",
+    "Views", "Trains"… (`PART_HEADS`; "Pulpit of the Lutheran church in Sopron"), and years ("1974 in Sopron");
+  - photos whose middle lies outside the boundary.
+- **Filled in, all from Commons** (OSM data may not go into Wikidata, ODbL):
+  - label: the title without "(Place)" and ", Place", or a house's address, in the English field. Commons names
+    categories in English, but local titles occur too ("Guzsalyos nő (Tar István)", "Szent Márton temető"); the
+    form has a label and a description in English and in the area's language, and the mapper moves the title
+    when it is the local name. The app does not guess the title's language: tried on 23 November, a guess from
+    words was wrong in ways the mapper sees at a glance anyway ("Lenck Villa" taken for Hungarian);
+  - Commons sitelink and Commons category (P373);
+  - coordinates (P625): the middle of the photos' **object locations** only, sourced "imported from Wikimedia
+    Commons". Commons keeps a photo's camera location ({{Location}}) as its primary coordinate and the object
+    location ({{Object location}}) as a secondary one; GeoData returns both, marked `primary`. Where a photo was
+    taken from is not where the thing is, so camera locations never go to Wikidata. They still place the category
+    and find its OSM object, as a camera stands a few dozen metres off. Object locations are used only when they
+    agree (80 % within 150 m) and lie within 150 m and the photos' spread of all the photos' middle: one photo's
+    object 5.9 km off made "Plaques in Sopronkőhida" a place. A category with none gets no coordinates, and the
+    form says so (Szombathely: 10 of 162; Sopron: 59 of 266). The map shows the object location as a filled dot
+    and the camera locations as hollow rings;
+  - located in (P131): the area's item;
+  - street address (P6375): from a house's title;
+  - instance of (P31): the mapper's choice. Offered: building for a house and street for a street, read from the
+    title; the parent categories' "category contains" (P4224), minus human (Szombathely: 26 of 167); or a search
+    of Wikidata.
+- **Created** on Wikidata, not by the app: *Create on Wikidata* opens QuickStatements with the batch, which the
+  mapper runs under their own account. QuickStatements saved the first item although the mapper cancelled it there
+  (23 November), so opening the batch counts as creating: the button needs a label and a class, and says so. An
+  item made incomplete is finished on Wikidata. Creating in the app needs a Wikimedia login (issue #13).
+- **Found:** on *Check Wikidata now* (the main button of an opened row, key `C`), when the app comes back to the
+  front, and before *Open on Wikidata again*, Wikidata is asked which item links each opened category
+  (`category_items`: `wbgetentities` by `commonswiki` sitelink, one request per 50, never cached). Not Commons: it
+  records the link later, and still called the first item made with the app unconnected after it existed. A found
+  item is a decision *created*; its OSM link becomes a row of *Link OSM to Wikidata*, marked *new*, where *Link*
+  gives the matched OSM objects `wikidata` and `wikimedia_commons`. Nothing is linked on OSM without that step.
+- **Already linked:** the analysis asks Wikidata the same for every category; PetScan's answer may be a day old,
+  and items made since are left out.
+
+Left for the mapper: people whose graves are photographed ("Ödön Bozzay") and events without a year in brackets
+("Savaria Történelmi Karnevál") come through; *Not this one* drops them.
+
+### 4.8 Connecting Commons categories to items that exist
+
+A category without an item may still have one: an item that names it as its Commons category (P373, which Commons
+does not count as a link), or an item of the same thing that nobody connected. Creating another would make a
+duplicate, so these categories are a task of their own, *Link Commons categories to Wikidata* (`existing_items`):
+
+- **Possible items:** items whose P373 is the category's title (one query for all categories; score 1); and items
+  of the area within 250 m of the photos' middle with the same street address, or, for anything but a house, a
+  name at least 75 % alike, without the area's words ("Szombathely Bus Station" is no "szombathelyi gettó"). A house
+  matches only by address, never by its street's name. Items with another Commons category have their own: this
+  one is a part or a view of them, and they are left out.
+- **Connect on Wikidata** opens QuickStatements with the category as the item's Commons sitelink and P373.
+  *None of these* sends the category to task 1.
+- Szombathely: 1 (Király utca, 152 m away). Sopron: 5 (Hotel Palatinus, the Esterházy palaces, the main post
+  office, two sites of a school).
+
+### 4.9 Four tasks
+
+The lists follow the work: (1) create Wikidata items from Commons, (2) link Commons categories to Wikidata, (3)
+link OSM to Wikidata, (4) fill secondary wiki tags on OSM. One button at the top of the list names the current task
+and opens the four, with what each holds and how many are left; each task has *To do* and *Done*, so there is no
+separate Done list. After an analysis the first task with something to do opens. The names are long, and four
+tabs side by side did not fit a phone.
 
 ## 5. Status since the extract
 
@@ -422,3 +597,11 @@ same as `memorial=*`) get `model:wikidata`, the OSM wiki's key for the model (ap
 | 48 | Street and road words in languages other than Hungarian, German and English | "Rue Victor Hugo", "Van Goghstraat", "Strindbergsgatan" gave nothing: only trailing street words were stripped and a glued word only when it was the whole name | street words for the major European languages, Russian, Ukrainian, Turkish and Greek; leading street words; glued words on the last word; the Scandinavian genitive; a single word after a preposition is no surname (§ 4.4) | `secondary::street_names`; Luxembourg City (r407489): 61 new rows (31 sure full names such as Elsy Jacobs and Charly Gaul, 16 unsure full names, 14 unsure surnames); 71 rows such as "Rue de la Gare" → Danny Gare avoided by the preposition rule; 5 rows gone, objects named after their street ("VdL - Belair - rue Aloyse Kayser", "Grand-Rue"). Lisbon, Misericórdia (r6427493): 16 new rows, 13 sure, saints among them ("Travessa de São Paulo" → Paulo de Tarso); Frederiksberg (r2186660): 3 new rows from the genitive ("Tommy Seebachs Plads"); Novi Zagreb - istok (r3173894): none, Croatian names the person in the genitive ("Ulica Ivana Gundulića") |
 | 49 | A tram stop mapped once per direction, the item on both (Budapest "Zsil utca", Q117359086; Vienna) | only one stop position was offered; the other direction came up as a rival candidate with the same score, so the item stayed ambiguous, or, once one direction was linked, the other was never offered | the directions form one candidate, the extra ones optional; linked stops offer their missing directions; same modes only; stop positions beat the same stop's platforms (§ 2.9) | `matching::stop_directions_are_one_candidate`; Budapest IX (r1552462): 7 stop items ambiguous → suggested with all directions, 3 linked ones offered their missing directions; Floridsdorf (r1991437): 3 items gain directions, no status changes |
 | 50 | Vehicles on display without `model:wikidata` | nothing proposed the model; 29 Hungarian vehicles carried the model's item as `wikidata` | `model:wikidata` from `model=*` or the name, by label and alias among model items of the vehicle's kind (§ 4.5) | `models::model_texts`; the 117 Hungarian vehicles with `model:wikidata` looked up with it hidden: 94 right and sure, 6 right but unsure, 8 sure on another item (mostly the variant: MiG-21U, MiG-21bis, An-24V, Li-2T; one miss, C-47B Dakota → DC-3), 9 nothing. New sure rows: Hungary 31, Austria 3, Denmark 6, Portugal 11, Croatia 4, Luxembourg 1 (F-104, Fiat G.91, Boeing 727, Bravia Chaimite, MÁV 375) |
+| 51 | Items without coordinates whose Wikipedia article has them | an item with no P625 and no location claim never reached the app; one with a location claim was matched by name alone | the article's point (GeoData, main point) stands in for the item's when the item is a place (`article_place`, § 2.1) | `wikidata::tests::which_articles_are_places`. Budapest VI and Sopron: none (every geotagged article's item has P625). Zagreb Donji grad, Maksimir, Gornji grad: 8, new suggestions the Japanese and Ukrainian embassies and Kuća Lacković-Žigrović; the ministries, filed under geographical feature, now stay out. Vienna Innere Stadt: 9, the Liechtenstein embassy suggested, Kleines Café unsure (no class); the Josephinische Säule and the Brazilian embassy are not on OSM by name |
+| 52 | Commons categories without a Wikidata item | invisible: the app reached Commons only through items, and such categories have no coordinates on Commons | found under the area's category with PetScan, placed by their photos, matched by address, street name or name (§ 4.6) | `commons::tests::category_kinds`, `spread_of_photos`. Sopron: 184 rows, 154 sure: 94 houses by address, 53 streets, 37 named objects (busts, statues, schools, Lenck-villa, a locomotive). Vienna Innere Stadt: 48 rows, 18 sure, all right (cafés, a pharmacy, a cinema, houses). Zagreb Gornji grad: 4 rows to check, English titles ("Josip Lang Square"). Fixed on the way: a street's category on a shop's address, a bust on a street of the same person, one row per way of a street, a bus stop as a street; in Vienna a part's category on the whole ("… (Grand staircase)", "… Interior"), a house number on its square, an event |
+| 53 | A first Commons analysis took over ten minutes (Szombathely, 23 November) | the User-Agent had no contact details, so Wikimedia counted the app as unidentified: 10 requests a minute, every later one answered 429 and retried 5 s on | the User-Agent names https://basilical.com (200 a minute: 15 quick requests all answered, against 5 before); `Retry-After` is honoured; requests are spaced 0.3 s; a category's photo coordinates are kept 30 days. Szombathely, 383 categories: 2 minutes cold, 10 s warm. Three requests at once did not help (95 s): the limit is per minute. Asking by area instead (GeoData on Commons files) found 17 of 109 categories | manual: `bme match` with an empty `mediawiki` cache; curl burst with each User-Agent |
+| 54 | Commons categories without an item could not become items | the app only linked them to OSM objects (`wikimedia_commons`); a category no OSM object matches was not shown at all | *Create items*: placed inside the area, sets and parts left out, created through QuickStatements from Commons data, found again through Commons, then linked on OSM (§ 4.7). Szombathely: 167, 103 on OSM | `commons::tests::labels_of_new_items` (labels, addresses, sets) |
+| 55 | The first item created with the app (Q142259898, Faunok szökőkút, Szombathely) stayed "Opened", and running the batch again failed with "The save has failed." | the app asked Commons for the category's item, and Commons had not recorded the new link yet; the second batch tried to give the same Commons category to a second item, which Wikidata refuses | asked of Wikidata by sitelink instead; *Create on Wikidata* checks first and does not open a batch for a category that has an item. The item had been saved although the mapper cancelled in QuickStatements, without a class: the button now needs a label and a class, and a made item gets *Add these to Q…* | manual: `wbgetentities` for the category found Q142259898 while Commons showed it unconnected |
+| 56 | Commons categories without a sitelink whose item exists were offered for a new item | the item named the category only in P373, or had the same name and place but no Commons link; a second item would be a duplicate | task 2 connects the category to the item; the analysis also drops categories that have an item since PetScan's answer (§ 4.8) | manual: Szombathely, Sopron runs (1 and 5 found; the three items made on 23 November left out) |
+| 57 | A new item's coordinates were partly camera locations | the middle of all of a category's photo coordinates mixed where photos were taken from with where the thing is; one set ("Plaques in Sopronkőhida") had one object location 5.9 km away | P625 only from object locations that agree and lie near the photos; camera locations only place the category and find its OSM object; the map tells the two apart (§ 4.7) | manual: GeoData `primary` on Lenck Villa (19 object, 11 camera), Faun fountain (3, 9), Hotel Palatinus (2, 0); Szombathely and Sopron counts |
+| 58 | Graves at Kerepesi given to better-known namesakes (Józsefváros, 29 November) | a grave's name was matched on fame alone: "Rubik Ernő" went to the inventor, who is alive, instead of his father the aircraft designer; Zala György to a canoeist, Mészöly Géza to a footballer; the cenotaph marked `subject:wikidata` = Petőfi was offered as his burial | graves: a person buried within 1.5 km (P119) wins, one buried elsewhere loses, the living are dropped; a grave with `subject:wikidata` gets no `buried:wikidata` from its name (§ 4.3). 92 named graves: sure 68 → 84, four picks corrected | `secondary::tests::graves_go_to_whoever_lies_in_this_cemetery`; measured, Budapest VIII |

@@ -1,7 +1,6 @@
 //! Wikidata candidates via SPARQL: QLever first (fast, no timeouts on geo
 //! filters), the official query service as a fallback.
 
-use crate::geom;
 use crate::model::*;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,10 +17,14 @@ const CLAIM_PROPS: &str =
 /// operator:wikipedia, owner:wikipedia and network:wikipedia.
 pub const WIKI_CLAIMS: &[&str] = &["P137", "P127", "P16", "P361"];
 
+/// Wikimedia counts a User-Agent without contact details (a URL or an email)
+/// as unidentified: 10 requests a minute instead of 200. Commons answered every
+/// request after the tenth with 429, and a Szombathely analysis took over ten
+/// minutes (23 November).
 pub const USER_AGENT: &str = concat!(
     "BasilicalMapEnricher/",
     env!("CARGO_PKG_VERSION"),
-    " (desktop tool matching OSM objects to Wikidata items)"
+    " (https://basilical.com; desktop tool matching OSM objects to Wikidata items) reqwest"
 );
 
 const PREFIXES: &str = "PREFIX wd: <http://www.wikidata.org/entity/>
@@ -84,7 +87,50 @@ pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
     ("Q839954", "archaeological site"),
     ("Q109607", "ruins"),
     ("Q19860854", "destroyed building"),
+    // Never excluding: what an article with coordinates may stand for. A
+    // place counts; a network is a set of lines, not a point (tram systems
+    // are filed under geographical feature too).
+    ("Q618123", "geographical feature"),
+    ("Q473972", "protected area"),
+    ("Q3917681", "embassy"),
+    ("Q7843791", "consulate"),
+    ("Q924286", "transport network"),
 ];
+
+/// Roots of a place in geographic space, for articles whose item has no
+/// coordinates. Embassies count (Peter, 22 November): OSM maps their building.
+/// "Geographical feature" is not here: Wikidata files government agencies
+/// under it (Croatia's ministries), so it counts only for what is no
+/// organisation.
+const PLACE_ROOTS: &[&str] =
+    &["structure", "settlement", "archaeological site", "ruins", "protected area", "embassy", "consulate"];
+
+/// Whether an item whose only point is its article's is a place: Some(true)
+/// for a place, None when it has no class to tell (unsure, Peter 22
+/// November), Some(false) for companies, events, people, networks. A class
+/// with OSM tags counts unless it is an organisation: banks and cafés have
+/// tags, the bank does not stand anywhere.
+pub fn article_place(classes: &[&WdClass]) -> Option<bool> {
+    if classes.is_empty() {
+        return None;
+    }
+    let under = |r: &str| classes.iter().any(|c| c.excluded.iter().any(|e| e == r));
+    if under("transport network") {
+        return Some(false);
+    }
+    if PLACE_ROOTS.iter().any(|r| under(r)) {
+        return Some(true);
+    }
+    let organisation = ["organization", "business", "government agency"].iter().any(|r| under(r));
+    let excluded = classes
+        .iter()
+        .flat_map(|c| &c.excluded)
+        .any(|e| !matches!(e.as_str(), "organization" | "business" | "government agency" | "geographical feature"));
+    if organisation || excluded {
+        return Some(false);
+    }
+    Some(under("geographical feature") || classes.iter().any(|c| !c.tags.is_empty()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -112,6 +158,8 @@ pub type Row = HashMap<String, Value>;
 pub struct Sparql {
     client: reqwest::blocking::Client,
     cache_dir: Option<PathBuf>,
+    /// When the last MediaWiki request went out, to space them.
+    last_mediawiki: std::sync::Mutex<Option<std::time::Instant>>,
     /// Cached responses younger than this are reused.
     pub max_age: Duration,
 }
@@ -122,7 +170,7 @@ impl Sparql {
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(180))
             .build()?;
-        Ok(Sparql { client, cache_dir, max_age: Duration::from_secs(24 * 3600) })
+        Ok(Sparql { client, cache_dir, max_age: Duration::from_secs(24 * 3600), last_mediawiki: Default::default() })
     }
 
     fn cache_path(&self, ep: Endpoint, q: &str) -> Option<PathBuf> {
@@ -186,19 +234,36 @@ impl Sparql {
     /// a time, as the mapper opens items; Commons answers bursts with 429, so
     /// that and maxlag back off.
     pub fn mediawiki(&self, api: &str, params: &[(&str, &str)]) -> Result<serde_json::Value> {
+        self.mediawiki_kept(self.max_age, api, params)
+    }
+
+    /// `mediawiki`, its answer kept for `max_age`. Requests are spaced 0.3 s
+    /// apart: Wikimedia allows a client 200 a minute.
+    pub fn mediawiki_kept(&self, max_age: Duration, api: &str, params: &[(&str, &str)]) -> Result<serde_json::Value> {
         let mut all: Vec<(&str, &str)> = vec![("format", "json"), ("formatversion", "2"), ("maxlag", "5")];
         all.extend_from_slice(params);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (api, &all).hash(&mut h);
         let cache = self.cache_dir.as_ref().map(|d| d.join("mediawiki").join(format!("{:016x}.json", h.finish())));
-        if let Some(t) = cache.as_ref().and_then(|p| read_fresh(p, self.max_age)) {
+        if let Some(t) = cache.as_ref().and_then(|p| read_fresh(p, max_age)) {
             return Ok(serde_json::from_str(&t)?);
         }
         let mut attempt = 0;
         let text = loop {
             attempt += 1;
+            let mut wait = Duration::from_secs(5 * attempt);
+            {
+                let mut last = self.last_mediawiki.lock().unwrap();
+                if let Some(t) = *last {
+                    std::thread::sleep(Duration::from_millis(300).saturating_sub(t.elapsed()));
+                }
+                *last = Some(std::time::Instant::now());
+            }
             let sent = self.client.get(api).query(&all).send().and_then(|r| {
                 let status = r.status();
+                if let Some(s) = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+                    wait = Duration::from_secs(s.min(60));
+                }
                 r.text().map(|t| (status, t))
             });
             // maxlag answers 200 with an error body.
@@ -209,7 +274,7 @@ impl Sparql {
                     Err(_) => true,
                 };
             if retry && attempt < 4 {
-                std::thread::sleep(Duration::from_secs(5 * attempt));
+                std::thread::sleep(wait);
                 continue;
             }
             let (status, text) = sent.with_context(|| format!("contacting {api}"))?;
@@ -319,6 +384,80 @@ pub struct WdItem {
     /// Every point lies outside the area, within GeoNames' error of it.
     #[serde(default)]
     pub outside: bool,
+    /// Wikidata has no coordinates; this article in the area's Wikipedia has,
+    /// and they are the item's point here.
+    #[serde(default)]
+    pub article_point: Option<ArticlePoint>,
+    /// Its only point is an article's, and it has no class to show it is a
+    /// place: never suggested.
+    #[serde(default)]
+    pub place_unsure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArticlePoint {
+    pub wiki: String,
+    pub title: String,
+    pub coord: Coord,
+}
+
+/// Articles in a Wikipedia with their main point inside the area, and their
+/// items: (title, Q-id, point). GeoData answers boxes of up to about 400 km²
+/// and 500 pages; bigger ones are split. On a route, only cells it passes.
+pub fn article_points(sparql: &Sparql, lang: &str, area: &Area, progress: ProgressFn) -> Result<Vec<(String, String, Coord)>> {
+    let api = format!("https://{lang}.wikipedia.org/w/api.php");
+    // Cells of 0.1° latitude by 0.15° longitude: at most 11 x 17 km.
+    let (dlat, dlon) = (0.1, 0.15);
+    let mut todo: Vec<BBox> = Vec::new();
+    for b in area.boxes(dlat, dlon) {
+        let mut lat = b.min_lat;
+        while lat < b.max_lat {
+            let mut lon = b.min_lon;
+            while lon < b.max_lon {
+                todo.push(BBox { min_lat: lat, min_lon: lon, max_lat: (lat + dlat).min(b.max_lat), max_lon: (lon + dlon).min(b.max_lon) });
+                lon += dlon;
+            }
+            lat += dlat;
+        }
+    }
+    let total = todo.len();
+    let mut out: BTreeMap<String, (String, String, Coord)> = BTreeMap::new();
+    let mut done = 0;
+    while let Some(cell) = todo.pop() {
+        report(progress, "Finding Wikipedia articles in the area", Some(done as f32 / total.max(1) as f32));
+        let bbox = format!("{}|{}|{}|{}", cell.max_lat, cell.min_lon, cell.min_lat, cell.max_lon);
+        let v = sparql.mediawiki(
+            &api,
+            &[
+                ("action", "query"),
+                ("generator", "geosearch"),
+                ("ggsbbox", &bbox),
+                ("ggslimit", "500"),
+                ("prop", "coordinates|pageprops"),
+                ("colimit", "500"),
+                ("ppprop", "wikibase_item"),
+            ],
+        )?;
+        let pages = v["query"]["pages"].as_array().cloned().unwrap_or_default();
+        if pages.len() >= 500 && cell.max_lat - cell.min_lat > 0.005 {
+            let (mlat, mlon) = ((cell.min_lat + cell.max_lat) / 2.0, (cell.min_lon + cell.max_lon) / 2.0);
+            for (a, c) in [(cell.min_lat, cell.min_lon), (cell.min_lat, mlon), (mlat, cell.min_lon), (mlat, mlon)] {
+                todo.push(BBox { min_lat: a, min_lon: c, max_lat: a + (mlat - cell.min_lat), max_lon: c + (mlon - cell.min_lon) });
+            }
+            continue;
+        }
+        done += 1;
+        for p in pages {
+            let (Some(title), Some(q)) = (p["title"].as_str(), p["pageprops"]["wikibase_item"].as_str()) else { continue };
+            let Some(co) = p["coordinates"].as_array().and_then(|a| a.first()) else { continue };
+            let (Some(lat), Some(lon)) = (co["lat"].as_f64(), co["lon"].as_f64()) else { continue };
+            let c: Coord = [lon, lat];
+            if area.contains(c) {
+                out.insert(q.to_string(), (title.to_string(), q.to_string(), c));
+            }
+        }
+    }
+    Ok(out.into_values().collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -399,42 +538,44 @@ fn fetch_from(
 ) -> Result<WdData> {
     // Wider than the area: a GeoNames point may lie over the boundary from
     // the place it stands for (Homlajt-hegy, Nőtincs, is 1.36 km east).
-    let b = area.bbox.buffered(GEONAMES_SLACK_M);
-    let outline = crate::model::Geometry::Polygon(area.outers.clone());
+    // A route is asked box by box along its strip (rows of 0.1°, 11 km).
     report(progress, "Finding Wikidata items in the area", None);
-    let body = match ep {
-        Endpoint::QLever => format!(
-            "SELECT ?item ?loc WHERE {{ ?item wdt:P625 ?loc . \
-             FILTER(geof:latitude(?loc) >= {} && geof:latitude(?loc) <= {} && \
-             geof:longitude(?loc) >= {} && geof:longitude(?loc) <= {}) }}",
-            b.min_lat, b.max_lat, b.min_lon, b.max_lon
-        ),
-        Endpoint::Wdqs => format!(
-            "SELECT ?item ?loc WHERE {{ SERVICE wikibase:box {{ ?item wdt:P625 ?loc . \
-             bd:serviceParam wikibase:cornerSouthWest \"Point({} {})\"^^geo:wktLiteral . \
-             bd:serviceParam wikibase:cornerNorthEast \"Point({} {})\"^^geo:wktLiteral . }} }}",
-            b.min_lon, b.min_lat, b.max_lon, b.max_lat
-        ),
-    };
     let mut items: BTreeMap<String, WdItem> = BTreeMap::new();
-    for row in sparql.query(ep, &body)? {
-        let (Some(q), Some(loc)) = (row.get("item").and_then(qid), row.get("loc")) else { continue };
-        let Some(c) = parse_point(&loc.value) else { continue };
-        let inside = geom::polygon_contains(&area.outers, &area.inners, c);
-        if !inside && geom::distance_m(&outline, c) > GEONAMES_SLACK_M {
-            continue;
-        }
-        let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, outside: true, ..Default::default() });
-        it.outside &= !inside;
-        if !it.coords.contains(&c) {
-            it.coords.push(c);
+    for b in area.boxes(0.1, 0.15) {
+        let b = b.buffered(GEONAMES_SLACK_M);
+        let body = match ep {
+            Endpoint::QLever => format!(
+                "SELECT ?item ?loc WHERE {{ ?item wdt:P625 ?loc . \
+                 FILTER(geof:latitude(?loc) >= {} && geof:latitude(?loc) <= {} && \
+                 geof:longitude(?loc) >= {} && geof:longitude(?loc) <= {}) }}",
+                b.min_lat, b.max_lat, b.min_lon, b.max_lon
+            ),
+            Endpoint::Wdqs => format!(
+                "SELECT ?item ?loc WHERE {{ SERVICE wikibase:box {{ ?item wdt:P625 ?loc . \
+                 bd:serviceParam wikibase:cornerSouthWest \"Point({} {})\"^^geo:wktLiteral . \
+                 bd:serviceParam wikibase:cornerNorthEast \"Point({} {})\"^^geo:wktLiteral . }} }}",
+                b.min_lon, b.min_lat, b.max_lon, b.max_lat
+            ),
+        };
+        for row in sparql.query(ep, &body)? {
+            let (Some(q), Some(loc)) = (row.get("item").and_then(qid), row.get("loc")) else { continue };
+            let Some(c) = parse_point(&loc.value) else { continue };
+            let inside = area.contains(c);
+            if !inside && !area.within(c, GEONAMES_SLACK_M) {
+                continue;
+            }
+            let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, outside: true, ..Default::default() });
+            it.outside &= !inside;
+            if !it.coords.contains(&c) {
+                it.coords.push(c);
+            }
         }
     }
     // Items with no coordinates of their own that Wikidata still places here:
     // located in, at, on a street of, part of, or headquartered in the
-    // settlement or anything inside it.
+    // settlement or anything inside it. A route's item contains no places.
     const LINKS: &str = "wdt:P131|wdt:P276|wdt:P361|wdt:P669|wdt:P159";
-    if let Some(area_q) = area.tags.get("wikidata").filter(|q| q.starts_with('Q')) {
+    if let Some(area_q) = area.tags.get("wikidata").filter(|q| q.starts_with('Q') && !area.is_route()) {
         report(progress, "Finding Wikidata items without coordinates", None);
         let body = format!(
             "SELECT DISTINCT ?item ?x WHERE {{ ?x wdt:P131* wd:{area_q} . ?item {LINKS} ?x . \
@@ -457,6 +598,20 @@ fn fetch_from(
             let (Some(q), Some(x)) = (row.get("item").and_then(qid), row.get("x").and_then(qid)) else { continue };
             items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, located_via: Some(x), ..Default::default() });
         }
+    }
+    // Items Wikidata gives no coordinates but an article in the area's
+    // Wikipedia does. Which of them are places is known once their classes are.
+    let lang0 = langs.first().cloned().unwrap_or_else(|| "en".into());
+    match article_points(sparql, &lang0, area, progress) {
+        Ok(points) => {
+            for (title, q, c) in points {
+                let it = items.entry(q.clone()).or_insert_with(|| WdItem { qid: q, ..Default::default() });
+                if it.coords.is_empty() && !it.found_by_name {
+                    it.article_point = Some(ArticlePoint { wiki: lang0.clone(), title, coord: c });
+                }
+            }
+        }
+        Err(e) => report(progress, &format!("Wikipedia articles skipped ({e})"), None),
     }
     // Where those places are, so that their items' candidates stay inside them.
     let area_q = area.tags.get("wikidata").cloned();
@@ -743,6 +898,24 @@ fn fetch_from(
         }
     }
 
+    // An article's point is the item's only where the item is a place. One
+    // that came in through its article alone and is not a place goes.
+    items.retain(|_, it| {
+        let Some(a) = it.article_point.clone() else { return true };
+        let cls: Vec<&WdClass> = it.classes.iter().filter_map(|c| classes.get(c)).collect();
+        match article_place(&cls) {
+            Some(false) => {
+                it.article_point = None;
+                it.located_via.is_some()
+            }
+            place => {
+                it.place_unsure = place.is_none();
+                it.coords.push(a.coord);
+                true
+            }
+        }
+    });
+
     // People buried here, for tombs and graves only: a cemetery has
     // thousands, and buried:wikidata belongs on the grave (OSM wiki).
     let is_grave = |it: &WdItem| {
@@ -915,5 +1088,41 @@ mod tests {
             commons_file_name("http://commons.wikimedia.org/wiki/Special:FilePath/Sopron%20T%C5%B1zorony.jpg").as_deref(),
             Some("Sopron Tűzorony.jpg")
         );
+    }
+
+    fn class(excluded: &[&str], tags: &[&str]) -> WdClass {
+        WdClass {
+            qid: "Q1".into(),
+            label: None,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            excluded: excluded.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    /// Measured near Budapest, Vienna, Lisbon, Zagreb, Luxembourg (22 November):
+    /// most such articles are companies, ministries and events.
+    #[test]
+    fn which_articles_are_places() {
+        let p = |cs: &[WdClass]| article_place(&cs.iter().collect::<Vec<_>>());
+        // Szent Zsigmond church ruin, Josephinische Säule.
+        assert_eq!(p(&[class(&["structure", "ruins"], &["building=church"])]), Some(true));
+        // Sapal de Corroios (a marsh), embassies.
+        assert_eq!(p(&[class(&["geographical feature"], &["natural=wetland"])]), Some(true));
+        assert_eq!(p(&[class(&["organization", "embassy"], &["office=diplomatic"])]), Some(true));
+        // Centrál kávéház: a historic building and a café.
+        assert_eq!(p(&[class(&["structure"], &[]), class(&["organization", "business"], &["amenity=cafe"])]), Some(true));
+        // OTP Bank: a bank has amenity=bank, but the company stands nowhere.
+        assert_eq!(p(&[class(&["organization", "business"], &["amenity=bank"])]), Some(false));
+        // Sopron's tram network: also a geographical feature.
+        assert_eq!(p(&[class(&["geographical feature", "transport network"], &[])]), Some(false));
+        // A battle, a person, a ministry.
+        assert_eq!(p(&[class(&["occurrence"], &[])]), Some(false));
+        assert_eq!(p(&[class(&["human"], &[])]), Some(false));
+        assert_eq!(p(&[class(&["organization", "government agency"], &[])]), Some(false));
+        // Croatia's ministries: Wikidata files government agencies under
+        // geographical feature too.
+        assert_eq!(p(&[class(&["organization", "government agency", "geographical feature"], &[])]), Some(false));
+        // Kleines Café, Retkovec: no class at all.
+        assert_eq!(p(&[]), None);
     }
 }

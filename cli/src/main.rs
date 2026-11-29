@@ -4,7 +4,8 @@
 //!   bme status <file.pbf>
 //!   bme features <file.pbf> <relation id> key=value
 //!   bme commons <file name>
-//!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json]
+//!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json] [--radius 1000]
+//!   (a route relation instead of a boundary: the strip --radius metres either side)
 //!   bme export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
 
 use anyhow::{bail, Context, Result};
@@ -31,6 +32,11 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+/// For a route relation: metres either side of it (--radius, default 1000).
+fn radius(args: &[String]) -> Result<f64> {
+    Ok(flag(args, "--radius").map(|s| s.parse()).transpose()?.unwrap_or(1000.0))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -47,10 +53,13 @@ fn main() -> Result<()> {
                     }
                 }
                 println!(
-                    "r{}\t{}\tadmin_level={}\t{}",
+                    "r{}\t{}\t{}\t{}",
                     b.id,
                     b.name,
-                    b.admin_level.as_deref().unwrap_or("-"),
+                    match &b.route {
+                        Some(r) => format!("route={r}"),
+                        None => format!("admin_level={}", b.admin_level.as_deref().unwrap_or("-")),
+                    },
                     b.wikidata.as_deref().unwrap_or("-")
                 );
             }
@@ -79,7 +88,7 @@ fn main() -> Result<()> {
             // bme streets <pbf> <relation> : street relations and how their ways are tagged
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
-            let area = matcher_core::pbf::load_area(pbf, rel, &progress)?;
+            let area = matcher_core::pbf::load_area(pbf, rel, radius(&args)?, &progress)?;
             let fs = matcher_core::pbf::extract_features(pbf, &area, &progress)?;
             let by: std::collections::HashMap<_, _> = fs.iter().map(|f| (f.osm, f)).collect();
             for f in fs.iter().filter(|f| f.is_street_relation()) {
@@ -106,7 +115,7 @@ fn main() -> Result<()> {
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
             let (k, v) = args.get(3).context("missing key=value")?.split_once('=').context("expected key=value")?;
-            let area = matcher_core::pbf::load_area(pbf, rel, &progress)?;
+            let area = matcher_core::pbf::load_area(pbf, rel, radius(&args)?, &progress)?;
             for f in matcher_core::pbf::extract_features(pbf, &area, &progress)? {
                 if f.tags.get(k).is_some_and(|x| v == "*" || x == v) {
                     let t = |key: &str| f.tags.get(key).map(|s| s.as_str()).unwrap_or("-");
@@ -118,7 +127,7 @@ fn main() -> Result<()> {
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
-            let opts = matcher_core::AnalyzeOptions { relation_id: rel, primary_lang: flag(&args, "--lang"),
+            let opts = matcher_core::AnalyzeOptions { relation_id: rel, radius_m: radius(&args)?, primary_lang: flag(&args, "--lang"),
                 by_name: args.iter().any(|a| a == "--by-name"),
             };
             let s = matcher_core::analyze(pbf, &ix, &matcher_core::status::status_path(pbf), &cache_dir(), &opts, &progress)?;

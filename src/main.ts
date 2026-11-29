@@ -17,6 +17,7 @@ import type {
   ExportReport,
   Feature,
   MatchItem,
+  NewItem,
   OsmRef,
   ProposedTag,
   TagSuggestion,
@@ -36,22 +37,145 @@ import type {
 
 type ViewState = "suggested" | "ambiguous" | "no_candidate" | "linked" | "enrich" | "accepted" | "rejected" | "other";
 
-const TABS: { id: string; label: string; states: ViewState[] }[] = [
-  { id: "review", label: "To review", states: ["suggested", "ambiguous"] },
-  { id: "suggested", label: "Suggested", states: ["suggested"] },
-  { id: "ambiguous", label: "Unsure", states: ["ambiguous"] },
-  { id: "enrich", label: "Add tags", states: ["enrich"] },
-  { id: "accepted", label: "Accepted", states: ["accepted"] },
-  { id: "rejected", label: "Rejected", states: ["rejected"] },
-  { id: "no_candidate", label: "No match", states: ["no_candidate"] },
-  { id: "linked", label: "Linked", states: ["linked"] },
-  { id: "other", label: "Other", states: ["other"] },
-  {
-    id: "all",
-    label: "All",
-    states: ["suggested", "ambiguous", "no_candidate", "linked", "enrich", "accepted", "rejected", "other"],
-  },
+/** A list row: a Wikidata item, a link found in an OSM name, a Commons
+ * category with no item, or the OSM link of an item made from one. */
+type Row =
+  | { kind: "item"; it: MatchItem }
+  | { kind: "tag"; t: TagSuggestion }
+  | { kind: "new"; n: NewItem }
+  | { kind: "newlink"; n: NewItem; q: string };
+
+/** The four tasks, in the order they are done. */
+type Section = "create" | "commons" | "link" | "add";
+
+const TASKS: { key: Section; name: string; desc: string }[] = [
+  { key: "create", name: "Create Wikidata items from Commons", desc: "Commons categories of things here that no Wikidata item knows" },
+  { key: "commons", name: "Link Commons categories to Wikidata", desc: "Commons categories whose Wikidata item exists but is not connected" },
+  { key: "link", name: "Link OSM to Wikidata", desc: "Wikidata items that no OSM object carries yet" },
+  { key: "add", name: "Fill secondary wiki tags on OSM", desc: "Wikipedia, Commons and namesake links missing on linked OSM objects" },
 ];
+
+/** What a row is, in the words the lists use. */
+type RowState =
+  | "likely"
+  | "check"
+  | "not_on_osm"
+  | "not_mappable"
+  | "has_object"
+  | "no_object"
+  | "waiting"
+  | "mine"
+  | "created"
+  | "not_this"
+  | "on_osm";
+
+function rowState(r: Row): { section: Section; state: RowState } {
+  if (r.kind === "item") {
+    const v = viewState(r.it);
+    switch (v) {
+      case "suggested":
+        return { section: "link", state: "likely" };
+      case "ambiguous":
+        return { section: "link", state: "check" };
+      case "no_candidate":
+        return { section: "link", state: "not_on_osm" };
+      case "other":
+        return { section: "link", state: "not_mappable" };
+      case "enrich":
+        return { section: "add", state: "likely" };
+      case "accepted":
+        return { section: "link", state: "mine" };
+      case "rejected":
+        return { section: "link", state: "not_this" };
+      default:
+        return { section: "link", state: "on_osm" };
+    }
+  }
+  if (r.kind === "newlink") {
+    const d = state.decisions[r.q];
+    if (d?.kind === "rejected") return { section: "link", state: "not_this" };
+    if (d) return { section: "link", state: "mine" };
+    return { section: "link", state: r.n.objects.length ? "likely" : "not_on_osm" };
+  }
+  if (r.kind === "new") {
+    const n = r.n;
+    const d = state.decisions[newKey(n)];
+    const section: Section = hasExisting(n) ? "commons" : "create";
+    if (d?.kind === "rejected") return { section: "create", state: "not_this" };
+    if (d?.kind === "created") return { section, state: "created" };
+    if (handedOff.has(n.category)) return { section, state: "waiting" };
+    if (section === "commons") return { section, state: n.existing[0].score >= 0.9 ? "likely" : "check" };
+    return { section, state: n.objects.length ? "has_object" : "no_object" };
+  }
+  const t = r.t;
+  const d = state.decisions[t.id];
+  if (t.linked) return { section: "add", state: "on_osm" };
+  if (d) return { section: "add", state: d.kind === "rejected" ? "not_this" : "mine" };
+  return { section: "add", state: t.confident ? "likely" : "check" };
+}
+
+type Filter = { state: RowState; label: string; title: string };
+
+/** Each task's lists: what is left to do, and what is done. */
+const FILTERS: Record<Section, { todo: Filter[]; done: Filter[] }> = {
+  create: {
+    todo: [
+      { state: "has_object", label: "On OSM", title: "An OSM object matches: it gets the new item afterwards" },
+      { state: "no_object", label: "Not on OSM", title: "No OSM object matches: map it after creating the item" },
+      { state: "waiting", label: "Opened", title: "Opened in QuickStatements; check Wikidata once it has run" },
+    ],
+    done: [
+      { state: "created", label: "Created", title: "Items you created; their OSM links are under Link OSM to Wikidata" },
+      { state: "not_this", label: "Not an item", title: "Categories you turned down" },
+    ],
+  },
+  commons: {
+    todo: [
+      { state: "likely", label: "Likely", title: "The item names this category already, or has the same name and place" },
+      { state: "check", label: "Check", title: "An item with a like name nearby" },
+      { state: "waiting", label: "Opened", title: "Opened in QuickStatements; check Wikidata once it has run" },
+    ],
+    done: [{ state: "created", label: "Connected", title: "Categories you connected to their item" }],
+  },
+  link: {
+    todo: [
+      { state: "likely", label: "Likely match", title: "One OSM object clearly fits" },
+      { state: "check", label: "Check", title: "Several objects could fit, or the best one is not certain" },
+      { state: "not_on_osm", label: "Not on OSM", title: "No OSM object nearby looks like the item" },
+      { state: "not_mappable", label: "Not mappable", title: "People, events, works, things that are gone" },
+    ],
+    done: [
+      { state: "mine", label: "Linked by you", title: "Waiting to be saved, or saved" },
+      { state: "not_this", label: "Not a match", title: "You said these do not belong together" },
+      { state: "on_osm", label: "Already on OSM", title: "OSM already has the link" },
+    ],
+  },
+  add: {
+    todo: [
+      { state: "likely", label: "Likely", title: "One Wikidata item clearly fits" },
+      { state: "check", label: "Check", title: "Several items could be meant, or only a surname" },
+    ],
+    done: [
+      { state: "mine", label: "Added by you", title: "Waiting to be saved, or saved" },
+      { state: "not_this", label: "Not a match", title: "You said these do not belong together" },
+      { state: "on_osm", label: "Already on OSM", title: "OSM already has the link" },
+    ],
+  },
+};
+
+const ROW_DOT: Record<RowState, string> = {
+  likely: "suggested",
+  check: "ambiguous",
+  not_on_osm: "no_candidate",
+  not_mappable: "other",
+  has_object: "suggested",
+  no_object: "no_candidate",
+  waiting: "ambiguous",
+  mine: "accepted",
+  created: "accepted",
+  not_this: "rejected",
+  on_osm: "linked",
+};
 
 /** iPhone and iPad (from start_info). */
 let mobile = false;
@@ -61,14 +185,20 @@ const state = {
   boundary: null as BoundaryInfo | null,
   session: null as Session | null,
   decisions: {} as Record<string, Decision>,
-  tab: "review",
+  section: "create" as Section,
+  filter: { create: "has_object", commons: "likely", link: "likely", add: "likely" } as Record<Section, RowState>,
+  rows: [] as Row[],
   search: "",
   classFilter: "",
   locFilter: "",
   visible: [] as MatchItem[],
   selected: null as MatchItem | null,
   candidateIdx: 0,
-  mode: "items" as "items" | "tags",
+  mode: "items" as "items" | "tags" | "new" | "newlink",
+  newSelected: null as NewItem | null,
+  newLinkQ: null as string | null,
+  // The chosen existing item of a Commons category.
+  existIdx: 0,
   tagTab: "review",
   tagKey: "",
   tagSource: "",
@@ -234,8 +364,22 @@ map.on("load", () => {
   map.addSource("items", { type: "geojson", data: empty });
   map.addSource("cands", { type: "geojson", data: empty });
   map.addSource("sel", { type: "geojson", data: empty });
+  // A Commons category's photos: where they were taken from, and where the
+  // object is.
+  map.addSource("photos", { type: "geojson", data: empty });
 
+  map.addSource("route", { type: "geojson", data: empty });
   map.addLayer({ id: "area-fill", type: "fill", source: "area", paint: { "fill-color": "#3b82f6", "fill-opacity": 0.03 } });
+  // A route's strip: a line as wide as the strip at every zoom (set in refreshMap).
+  map.addLayer({
+    id: "route-strip", type: "line", source: "route",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": "#3b82f6", "line-opacity": 0.08 },
+  });
+  map.addLayer({
+    id: "route-line", type: "line", source: "route",
+    paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
+  });
   map.addLayer({
     id: "area-line", type: "line", source: "area",
     paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
@@ -276,6 +420,20 @@ map.on("load", () => {
     },
   });
   map.addLayer({
+    id: "photo-camera", type: "circle", source: "photos", filter: ["get", "camera"],
+    paint: {
+      "circle-radius": 5, "circle-color": "rgba(0,0,0,0)",
+      "circle-stroke-color": "#ea580c", "circle-stroke-width": 2,
+    },
+  });
+  map.addLayer({
+    id: "photo-object", type: "circle", source: "photos", filter: ["!", ["get", "camera"]],
+    paint: {
+      "circle-radius": 6, "circle-color": "#111827",
+      "circle-stroke-color": "#fff", "circle-stroke-width": 2,
+    },
+  });
+  map.addLayer({
     id: "sel", type: "circle", source: "sel",
     paint: {
       "circle-radius": 10, "circle-color": "rgba(0,0,0,0)",
@@ -286,7 +444,9 @@ map.on("load", () => {
   map.on("click", "items", (e) => {
     const qid = e.features?.[0]?.properties?.qid as string | undefined;
     const it = state.session?.items.find((i) => i.item.qid === qid);
+    const r = state.rows.find((x) => (x.kind === "new" || x.kind === "newlink") && rowKey(x) === qid);
     if (it) select(it, true);
+    else if (r) selectRow(r, true);
   });
   map.on("click", (e) => {
     // Clicking a candidate shape picks it.
@@ -328,15 +488,36 @@ function refreshMap() {
     type: "Feature", properties: {},
     geometry: { type: "Polygon", coordinates: [...s.area.outers, ...s.area.inners] },
   });
+  const route = s.area.route ?? [];
+  src("route")?.setData({ type: "Feature", properties: {}, geometry: { type: "MultiLineString", coordinates: route } });
+  if (route.length) {
+    // Metres to pixels: 512-pixel tiles, 40 075 km round the equator at zoom 0.
+    const lat = (s.area.bbox.min_lat + s.area.bbox.max_lat) / 2;
+    const z0 = (2 * s.area.radius_m * 512) / (40_075_016.7 * Math.cos((lat * Math.PI) / 180));
+    map.setPaintProperty("route-strip", "line-width", ["interpolate", ["exponential", 2], ["zoom"], 0, z0, 22, z0 * 2 ** 22]);
+  }
   src("items")?.setData({
     type: "FeatureCollection",
-    features: (state.mode === "tags" ? [] : state.visible).flatMap((it) =>
-      it.item.coords.map((c) => ({
-        type: "Feature" as const,
-        properties: { qid: it.item.qid, color: STATE_COLORS[viewState(it)] },
-        geometry: { type: "Point" as const, coordinates: c },
-      })),
-    ),
+    features: [
+      ...(state.mode === "tags" ? [] : state.visible).flatMap((it) =>
+        it.item.coords.map((c) => ({
+          type: "Feature" as const,
+          properties: { qid: it.item.qid, color: STATE_COLORS[viewState(it)] },
+          geometry: { type: "Point" as const, coordinates: c },
+        })),
+      ),
+      ...state.rows.flatMap((r) =>
+        r.kind === "new" || r.kind === "newlink"
+          ? [
+              {
+                type: "Feature" as const,
+                properties: { qid: rowKey(r), color: STATE_COLORS[ROW_DOT[rowState(r).state] as ViewState] },
+                geometry: { type: "Point" as const, coordinates: r.n.coord },
+              },
+            ]
+          : [],
+      ),
+    ],
   });
   refreshSelection();
 }
@@ -350,7 +531,9 @@ function chosenMembers(it: MatchItem): Set<string> {
 
 function refreshSelection() {
   if (!mapReady || !state.session) return;
+  if (state.mode !== "new" && state.mode !== "newlink") src("photos")?.setData(empty);
   if (state.mode === "tags") return refreshTagSelection();
+  if (state.mode === "new" || state.mode === "newlink") return refreshNewSelection();
   const it = state.selected;
   if (!it) {
     src("cands")?.setData(empty);
@@ -442,9 +625,21 @@ $("open-btn").addEventListener("click", async () => {
 const areaInput = $("area-input") as HTMLInputElement;
 const areaResults = $("area-results");
 
+const radiusInput = $("radius-input") as HTMLInputElement;
+try {
+  radiusInput.value = localStorage.getItem("radius_m") ?? radiusInput.value;
+} catch {}
+radiusInput.addEventListener("change", () => {
+  try {
+    localStorage.setItem("radius_m", radiusInput.value);
+  } catch {}
+});
+
 function chooseBoundary(b: BoundaryInfo) {
   state.boundary = b;
   areaInput.value = b.name;
+  $("radius-row").hidden = !b.route;
+  if (!state.session) $("area-name").textContent = b.name;
   areaResults.hidden = true;
   ($("analyze-btn") as HTMLButtonElement).disabled = false;
 }
@@ -467,10 +662,10 @@ areaInput.addEventListener("input", () => {
   areaResults.innerHTML = hits
     .map(
       (b, i) =>
-        `<li data-i="${i}"><b>${esc(b.name)}</b><span>${b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
+        `<li data-i="${i}"><b>${esc(b.name)}</b><span>${b.route ? `${esc(b.route)} route` : b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
         ` · r${b.id}${b.wikidata ? ` · ${esc(b.wikidata)}` : ""}</span></li>`,
     )
-    .join("") || `<li class="none">No boundary with that name</li>`;
+    .join("") || `<li class="none">No boundary or route with that name</li>`;
   areaResults.hidden = false;
   areaResults.querySelectorAll<HTMLLIElement>("li[data-i]").forEach((li) =>
     li.addEventListener("mousedown", (e) => {
@@ -495,6 +690,7 @@ async function analyze() {
   const s = await busy(`Matching ${state.boundary.name}`, () =>
     invoke<Session>("analyze", {
       relationId: state.boundary!.id,
+      radiusM: Math.max(50, Number(radiusInput.value) || 1000),
       lang,
       byName: ($("byname-input") as HTMLInputElement).checked,
     }),
@@ -502,6 +698,10 @@ async function analyze() {
   if (!s) return;
   state.session = s;
   state.selected = null;
+  state.tagSelected = null;
+  $("area-name").textContent = s.area.name;
+  document.body.classList.add("has-session");
+  showSetup(false);
   ($("lang-input") as HTMLInputElement).placeholder = s.primary_lang;
   const classes = new Map<string, number>();
   for (const it of s.items) for (const c of it.class_labels) classes.set(c, (classes.get(c) ?? 0) + 1);
@@ -520,6 +720,8 @@ async function analyze() {
     [...keys.entries()].map(([k, n]) => `<option value="${esc(k)}">${esc(k)} (${n})</option>`).join("");
   const b = s.area.bbox;
   map.fitBounds([[b.min_lon, b.min_lat], [b.max_lon, b.max_lat]], { padding: 40, duration: 0 });
+  state.newSelected = null;
+  firstTask();
   renderList();
   renderDetail();
   updateExportButton();
@@ -528,76 +730,269 @@ async function analyze() {
 // ---------------------------------------------------------------------------
 // List
 
-function renderTabs() {
+function allRows(): Row[] {
+  const sess = state.session;
+  if (!sess) return [];
+  return [
+    ...sess.items.map((it): Row => ({ kind: "item", it })),
+    ...sess.tag_suggestions.filter((t) => t.candidates.length).map((t): Row => ({ kind: "tag", t })),
+    ...(sess.new_items ?? []).map((n): Row => ({ kind: "new", n })),
+    // An item made or connected from a category: its OSM link is a task of its own.
+    ...(sess.new_items ?? []).flatMap((n): Row[] => {
+      const d = state.decisions[newKey(n)];
+      return d?.kind === "created" ? [{ kind: "newlink", n, q: d.tags["wikidata"] }] : [];
+    }),
+  ];
+}
+
+function rowKey(r: Row) {
+  return r.kind === "item" ? r.it.item.qid : r.kind === "tag" ? r.t.id : r.kind === "new" ? newKey(r.n) : `link:${r.q}`;
+}
+
+function selectedRow(): Row | null {
+  if (state.mode === "tags") return state.tagSelected ? { kind: "tag", t: state.tagSelected } : null;
+  if (state.mode === "new") return state.newSelected ? { kind: "new", n: state.newSelected } : null;
+  if (state.mode === "newlink") return state.newSelected && state.newLinkQ ? { kind: "newlink", n: state.newSelected, q: state.newLinkQ } : null;
+  return state.selected ? { kind: "item", it: state.selected } : null;
+}
+
+function renderSections(all: Row[]) {
   const counts: Record<string, number> = {};
-  for (const t of TABS) counts[t.id] = 0;
-  for (const it of state.session?.items ?? []) {
-    const v = viewState(it);
-    for (const t of TABS) if (t.states.includes(v)) counts[t.id]++;
+  for (const r of all) {
+    const { section, state: st } = rowState(r);
+    const half = FILTERS[section].todo.some((f) => f.state === st) ? "todo" : "done";
+    counts[`${section}:${half}`] = (counts[`${section}:${half}`] ?? 0) + 1;
+    counts[`${section}:${st}`] = (counts[`${section}:${st}`] ?? 0) + 1;
   }
-  $("tabs").innerHTML = TABS.map(
-    (t) => `<button class="tab ${t.id === state.tab ? "on" : ""}" data-tab="${t.id}">${t.label}<span>${counts[t.id]}</span></button>`,
+  const has = !!state.session;
+  const todo = (sec: Section) => (has ? String(counts[`${sec}:todo`] ?? 0) : "");
+  const i = TASKS.findIndex((t) => t.key === state.section);
+  $("task-btn").innerHTML = `<span class="task-num">${i + 1}</span><span class="task-name">${esc(TASKS[i].name)}</span><span class="task-count">${todo(
+    state.section,
+  )}</span><span class="task-caret">▾</span>`;
+  $("task-menu").innerHTML = TASKS.map(
+    (t, j) => `<button data-task="${t.key}" class="${t.key === state.section ? "on" : ""}">
+      <span class="task-num">${j + 1}</span>
+      <span class="task-text"><b>${esc(t.name)}</b><span>${esc(t.desc)}</span></span>
+      <span class="task-count">${todo(t.key)}</span>
+    </button>`,
   ).join("");
-  $("tabs").querySelectorAll<HTMLButtonElement>("button").forEach((b) =>
+  $("task-menu").querySelectorAll<HTMLButtonElement>("[data-task]").forEach((b) =>
     b.addEventListener("click", () => {
-      state.tab = b.dataset.tab!;
+      $("task-menu").hidden = true;
+      state.section = b.dataset.task as Section;
       renderList();
     }),
   );
+  const f = FILTERS[state.section];
+  const cur = state.filter[state.section];
+  const done = f.done.some((x) => x.state === cur);
+  const n = (st: RowState) => counts[`${state.section}:${st}`] ?? 0;
+  // To do or done, then the lists of that half.
+  const pick = (list: Filter[]) => (list.find((x) => n(x.state)) ?? list[0]).state;
+  const chips = done ? f.done : f.todo;
+  $("seg").innerHTML =
+    `<div class="seg-main">
+      <button class="${done ? "" : "on"}" data-half="todo">To do <span>${counts[`${state.section}:todo`] ?? 0}</span></button>
+      <button class="${done ? "on" : ""}" data-half="done">Done <span>${counts[`${state.section}:done`] ?? 0}</span></button>
+    </div>` +
+    (chips.length > 1
+      ? `<div class="seg-more">${chips
+          .map((x) => `<a href="#" class="${x.state === cur ? "on" : ""}" data-filter="${x.state}" title="${esc(x.title)}">${esc(x.label)} ${n(x.state)}</a>`)
+          .join(" · ")}</div>`
+      : "");
+  $("seg").querySelectorAll<HTMLElement>("[data-half]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.filter[state.section] = pick(b.dataset.half === "done" ? f.done : f.todo);
+      renderList();
+    }),
+  );
+  $("seg").querySelectorAll<HTMLElement>("[data-filter]").forEach((b) =>
+    b.addEventListener("click", (e) => {
+      e.preventDefault();
+      state.filter[state.section] = b.dataset.filter as RowState;
+      renderList();
+    }),
+  );
+  // Only the filters that apply to what the task lists.
+  $("more-filters").hidden = state.section === "create" || state.section === "commons";
+  $("class-select").hidden = state.section !== "link";
+  $("loc-select").hidden = state.section !== "link";
+  $("tagkey-select").hidden = state.section !== "add";
+  $("source-select").hidden = state.section !== "add";
+}
+
+$("task-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("task-menu").hidden = !$("task-menu").hidden;
+});
+document.addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement).closest(".task-wrap")) $("task-menu").hidden = true;
+});
+
+/** After an analysis: the first task with something to do. */
+function firstTask() {
+  for (const t of TASKS) {
+    const todo = allRows().filter((r) => {
+      const rs = rowState(r);
+      return rs.section === t.key && FILTERS[t.key].todo.some((f) => f.state === rs.state);
+    });
+    if (todo.length) {
+      state.section = t.key;
+      const n = (st: RowState) => todo.filter((r) => rowState(r).state === st).length;
+      state.filter[t.key] = (FILTERS[t.key].todo.find((f) => n(f.state)) ?? FILTERS[t.key].todo[0]).state;
+      return;
+    }
+  }
+}
+
+function itemRowHtml(it: MatchItem, i: number) {
+  const s = state.session!;
+  const best = it.candidates[0];
+  const f = best ? s.features[best.primary] : undefined;
+  const sel = state.mode === "items" && state.selected === it;
+  const target =
+    viewState(it) === "enrich"
+      ? `<div class="sub osm">Missing: ${esc(it.missing.join(", "))}</div>`
+      : f
+        ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}${best.distance_m != null ? ` · ${Math.round(Math.max(0, best.distance_m))} m` : ""}${
+            it.candidates.length > 1 ? ` · ${it.candidates.length} possible objects` : ""
+          }</div>`
+        : "";
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "item", it }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(itemLabel(it))}${it.item.heritage ? ` <span class="badge">heritage</span>` : ""}${
+        it.item.found_by_name
+          ? ` <span class="badge nocoord">name only</span>`
+          : it.item.article_point
+            ? ` <span class="badge nocoord">point from Wikipedia</span>`
+            : it.item.coords.length
+              ? ""
+              : ` <span class="badge nocoord">no coordinates</span>`
+      }</div>
+      <div class="sub">${esc(it.class_labels.slice(0, 2).join(", ") || it.item.description || "")}</div>
+      ${target}
+    </div>
+  </li>`;
+}
+
+function tagRowHtml(t: TagSuggestion, i: number) {
+  const c = t.candidates[0];
+  const n = t.members.length;
+  const sel = state.mode === "tags" && state.tagSelected === t;
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "tag", t }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(tagTargetName(t))}${n > 1 ? ` <span class="muted">and ${n - 1} more</span>` : ""}</div>
+      <div class="sub">${esc(KEY_LABEL[t.key] ?? t.key)}: ${esc(c.label)}</div>
+      <div class="sub osm">${t.source === "commons" ? `${c.sitelinks} photo${c.sitelinks === 1 ? "" : "s"} on Commons` : `from “${esc(t.text)}”`}</div>
+    </div>
+  </li>`;
 }
 
 function renderList() {
-  if (state.mode === "tags") return renderTagList();
-  renderTabs();
   const s = state.session;
+  const all = allRows();
+  renderSections(all);
   const list = $("item-list");
   if (!s) {
     list.innerHTML = "";
     return;
   }
-  const tab = TABS.find((t) => t.id === state.tab)!;
+  const cur = state.filter[state.section];
   const q = normalize(state.search);
-  state.visible = s.items.filter((it) => {
-    if (!tab.states.includes(viewState(it))) return false;
-    if (state.classFilter && !it.class_labels.includes(state.classFilter)) return false;
-    const hasCoords = it.item.coords.length > 0;
-    if (state.locFilter === "coords" && !hasCoords) return false;
-    if (state.locFilter === "nocoords" && hasCoords) return false;
-    if (q) {
-      const hay = normalize([it.item.qid, ...it.item.names, ...it.class_labels].join(" "));
-      if (!hay.includes(q)) return false;
+  const rows = all.filter((r) => {
+    const rs = rowState(r);
+    if (rs.section !== state.section || rs.state !== cur) return false;
+    if (r.kind === "item") {
+      const it = r.it;
+      if (state.classFilter && !it.class_labels.includes(state.classFilter)) return false;
+      const hasCoords = it.item.coords.length > 0;
+      if (state.locFilter === "coords" && !hasCoords) return false;
+      if (state.locFilter === "nocoords" && hasCoords) return false;
+      if (state.locFilter === "article" && !it.item.article_point) return false;
+      if (q && !normalize([it.item.qid, ...it.item.names, ...it.class_labels].join(" ")).includes(q)) return false;
+    } else if (r.kind === "new" || r.kind === "newlink") {
+      if (q && !normalize([r.n.label, r.n.category].join(" ")).includes(q)) return false;
+    } else {
+      const t = r.t;
+      if (state.tagKey && t.key !== state.tagKey) return false;
+      if (state.tagSource && t.source !== state.tagSource) return false;
+      if (q && !normalize([t.text, t.key, tagTargetName(t), t.candidates[0]?.label ?? ""].join(" ")).includes(q)) return false;
     }
     return true;
   });
-  // Best suggestions first, so the easy ones go quickly.
-  state.visible.sort((a, b) => (b.candidates[0]?.score ?? -1) - (a.candidates[0]?.score ?? -1));
-  list.innerHTML = state.visible
-    .map((it, i) => {
-      const v = viewState(it);
-      const best = it.candidates[0];
-      const f = best ? s.features[best.primary] : undefined;
-      return `<li data-i="${i}" class="${state.selected === it ? "sel" : ""}">
-        <i class="dot ${v}"></i>
-        <div class="main">
-          <div class="title">${esc(itemLabel(it))}${it.item.heritage ? ` <span class="badge">heritage</span>` : ""}${
-            it.item.found_by_name
-              ? ` <span class="badge nocoord">name only</span>`
-              : it.item.coords.length
-                ? ""
-                : ` <span class="badge nocoord">no coords</span>`
-          }</div>
-          <div class="sub">${esc(it.class_labels.slice(0, 2).join(", ") || it.item.description || "")}</div>
-          ${f ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}</div>` : ""}
-        </div>
-        ${best ? `<div class="score">${Math.round(best.score * 100)}</div>` : ""}
-      </li>`;
-    })
-    .join("");
-  list.querySelectorAll<HTMLLIElement>("li").forEach((li) =>
-    li.addEventListener("click", () => select(state.visible[Number(li.dataset.i)], true)),
+  // Best first, so the easy ones go quickly; linked objects missing links
+  // before names, and names that cover many objects before the rest.
+  const score = (r: Row) =>
+    r.kind === "item"
+      ? 2 + (r.it.candidates[0]?.score ?? -1)
+      : r.kind === "tag"
+        ? r.t.candidates[0].score
+        : r.kind === "newlink"
+          ? 4
+          : hasExisting(r.n)
+            ? r.n.existing[0].score
+            : Math.min(r.n.photos, 50) / 50;
+  rows.sort(
+    (a, b) =>
+      score(b) - score(a) ||
+      (a.kind === "tag" && b.kind === "tag" ? b.t.members.length - a.t.members.length : 0),
   );
-  $("summary").textContent = `${state.visible.length} of ${s.items.length} items · ${s.area.name} · ${s.feature_count.toLocaleString()} OSM objects`;
+  state.rows = rows;
+  state.visible = rows.flatMap((r) => (r.kind === "item" ? [r.it] : []));
+  state.tagVisible = rows.flatMap((r) => (r.kind === "tag" ? [r.t] : []));
+  list.innerHTML =
+    rows
+      .map((r, i) =>
+        r.kind === "item" ? itemRowHtml(r.it, i) : r.kind === "tag" ? tagRowHtml(r.t, i) : r.kind === "new" ? newRowHtml(r.n, i) : newLinkRowHtml(r.n, r.q, i),
+      )
+      .join("") ||
+    `<li class="none">Nothing here${q || state.classFilter || state.locFilter || state.tagKey || state.tagSource ? " with these filters" : ""}.</li>`;
+  list.querySelectorAll<HTMLLIElement>("li[data-i]").forEach((li) =>
+    li.addEventListener("click", () => selectRow(state.rows[Number(li.dataset.i)], true)),
+  );
+  $("summary").textContent = `${rows.length} shown · ${s.area.name} · ${s.feature_count.toLocaleString()} OSM objects`;
   refreshMap();
+}
+
+function selectRow(r: Row | null | undefined, fit: boolean) {
+  if (!r) return;
+  if (r.kind === "item") {
+    state.mode = "items";
+    select(r.it, fit);
+  } else if (r.kind === "new") {
+    state.mode = "new";
+    selectNew(r.n, fit);
+  } else if (r.kind === "newlink") {
+    state.mode = "newlink";
+    state.newLinkQ = r.q;
+    selectNew(r.n, fit);
+  } else {
+    state.mode = "tags";
+    selectTag(r.t, fit);
+  }
+}
+
+/** Marks the selected row in the list. */
+function markSelected() {
+  const cur = selectedRow();
+  document.querySelectorAll<HTMLLIElement>("#item-list li[data-i]").forEach((li) => {
+    const r = state.rows[Number(li.dataset.i)];
+    const sel = !!cur && !!r && rowKey(r) === rowKey(cur);
+    li.classList.toggle("sel", sel);
+    if (sel) li.scrollIntoView({ block: "nearest" });
+  });
+}
+
+/** After a decision: the next row of the list as it was before. */
+function advance(before: Row[], current: Row | null) {
+  const i = current ? before.findIndex((x) => rowKey(x) === rowKey(current)) : -1;
+  const keys = new Set(state.rows.map(rowKey));
+  const next = before.slice(i + 1).find((x) => keys.has(rowKey(x)));
+  if (next) selectRow(state.rows.find((x) => rowKey(x) === rowKey(next)), true);
+  else if (current) selectRow(current, false);
 }
 
 $("search-input").addEventListener("input", (e) => {
@@ -624,11 +1019,7 @@ function select(it: MatchItem | null, fit: boolean) {
       if (i >= 0) state.candidateIdx = i;
     }
   }
-  document.querySelectorAll("#item-list li").forEach((li) => {
-    const sel = state.visible[Number((li as HTMLElement).dataset.i)] === it;
-    li.classList.toggle("sel", sel);
-    if (sel) li.scrollIntoView({ block: "nearest" });
-  });
+  markSelected();
   renderDetail();
   $("detail").scrollTop = 0;
   if (it) showDetailPane();
@@ -654,11 +1045,11 @@ function pickCandidate(i: number) {
 }
 
 function move(delta: number) {
-  if (state.mode === "tags") return moveTag(delta);
-  if (!state.visible.length) return;
-  const i = state.selected ? state.visible.indexOf(state.selected) : -1;
-  const j = Math.max(0, Math.min(state.visible.length - 1, i + delta));
-  select(state.visible[j], true);
+  if (!state.rows.length) return;
+  const cur = selectedRow();
+  const i = cur ? state.rows.findIndex((r) => rowKey(r) === rowKey(cur)) : -1;
+  const j = Math.max(0, Math.min(state.rows.length - 1, i + delta));
+  selectRow(state.rows[j], true);
 }
 
 // ---------------------------------------------------------------------------
@@ -791,8 +1182,8 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
     ${chosen ? optionalBox(it.item.qid, c.primary, c.optional ?? []) : ""}
     <div class="cand-actions">
       ${link(osmUrl(c.primary), c.primary)}
+      ${accepted ? `<span class="badge done">linked</span>` : ""}
       <button class="btn small josm-only" data-josm="${i}">Load in JOSM</button>
-      <button class="btn small primary" data-accept="${i}">${accepted ? "Accepted ✓" : "Accept"}</button>
     </div>
     ${chosen ? `<details><summary>All tags</summary><table class="tags">${tags}</table></details>` : ""}
   </div>`;
@@ -812,8 +1203,32 @@ function fetchImageCats(w: { qid: string; image: string | null; commons_category
     .catch(() => imageCats.delete(w.qid));
 }
 
+const DECIDED: Record<string, string> = {
+  accepted: "Linked, not saved yet",
+  exported: "Saved",
+  rejected: "Not a match",
+};
+
+/** The buttons under an item or a name: Link, Not this one, Skip. */
+function actionBar(main: { label: string; enabled: boolean; reject: boolean } | null) {
+  const keys = !mobile;
+  return `<div class="action-bar">
+    ${main ? `<button class="btn primary" id="link-btn" ${main.enabled ? "" : "disabled"}>${esc(main.label)}${keys ? " <kbd>L</kbd>" : ""}</button>` : ""}
+    ${main?.reject ? `<button class="btn" id="reject-btn">Not this one${keys ? " <kbd>N</kbd>" : ""}</button>` : ""}
+    <button class="btn" id="next-btn">${main ? "Skip" : "Next"}${keys ? " <kbd>S</kbd>" : ""}</button>
+  </div>`;
+}
+
+function bindActionBar(el: HTMLElement, link: () => void, reject: () => void) {
+  el.querySelector("#link-btn")?.addEventListener("click", link);
+  el.querySelector("#reject-btn")?.addEventListener("click", reject);
+  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+}
+
 function renderDetail() {
   if (state.mode === "tags") return renderTagDetail();
+  if (state.mode === "new") return renderNewDetail();
+  if (state.mode === "newlink") return renderNewLinkDetail();
   const el = $("detail");
   const it = state.selected;
   if (!it || !state.session) {
@@ -834,11 +1249,11 @@ function renderDetail() {
       .map(([l, t]) => link(`https://${l}.wikipedia.org/wiki/${encodeURIComponent(t.replace(/ /g, "_"))}`, `${l}: ${t}`)),
   ];
   const status = d
-    ? `<div class="banner ${d.kind}">${d.kind === "rejected" ? "Rejected" : d.kind === "exported" ? "Exported" : "Accepted"} · <a href="#" id="undo">undo</a></div>`
+    ? `<div class="banner ${d.kind}">${DECIDED[d.kind]} · <a href="#" id="undo">Undo</a></div>`
     : it.status === "linked"
-      ? `<div class="banner linked">Already linked in OSM: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</div>`
+      ? `<div class="banner linked">Already on OSM: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</div>`
       : it.status === "excluded"
-        ? `<div class="banner other">Not a mappable thing (${esc(it.excluded_because ?? "")})</div>`
+        ? `<div class="banner other">Not mappable: ${esc(it.excluded_because ?? "")}</div>`
         : it.status === "demolished"
           ? `<div class="banner other">Wikidata records it as demolished or dissolved${w.dissolved_year != null ? ` (${w.dissolved_year})` : ""}</div>`
           : w.demolished
@@ -896,8 +1311,7 @@ function renderDetail() {
   const cands = isLinked
     ? `<p class="muted">Linked object${it.linked.length > 1 ? "s" : ""}: ${it.linked.map((r) => link(osmUrl(r), r)).join(", ")}</p>
        ${targetNote}
-       ${optionalBox(it.item.qid, it.linked[0], optionalTargets)}
-       <button class="btn primary" id="enrich-btn" ${enrichCount ? "" : "disabled"}>Add ${enrichCount} tag${enrichCount === 1 ? "" : "s"} to ${it.targets.length > 1 ? "them" : "it"} (A)</button>`
+       ${optionalBox(it.item.qid, it.linked[0], optionalTargets)}`
     : it.candidates.length
       ? it.candidates.map((c, i) => renderCandidate(c, i, it)).join("")
       : `<p class="muted">No OSM object nearby looks like this item.</p>`;
@@ -912,7 +1326,14 @@ function renderDetail() {
         ${w.heritage ? `<span class="chip heritage">heritage</span>` : ""}</div>
       <div class="links">${links.join(" · ")}</div>
       ${
-        w.found_by_name
+        w.article_point
+          ? `<div class="nocoord-note">No coordinates on Wikidata. The ${esc(w.article_point.wiki)} Wikipedia article ${link(
+              `https://${w.article_point.wiki}.wikipedia.org/wiki/${encodeURIComponent(w.article_point.title.replace(/ /g, "_"))}`,
+              w.article_point.title,
+            )} puts it here, and candidates are found around that point.${
+              w.place_unsure ? " Wikidata gives it no class, so check that it is a place." : ""
+            }</div>`
+          : w.found_by_name
           ? `<div class="nocoord-note">Wikidata has no location for this item. It is listed only because its name equals an OSM name here; check that it is the same thing.</div>`
           : w.coords.length
           ? ""
@@ -924,14 +1345,19 @@ function renderDetail() {
       ${companyNote(it)}
       ${twinNote(it)}
     </div>
-    <h3>Tags to add</h3>
+    <h3>${isLinked ? "Links that will be added" : "Tags that will be added"}</h3>
     <div class="tagbox">${tagRows}</div>
-    <h3>${isLinked ? "Linked in OSM" : "Candidates"}</h3>
+    <h3>${isLinked ? "On OSM" : it.candidates.length > 1 ? "Which OSM object is it?" : "OSM object"}</h3>
     <div class="cands">${cands}</div>
-    <div class="item-actions">
-      <button class="btn" id="reject-btn">Reject (X)</button>
-      <button class="btn" id="next-btn">Next ↓</button>
-    </div>`;
+    ${actionBar(
+      d
+        ? null
+        : isLinked
+          ? { label: `Add ${enrichCount} link${enrichCount === 1 ? "" : "s"}`, enabled: enrichCount > 0, reject: false }
+          : it.candidates.length && it.status !== "excluded" && it.status !== "demolished"
+            ? { label: "Link", enabled: true, reject: true }
+            : null,
+    )}`;
 
   el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
     a.addEventListener("click", (e) => {
@@ -944,9 +1370,6 @@ function renderDetail() {
       if ((e.target as HTMLElement).closest("button,a,details,label")) return;
       pickCandidate(Number(c.dataset.i));
     }),
-  );
-  el.querySelectorAll<HTMLButtonElement>("[data-accept]").forEach((b) =>
-    b.addEventListener("click", () => accept(Number(b.dataset.accept))),
   );
   el.querySelectorAll<HTMLButtonElement>("[data-josm]").forEach((b) =>
     b.addEventListener("click", () => loadInJosm(it.candidates[Number(b.dataset.josm)])),
@@ -990,9 +1413,7 @@ function renderDetail() {
       renderDetail();
     }),
   );
-  el.querySelector("#reject-btn")?.addEventListener("click", reject);
-  el.querySelector("#enrich-btn")?.addEventListener("click", enrich);
-  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+  bindActionBar(el, () => accept(state.candidateIdx), reject);
   el.querySelector("#undo")?.addEventListener("click", (e) => {
     e.preventDefault();
     undo();
@@ -1010,8 +1431,8 @@ async function setDecision(qid: string, decision: Decision | null) {
 
 /// After a decision, step to the next item of the list as it was before.
 async function decideAndAdvance(qid: string, decision: Decision | null) {
-  const before = state.visible.slice();
-  const i = state.selected ? before.indexOf(state.selected) : -1;
+  const before = state.rows.slice();
+  const cur = selectedRow();
   try {
     await setDecision(qid, decision);
   } catch (e) {
@@ -1020,9 +1441,7 @@ async function decideAndAdvance(qid: string, decision: Decision | null) {
   }
   renderList();
   updateExportButton();
-  const next = before.slice(i + 1).find((x) => state.visible.includes(x)) ?? before[i];
-  if (next && state.visible.includes(next) && next !== state.selected) select(next, true);
-  else select(state.selected, false);
+  advance(before, cur);
 }
 
 /// Adds the ticked tags to the objects that already carry this item's wikidata.
@@ -1082,7 +1501,7 @@ function updateExportButton() {
   const n = pendingCount();
   const b = $("export-btn") as HTMLButtonElement;
   b.disabled = n === 0;
-  b.textContent = n ? `Save ${n}…` : "Save…";
+  b.textContent = n ? `Save ${n} change${n === 1 ? "" : "s"}…` : "Save…";
 }
 
 $("export-btn").addEventListener("click", () => openReview());
@@ -1398,6 +1817,31 @@ async function showAbout() {
 $("about-btn").addEventListener("click", showAbout);
 
 // ---------------------------------------------------------------------------
+// Setup and menu
+
+/** The setup (extract, area, options) is shown until an area is analysed,
+ * then only when asked for: on a phone it takes the whole screen. */
+function showSetup(open: boolean) {
+  document.body.classList.toggle("setup-open", open);
+  map.resize();
+}
+
+$("area-btn").addEventListener("click", () => showSetup(!document.body.classList.contains("setup-open") || !state.session));
+
+function closeMenu() {
+  $("menu").hidden = true;
+}
+
+$("menu-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("menu").hidden = !$("menu").hidden;
+});
+document.addEventListener("click", (e) => {
+  if (!(e.target as HTMLElement).closest(".menu-wrap")) closeMenu();
+});
+$("menu").addEventListener("click", closeMenu);
+
+// ---------------------------------------------------------------------------
 // Rules
 
 type NameExample = { kind: string; name: string; person?: string; surname?: boolean };
@@ -1475,20 +1919,40 @@ document.addEventListener("keydown", (e) => {
   } else if (k === "arrowup") {
     e.preventDefault();
     move(-1);
+  } else if (state.mode === "newlink" && (k === "l" || k === "a" || k === "enter")) {
+    decideNewLink("accepted");
+  } else if (state.mode === "newlink" && (k === "n" || k === "x")) {
+    decideNewLink("rejected");
+  } else if (state.mode === "newlink" && (k === "u" || k === "backspace")) {
+    decideNewLink(null);
+  } else if (state.mode === "new" && /^[1-8]$/.test(k)) {
+    pickExisting(Number(k) - 1);
+  } else if (state.mode === "new" && k === "c") {
+    checkCreated(false);
+  } else if (state.mode === "new" && (k === "l" || k === "a" || k === "enter")) {
+    createOnWikidata();
+  } else if (state.mode === "new" && (k === "n" || k === "x")) {
+    rejectNew();
+  } else if (state.mode === "new" && (k === "u" || k === "backspace")) {
+    undoNew();
+  } else if ((state.mode === "new" || state.mode === "newlink") && k !== "s") {
+    return;
   } else if (state.mode === "tags" && /^[1-8]$/.test(k)) {
     pickEntity(Number(k) - 1);
-  } else if (state.mode === "tags" && (k === "a" || k === "enter")) {
+  } else if (k === "s") {
+    move(1);
+  } else if (state.mode === "tags" && (k === "l" || k === "a" || k === "enter")) {
     acceptTag();
-  } else if (state.mode === "tags" && k === "x") {
+  } else if (state.mode === "tags" && (k === "n" || k === "x")) {
     decideTag("rejected");
   } else if (state.mode === "tags" && (k === "u" || k === "backspace")) {
     undoTag();
   } else if (/^[1-8]$/.test(k)) {
     pickCandidate(Number(k) - 1);
-  } else if (k === "a" || k === "enter") {
+  } else if (k === "l" || k === "a" || k === "enter") {
     accept(state.candidateIdx);
-  } else if (k === "x") {
-    reject();
+  } else if (k === "n" || k === "x") {
+    if (state.selected?.status !== "linked") reject();
   } else if (k === "u" || k === "backspace") {
     undo();
   } else if (k === "j") {
@@ -1500,7 +1964,8 @@ document.addEventListener("keydown", (e) => {
 // Start
 
 (async () => {
-  renderTabs();
+  renderList();
+  showSetup(true);
   const info = await invoke<StartInfo>("start_info");
   mobile = info.mobile;
   document.documentElement.classList.toggle("mobile", mobile);
@@ -1525,11 +1990,24 @@ document.addEventListener("keydown", (e) => {
           ($("loc-select") as HTMLSelectElement).value = "nocoords";
           renderList();
         }
-        if (state.visible[0]) select(state.visible[0], true);
+        if (state.rows[0]) selectRow(state.rows[0], true);
         if (info.autorun === "tags") {
-          document.querySelector<HTMLButtonElement>('#modes button[data-mode="tags"]')?.click();
-          const t = state.tagVisible.find((x) => tagSiblings(x).length);
-          if (t) selectTag(t, true);
+          const t = state.session?.tag_suggestions.find((x) => open_(x) && tagSiblings(x).length);
+          state.section = "add";
+          state.filter.add = t?.confident === false ? "check" : "likely";
+          renderList();
+          if (t) selectRow({ kind: "tag", t }, true);
+        }
+        if (info.autorun === "create" || info.autorun === "commons") {
+          state.section = info.autorun;
+          state.filter[info.autorun] = info.autorun === "create" ? "has_object" : "likely";
+          renderList();
+          if (state.rows[0]) selectRow(state.rows[0], true);
+        }
+        if (info.autorun === "menu") $("task-menu").hidden = false;
+        if (info.autorun === "area") {
+          const b = state.session!.area.bbox;
+          map.fitBounds([[b.min_lon, b.min_lat], [b.max_lon, b.max_lat]], { padding: 40, duration: 0 });
         }
         if (info.autorun === "review") {
           for (const it of state.visible.filter((x) => x.status === "suggested").slice(0, 3)) {
@@ -1548,20 +2026,18 @@ document.addEventListener("keydown", (e) => {
 // Secondary tags from OSM names and text tags
 
 const open_ = (t: TagSuggestion) => !t.linked && !state.decisions[t.id];
-const TAG_TABS: { id: string; label: string; test: (t: TagSuggestion) => boolean }[] = [
-  { id: "review", label: "To review", test: open_ },
-  { id: "sure", label: "Sure", test: (t) => open_(t) && t.confident },
-  { id: "unsure", label: "Unsure", test: (t) => open_(t) && !t.confident },
-  {
-    id: "accepted",
-    label: "Accepted",
-    test: (t) => !t.linked && !!state.decisions[t.id] && state.decisions[t.id].kind !== "rejected",
-  },
-  { id: "rejected", label: "Rejected", test: (t) => !t.linked && state.decisions[t.id]?.kind === "rejected" },
-  // Already on OSM, in the extract or since (Update status from OSM).
-  { id: "linked", label: "Linked", test: (t) => t.linked },
-  { id: "all", label: "All", test: () => true },
-];
+/** Tag keys in plain words, for the list. */
+const KEY_LABEL: Record<string, string> = {
+  "name:etymology:wikidata": "Named after",
+  "subject:wikidata": "Subject",
+  "architect:wikidata": "Architect",
+  "artist:wikidata": "Artist",
+  "buried:wikidata": "Buried here",
+  "operator:wikidata": "Operator",
+  "owner:wikidata": "Owner",
+  "model:wikidata": "Model",
+  wikimedia_commons: "Commons category",
+};
 
 const SOURCE_LABEL: Record<string, string> = {
   existing: "OSM",
@@ -1570,22 +2046,16 @@ const SOURCE_LABEL: Record<string, string> = {
   name: "name",
   surname: "surname in the name",
   text_tag: "tag",
+  commons: "Commons",
 };
 
-document.querySelectorAll<HTMLButtonElement>("#modes button").forEach((b) =>
-  b.addEventListener("click", () => {
-    state.mode = b.dataset.mode as "items" | "tags";
-    document.querySelectorAll("#modes button").forEach((x) => x.classList.toggle("on", x === b));
-    const tags = state.mode === "tags";
-    $("class-select").hidden = tags;
-    $("loc-select").hidden = tags;
-    $("tagkey-select").hidden = !tags;
-    $("source-select").hidden = !tags;
-    renderList();
-    renderDetail();
-    refreshMap();
-  }),
-);
+/** A candidate's page: the Wikidata item, or the Commons category. */
+function candidateUrl(value: string) {
+  return value.startsWith("Category:")
+    ? `https://commons.wikimedia.org/wiki/${encodeURIComponent(value.replace(/ /g, "_"))}`
+    : `https://www.wikidata.org/wiki/${value}`;
+}
+
 $("tagkey-select").addEventListener("change", (e) => {
   state.tagKey = (e.target as HTMLSelectElement).value;
   renderList();
@@ -1597,72 +2067,6 @@ $("source-select").addEventListener("change", (e) => {
 
 function tagTargetName(t: TagSuggestion) {
   return featureName(state.session?.features[t.primary]) || t.primary;
-}
-
-function renderTagList() {
-  const s = state.session;
-  const all = s?.tag_suggestions ?? [];
-  $("tabs").innerHTML = TAG_TABS.map(
-    (t) =>
-      `<button class="tab ${t.id === state.tagTab ? "on" : ""}" data-tab="${t.id}">${t.label}<span>${all.filter(t.test).length}</span></button>`,
-  ).join("");
-  $("tabs").querySelectorAll<HTMLButtonElement>("button").forEach((b) =>
-    b.addEventListener("click", () => {
-      state.tagTab = b.dataset.tab!;
-      renderList();
-    }),
-  );
-  const list = $("item-list");
-  if (!s) {
-    list.innerHTML = "";
-    return;
-  }
-  const tab = TAG_TABS.find((t) => t.id === state.tagTab)!;
-  const q = normalize(state.search);
-  state.tagVisible = all.filter((t) => {
-    if (!tab.test(t)) return false;
-    if (state.tagKey && t.key !== state.tagKey) return false;
-    if (state.tagSource && t.source !== state.tagSource) return false;
-    if (q && !normalize([t.text, t.key, tagTargetName(t), t.candidates[0]?.label ?? ""].join(" ")).includes(q)) return false;
-    return true;
-  });
-  // Confident and widely used first: one decision then covers many objects.
-  state.tagVisible.sort(
-    (a, b) =>
-      Number(b.confident) - Number(a.confident) ||
-      b.candidates[0].score - a.candidates[0].score ||
-      b.members.length - a.members.length,
-  );
-  list.innerHTML = state.tagVisible
-    .map((t, i) => {
-      const d = state.decisions[t.id];
-      const dot = t.linked
-        ? "linked"
-        : d
-          ? d.kind === "rejected"
-            ? "rejected"
-            : "accepted"
-          : t.confident
-            ? "suggested"
-            : "ambiguous";
-      const c = t.candidates[0];
-      const n = t.members.length;
-      return `<li data-i="${i}" class="${state.tagSelected === t ? "sel" : ""}">
-        <i class="dot ${dot}"></i>
-        <div class="main">
-          <div class="title">${esc(t.text)} <span class="sub">→ ${esc(c.label)}</span></div>
-          <div class="sub">${esc(t.key)} · from ${esc(t.from_tag)}</div>
-          <div class="sub osm">${esc(tagTargetName(t))}${n > 1 ? ` and ${n - 1} more` : ""}</div>
-        </div>
-        <div class="score">${Math.round(c.score * 100)}</div>
-      </li>`;
-    })
-    .join("");
-  list.querySelectorAll<HTMLLIElement>("li").forEach((li) =>
-    li.addEventListener("click", () => selectTag(state.tagVisible[Number(li.dataset.i)], true)),
-  );
-  $("summary").textContent = `${state.tagVisible.length} of ${all.length} tag suggestions · ${s.area.name}`;
-  refreshMap();
 }
 
 /// The other open names on the same object for the same key: a second
@@ -1683,11 +2087,7 @@ function selectTag(t: TagSuggestion | null, fit: boolean) {
     const i = t.candidates.findIndex((c) => c.qid === d.tags[t.key]);
     if (i >= 0) state.entityIdx = i;
   }
-  document.querySelectorAll("#item-list li").forEach((li) => {
-    const sel = state.tagVisible[Number((li as HTMLElement).dataset.i)] === t;
-    li.classList.toggle("sel", sel);
-    if (sel) li.scrollIntoView({ block: "nearest" });
-  });
+  markSelected();
   renderTagDetail();
   $("detail").scrollTop = 0;
   if (t) showDetailPane();
@@ -1703,12 +2103,6 @@ function selectTag(t: TagSuggestion | null, fit: boolean) {
     }
     if (!b.isEmpty()) map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
   }
-}
-
-function moveTag(delta: number) {
-  if (!state.tagVisible.length) return;
-  const i = state.tagSelected ? state.tagVisible.indexOf(state.tagSelected) : -1;
-  selectTag(state.tagVisible[Math.max(0, Math.min(state.tagVisible.length - 1, i + delta))], true);
 }
 
 function pickEntity(i: number) {
@@ -1744,9 +2138,7 @@ function renderTagDetail() {
   const banner = t.linked
     ? `<div class="banner linked">Already on OSM: ${esc(t.key)}=${esc(t.candidates.map((c) => c.qid).join(";"))}</div>`
     : d
-    ? `<div class="banner ${d.kind}">${d.kind === "rejected" ? "Rejected" : d.kind === "exported" ? "Exported" : "Accepted"}: ${esc(
-        t.key,
-      )}=${esc(d.tags[t.key] ?? "")} · <a href="#" id="undo">undo</a></div>`
+    ? `<div class="banner ${d.kind}">${DECIDED[d.kind]}${d.tags[t.key] ? `: ${esc(t.key)}=${esc(d.tags[t.key])}` : ""} · <a href="#" id="undo">Undo</a></div>`
     : "";
   const members = t.members
     .slice(0, 40)
@@ -1763,8 +2155,7 @@ function renderTagDetail() {
           <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
         </div>
         <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
-        <div class="cand-actions">${link(`https://www.wikidata.org/wiki/${c.qid}`, c.qid)}
-          ${t.linked ? "" : `<button class="btn small primary" data-accept="${i}">Accept</button>`}</div>
+        <div class="cand-actions">${link(candidateUrl(c.qid), t.source === "commons" ? "Open on Commons" : c.qid)}</div>
       </div>`;
     })
     .join("");
@@ -1791,21 +2182,24 @@ function renderTagDetail() {
   el.innerHTML = `
     ${banner}
     <div class="item-head">
-      <h2>${esc(t.key)}</h2>
-      <div class="desc">From ${esc(SOURCE_LABEL[t.source] ?? t.source)}${
-        t.from_tag !== "name" ? ` (<code>${esc(t.from_tag)}</code>)` : ""
-      }: <b>${esc(t.text)}</b></div>
+      <h2>${esc(KEY_LABEL[t.key] ?? t.key)} <code class="keyname">${esc(t.key)}</code></h2>
+      ${
+        t.source === "commons"
+          ? `<div class="desc">A Commons category that no Wikidata item knows. Its photos were taken here, and its name or address matches the object.</div>`
+          : `<div class="desc">From ${esc(SOURCE_LABEL[t.source] ?? t.source)}${
+              t.from_tag !== "name" ? ` (<code>${esc(t.from_tag)}</code>)` : ""
+            }: <b>${esc(t.text)}</b></div>`
+      }
       ${t.source === "surname" ? `<div class="nocoord-note">Only a surname: many people could be meant, and the word may not be a name at all.</div>` : ""}
     </div>
-    <h3>${t.members.length} object${t.members.length > 1 ? "s" : ""}</h3>
+    <h3>On ${t.members.length} OSM object${t.members.length > 1 ? "s" : ""}</h3>
     <ul class="members">${members}${t.members.length > 40 ? `<li>… and ${t.members.length - 40} more</li>` : ""}</ul>
-    <h3>${t.linked ? "On OSM" : "Who or what is meant"}</h3>
+    <h3>${
+      t.linked ? "On OSM" : t.source === "commons" ? (t.candidates.length > 1 ? "Which category?" : "Category") : t.candidates.length > 1 ? "Who or what is meant?" : "Who or what is meant"
+    }</h3>
     <div class="cands">${ents}</div>
     ${also}
-    <div class="item-actions">
-      ${t.linked ? "" : `<button class="btn" id="reject-btn">Reject (X)</button>`}
-      <button class="btn" id="next-btn">Next ↓</button>
-    </div>`;
+    ${actionBar(t.linked || d ? null : { label: "Link", enabled: true, reject: true })}`;
   el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
     a.addEventListener("click", (e) => {
       e.preventDefault();
@@ -1816,12 +2210,6 @@ function renderTagDetail() {
     c.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("button,a")) return;
       pickEntity(Number(c.dataset.i));
-    }),
-  );
-  el.querySelectorAll<HTMLButtonElement>("[data-accept]").forEach((b) =>
-    b.addEventListener("click", () => {
-      state.entityIdx = Number(b.dataset.accept);
-      acceptTag();
     }),
   );
   el.querySelectorAll<HTMLInputElement>("[data-also]").forEach((b) =>
@@ -1837,8 +2225,7 @@ function renderTagDetail() {
       if (b) b.checked = true;
     }),
   );
-  el.querySelector("#reject-btn")?.addEventListener("click", () => decideTag("rejected"));
-  el.querySelector("#next-btn")?.addEventListener("click", () => moveTag(1));
+  bindActionBar(el, acceptTag, () => decideTag("rejected"));
   el.querySelector("#undo")?.addEventListener("click", (e) => {
     e.preventDefault();
     undoTag();
@@ -1857,8 +2244,7 @@ async function decideTag(kind: "accepted" | "rejected") {
     kind === "accepted"
       ? { kind, members: t.members, tags: { [t.key]: c.qid }, at: 0 }
       : { kind, members: [], tags: {}, at: 0 };
-  const before = state.tagVisible.slice();
-  const i = before.indexOf(t);
+  const before = state.rows.slice();
   try {
     await setDecision(t.id, decision);
     // Each ticked sibling is its own decision; the export joins them into one list.
@@ -1875,9 +2261,7 @@ async function decideTag(kind: "accepted" | "rejected") {
   }
   renderList();
   updateExportButton();
-  const next = before.slice(i + 1).find((x) => state.tagVisible.includes(x));
-  if (next) selectTag(next, true);
-  else selectTag(t, false);
+  advance(before, { kind: "tag", t });
 }
 
 async function undoTag() {
@@ -1891,6 +2275,578 @@ async function undoTag() {
 
 // ---------------------------------------------------------------------------
 // Update status from OSM
+
+// ---------------------------------------------------------------------------
+// Commons categories with no Wikidata item. Task 1 creates the item, task 2
+// connects the category to an item that exists; both on Wikidata, through
+// QuickStatements. Back in the app, Wikidata is asked which item has the
+// category as its sitelink, and the item's OSM link becomes a row of task 3.
+
+/** Decisions on categories are keyed by the category. */
+function newKey(n: NewItem) {
+  return `Category:${n.category}`;
+}
+
+/** "None of these": the category's possible items turned down. */
+function existsKey(n: NewItem) {
+  return `exists|${n.category}`;
+}
+
+/** Possible items left to choose from: then the category is task 2's. */
+function hasExisting(n: NewItem) {
+  return (n.existing ?? []).length > 0 && state.decisions[existsKey(n)]?.kind !== "rejected";
+}
+
+/** Categories opened in QuickStatements and not yet found on Wikidata. */
+const handedOff = new Set<string>(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem("handedOff") ?? "[]") as string[];
+    } catch {
+      return [];
+    }
+  })(),
+);
+
+function saveHandedOff() {
+  try {
+    localStorage.setItem("handedOff", JSON.stringify([...handedOff]));
+  } catch {
+    // Kept for this run only.
+  }
+}
+
+/** What the mapper set for the item to create, per category: a label and a
+ * description in English and in the area's language. The title starts in
+ * English, the language Commons names categories in; the mapper moves it
+ * when it is the local name. */
+const newForm: Record<string, { labels: Record<string, string>; descs: Record<string, string>; cls: [string, string] | null }> = {};
+
+function formOf(n: NewItem) {
+  return (newForm[n.category] ??= { labels: { en: n.label }, descs: {}, cls: n.classes[0] ?? null });
+}
+
+/** English, then the area's language. */
+function newLangs() {
+  return [...new Set(["en", state.session?.primary_lang ?? "en"])];
+}
+
+function langName(code: string) {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
+
+const NEW_KIND: Record<NewItem["kind"], string> = { house: "House", street: "Street", other: "" };
+
+function newRowHtml(n: NewItem, i: number) {
+  const sel = state.mode === "new" && state.newSelected === n;
+  const s = state.session!;
+  const f = n.objects[0] ? s.features[n.objects[0]] : undefined;
+  const e = hasExisting(n) ? n.existing[0] : undefined;
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "new", n }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(n.label)}</div>
+      <div class="sub">${esc([NEW_KIND[n.kind], `${n.photos} photo${n.photos === 1 ? "" : "s"} on Commons`].filter(Boolean).join(" · "))}</div>
+      ${
+        e
+          ? `<div class="sub osm">→ ${esc(e.label)} (${esc(e.qid)})${n.existing.length > 1 ? ` · ${n.existing.length} possible items` : ""}</div>`
+          : f
+            ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}</div>`
+            : ""
+      }
+    </div>
+  </li>`;
+}
+
+function newLinkRowHtml(n: NewItem, q: string, i: number) {
+  const sel = state.mode === "newlink" && state.newLinkQ === q;
+  const s = state.session!;
+  const f = n.objects[0] ? s.features[n.objects[0]] : undefined;
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "newlink", n, q }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(newForm[n.category]?.labels.en || n.label)} <span class="badge">new</span></div>
+      <div class="sub">${esc(q)} · from Commons</div>
+      ${f ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}</div>` : ""}
+    </div>
+  </li>`;
+}
+
+function selectNew(n: NewItem | null, fit: boolean) {
+  state.newSelected = n;
+  state.existIdx = 0;
+  markSelected();
+  renderDetail();
+  $("detail").scrollTop = 0;
+  if (n) showDetailPane();
+  refreshNewSelection();
+  if (n && fit) {
+    const b = new LngLatBounds();
+    b.extend(n.coord);
+    for (const m of n.objects) {
+      const f = state.session?.features[m];
+      if (f) {
+        b.extend([f.bbox.min_lon, f.bbox.min_lat]);
+        b.extend([f.bbox.max_lon, f.bbox.max_lat]);
+      }
+    }
+    map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
+  }
+}
+
+function refreshNewSelection() {
+  const n = state.newSelected;
+  if (!n || !state.session) {
+    src("cands")?.setData(empty);
+    src("sel")?.setData(empty);
+    return;
+  }
+  const feats: GeoJSON.Feature[] = [];
+  for (const m of n.objects) {
+    const f = state.session.features[m];
+    if (f) feats.push({ type: "Feature", properties: { chosen: true, linked: false }, geometry: geomToGeoJSON(f) });
+  }
+  src("cands")?.setData({ type: "FeatureCollection", features: feats });
+  src("sel")?.setData({
+    type: "FeatureCollection",
+    features: [{ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: n.object_coord ?? n.coord } }],
+  });
+  src("photos")?.setData({
+    type: "FeatureCollection",
+    features: [
+      ...(n.cameras ?? []).map((c) => ({ type: "Feature" as const, properties: { camera: true }, geometry: { type: "Point" as const, coordinates: c } })),
+      ...(n.object_coord ? [{ type: "Feature" as const, properties: { camera: false }, geometry: { type: "Point" as const, coordinates: n.object_coord } }] : []),
+    ],
+  });
+}
+
+/** QuickStatements may save the batch however it is left (it saved the
+ * first item after a cancel), so opening it counts as doing it. */
+const QS_NOTE = "QuickStatements may save as soon as it opens, even if you cancel there.";
+
+/** QuickStatements v1 in a link: "|" between fields, "||" between commands. */
+function qsUrl(lines: string[]) {
+  return `https://quickstatements.toolforge.org/#/v1=${encodeURIComponent(lines.join("||"))}`;
+}
+
+/** QuickStatements has no escape for quotes in strings. */
+const qsStr = (t: string) => `"${t.replace(/"/g, "'")}"`;
+
+/** The new item: the form, and from Commons the sitelink, category,
+ * coordinates, area and address. */
+function createUrl(n: NewItem) {
+  const s = state.session!;
+  const f = formOf(n);
+  const area = s.area.tags["wikidata"];
+  const lines = ["CREATE"];
+  for (const l of newLangs()) {
+    if (f.labels[l]?.trim()) lines.push(`LAST|L${l}|${qsStr(f.labels[l].trim())}`);
+    if (f.descs[l]?.trim()) lines.push(`LAST|D${l}|${qsStr(f.descs[l].trim())}`);
+  }
+  if (f.cls) lines.push(`LAST|P31|${f.cls[0]}`);
+  // Where the object is, from Commons' object locations, sourced to Commons.
+  // Where a photo was taken from is not where the thing is: left out.
+  if (n.object_coord) {
+    const [lon, lat] = n.object_coord;
+    lines.push(`LAST|P625|@${lat.toFixed(6)}/${lon.toFixed(6)}|S143|Q565`);
+  }
+  if (area?.startsWith("Q")) lines.push(`LAST|P131|${area}`);
+  if (n.address) lines.push(`LAST|P6375|${s.primary_lang}:${qsStr(n.address)}`);
+  lines.push(`LAST|P373|${qsStr(n.category)}`);
+  lines.push(`LAST|Scommonswiki|${qsStr(newKey(n))}`);
+  return qsUrl(lines);
+}
+
+/** The category onto an item that exists: its sitelink, and P373 (an equal
+ * statement is not added twice). */
+function connectUrl(n: NewItem, q: string) {
+  return qsUrl([`${q}|Scommonswiki|${qsStr(newKey(n))}`, `${q}|P373|${qsStr(n.category)}`]);
+}
+
+/** What the item gets as coordinates: object locations only. */
+function coordLine(n: NewItem) {
+  const cams = (n.cameras ?? []).length;
+  const taken = cams ? ` <span class="photo-key camera"></span> ${cams} photo${cams === 1 ? "" : "s"} taken from nearby, not used.` : "";
+  if (n.object_coord) {
+    const [lon, lat] = n.object_coord;
+    return `<li><span class="photo-key object"></span> Coordinates: ${lat.toFixed(5)}, ${lon.toFixed(5)}, the object location of ${n.object_points} photo${
+      n.object_points === 1 ? "" : "s"
+    }.${taken}</li>`;
+  }
+  return `<li>No coordinates: <span class="photo-key camera"></span> its ${cams} located photo${cams === 1 ? " says" : "s say"} only where ${
+    cams === 1 ? "it was" : "they were"
+  } taken from, not where it is. Add them on Wikidata.</li>`;
+}
+
+/** A label and a class make an item worth creating. */
+function ready(f: { labels: Record<string, string>; cls: [string, string] | null }) {
+  return Object.values(f.labels).some((l) => l.trim()) && !!f.cls;
+}
+
+/** Task 1 creates, task 2 connects. */
+async function createOnWikidata() {
+  const n = state.newSelected;
+  if (!n || state.decisions[newKey(n)]) return;
+  const connect = hasExisting(n);
+  if (!connect && !ready(formOf(n))) return;
+  // Done already (an earlier run of the batch): a second run would fail, as
+  // a Commons category links one item only.
+  if (handedOff.has(n.category)) {
+    await checkCreated(true);
+    if (state.decisions[newKey(n)]) return;
+  }
+  openUrl(connect ? connectUrl(n, n.existing[state.existIdx].qid) : createUrl(n));
+  handedOff.add(n.category);
+  saveHandedOff();
+  renderList();
+  renderDetail();
+}
+
+/** Task 1: not an item. Task 2: none of the possible items; the category
+ * goes to task 1. */
+async function rejectNew() {
+  const n = state.newSelected;
+  if (!n || state.decisions[newKey(n)]) return;
+  const before = state.rows.slice();
+  const key = hasExisting(n) ? existsKey(n) : newKey(n);
+  handedOff.delete(n.category);
+  saveHandedOff();
+  try {
+    await setDecision(key, { kind: "rejected", members: [], tags: {}, at: 0 });
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  advance(before, { kind: "new", n });
+}
+
+async function undoNew() {
+  const n = state.newSelected;
+  if (!n) return;
+  // An item made stays on Wikidata; turning down and opening can be undone.
+  if (state.decisions[newKey(n)]?.kind === "rejected") await setDecision(newKey(n), null);
+  else if (handedOff.delete(n.category)) saveHandedOff();
+  else if (state.decisions[existsKey(n)]) await setDecision(existsKey(n), null);
+  else return;
+  renderList();
+  selectNew(n, false);
+}
+
+function pickExisting(i: number) {
+  const n = state.newSelected;
+  if (!n || !hasExisting(n) || i < 0 || i >= n.existing.length) return;
+  state.existIdx = i;
+  renderNewDetail();
+}
+
+/** Asks Wikidata which of the opened categories have an item now. Their OSM
+ * links become rows of "Link OSM to Wikidata". */
+async function checkCreated(quiet: boolean) {
+  const s = state.session;
+  if (!s || !handedOff.size) return;
+  const open = (s.new_items ?? []).filter((n) => handedOff.has(n.category) && !state.decisions[newKey(n)]);
+  if (!open.length) return;
+  let found: Record<string, string>;
+  try {
+    found = await invoke<Record<string, string>>("category_items", { categories: open.map((n) => n.category) });
+  } catch (e) {
+    if (!quiet) toast(String(e), true);
+    return;
+  }
+  let n_found = 0;
+  for (const n of open) {
+    const q = found[n.category];
+    if (!q) continue;
+    n_found++;
+    await setDecision(newKey(n), { kind: "created", members: [], tags: { wikidata: q }, at: 0 });
+    handedOff.delete(n.category);
+  }
+  saveHandedOff();
+  if (n_found) toast(`Found on Wikidata: ${n_found}. Link ${n_found === 1 ? "it" : "them"} to OSM under Link OSM to Wikidata.`);
+  else if (!quiet) toast("Not on Wikidata yet. Run the batch in QuickStatements, then check again.");
+  renderList();
+  renderDetail();
+}
+
+// Back from the browser: look for the items made there.
+window.addEventListener("focus", () => checkCreated(true));
+
+/** To the OSM link of an item made from this category. */
+function goToLink(n: NewItem, q: string) {
+  state.section = "link";
+  const r: Row = { kind: "newlink", n, q };
+  state.filter.link = rowState(r).state;
+  renderList();
+  selectRow(r, true);
+}
+
+let classSearch = 0;
+
+async function searchClasses(text: string, box: HTMLElement) {
+  const ticket = ++classSearch;
+  if (text.trim().length < 2) {
+    box.innerHTML = "";
+    return;
+  }
+  let hits: [string, string, string][] = [];
+  try {
+    hits = await invoke<[string, string, string][]>("search_items", { text, lang: state.session?.primary_lang ?? "en" });
+  } catch (e) {
+    box.innerHTML = `<div class="muted">${esc(String(e))}</div>`;
+    return;
+  }
+  if (ticket !== classSearch) return;
+  box.innerHTML = hits
+    .map(([q, l, d]) => `<button class="btn small" data-cls="${esc(q)}" data-label="${esc(l)}" title="${esc(d)}">${esc(l || q)} <span class="muted">${esc(q)}</span></button>`)
+    .join(" ");
+  box.querySelectorAll<HTMLButtonElement>("[data-cls]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const n = state.newSelected;
+      if (!n) return;
+      formOf(n).cls = [b.dataset.cls!, b.dataset.label!];
+      if (!n.classes.some(([q]) => q === b.dataset.cls)) n.classes.push([b.dataset.cls!, b.dataset.label!]);
+      renderNewDetail();
+    }),
+  );
+}
+
+/** The buttons of an opened category: checking Wikidata comes first. */
+function waitingBar(again: boolean) {
+  const keys = !mobile;
+  return `<div class="action-bar">
+    <button class="btn primary" id="check-btn">Check Wikidata now${keys ? " <kbd>C</kbd>" : ""}</button>
+    <button class="btn" id="link-btn" ${again ? "" : "disabled"}>Open on Wikidata again</button>
+    <button class="btn" id="reject-btn">${hasExisting(state.newSelected!) ? "None of these" : "Not this one"}${keys ? " <kbd>N</kbd>" : ""}</button>
+    <button class="btn" id="next-btn">Skip${keys ? " <kbd>S</kbd>" : ""}</button>
+  </div>`;
+}
+
+function bindLinks(el: HTMLElement) {
+  el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      openUrl(a.dataset.url!);
+    }),
+  );
+}
+
+/** Tasks 1 and 2: a category with no item. */
+function renderNewDetail() {
+  const el = $("detail");
+  const n = state.newSelected;
+  const s = state.session;
+  if (!n || !s) {
+    if (s) el.innerHTML = `<div class="empty"><p>Select a category from the list.</p></div>`;
+    return;
+  }
+  const d = state.decisions[newKey(n)];
+  const q = d?.kind === "created" ? d.tags["wikidata"] : null;
+  const connect = hasExisting(n);
+  const waiting = !d && handedOff.has(n.category);
+  const head = `<div class="item-head">
+      <h2>${esc(n.label)}</h2>
+      <div class="desc">A Commons category with no Wikidata item. ${n.photos} of its photos were taken here. ${link(candidateUrl(newKey(n)), "Open on Commons")}</div>
+    </div>`;
+  // Done: the item, and where its OSM link went.
+  if (d) {
+    el.innerHTML = `${
+      q
+        ? `<div class="banner accepted">${connect ? "Connected to" : "Created:"} ${link(`https://www.wikidata.org/wiki/${q}`, q)}</div>`
+        : `<div class="banner rejected">Not an item · <a href="#" id="undo">Undo</a></div>`
+    }
+    ${head}
+    ${q ? `<p>Its link to OSM is a task of <b>Link OSM to Wikidata</b>.</p><button class="btn primary" id="go-link">Go to the OSM link</button>` : ""}
+    ${actionBar(null)}`;
+    bindLinks(el);
+    el.querySelector("#go-link")?.addEventListener("click", () => goToLink(n, q!));
+    el.querySelector("#undo")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      undoNew();
+    });
+    bindActionBar(el, () => {}, () => {});
+    return;
+  }
+  const banner = waiting
+    ? `<div class="banner ambiguous">Opened in QuickStatements. Once it has run, check Wikidata. <a href="#" id="undo">I did not run it</a></div>`
+    : "";
+  if (connect) {
+    const ents = n.existing
+      .map(
+        (c, i) => `<div class="cand entity ${i === state.existIdx ? "chosen" : ""}" data-i="${i}">
+        <div class="cand-head">
+          <span class="num">${i + 1}</span>
+          <div class="cand-title"><b>${esc(c.label)}</b><div class="sub">${esc(c.description ?? "")}</div></div>
+          <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
+        </div>
+        <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
+        <div class="cand-actions">${link(`https://www.wikidata.org/wiki/${c.qid}`, c.qid)}</div>
+      </div>`,
+      )
+      .join("");
+    el.innerHTML = `${banner}${head}
+      <h3>${n.existing.length > 1 ? "Which item is it?" : "Is it this item?"}</h3>
+      <div class="cands">${ents}</div>
+      <div class="muted qs-note">Connecting adds the category to the item on Wikidata (Commons sitelink and Commons category). ${QS_NOTE}</div>
+      ${waiting ? waitingBar(true) : `<div class="action-bar">
+        <button class="btn primary" id="link-btn">Connect on Wikidata${mobile ? "" : " <kbd>L</kbd>"}</button>
+        <button class="btn" id="reject-btn">None of these${mobile ? "" : " <kbd>N</kbd>"}</button>
+        <button class="btn" id="next-btn">Skip${mobile ? "" : " <kbd>S</kbd>"}</button>
+      </div>`}`;
+    el.querySelectorAll<HTMLDivElement>(".cand").forEach((c) =>
+      c.addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).closest("button,a")) return;
+        pickExisting(Number(c.dataset.i));
+      }),
+    );
+  } else {
+    const f = formOf(n);
+    const [lon, lat] = n.coord;
+    const area = s.area.tags["wikidata"];
+    const classes = n.classes
+      .map(
+        ([cq, cl]) =>
+          `<label class="cls"><input type="radio" name="cls" value="${esc(cq)}" ${f.cls?.[0] === cq ? "checked" : ""}/> ${esc(cl)} <span class="muted">${esc(cq)}</span></label>`,
+      )
+      .join("");
+    const objects = n.objects
+      .slice(0, 20)
+      .map((m) => `<li>${link(osmUrl(m), m)} ${esc(featureName(s.features[m]) || typeSummary(s.features[m]))}</li>`)
+      .join("");
+    el.innerHTML = `${banner}${head}
+      <h3>The new item</h3>
+      <div class="new-form">
+        ${newLangs()
+          .map(
+            (l) => `<div class="new-lang">
+          <div>${esc(langName(l))}</div>
+          <label>Label <input type="text" data-label="${esc(l)}" value="${esc(f.labels[l] ?? "")}" placeholder="The name in ${esc(langName(l))}" /></label>
+          <label>Description <input type="text" data-desc="${esc(l)}" value="${esc(f.descs[l] ?? "")}" placeholder="optional" /></label>
+        </div>`,
+          )
+          .join("")}
+        <div class="new-cls"><div>Instance of</div>${classes || `<div class="muted">Search for a class:</div>`}
+          <input type="text" id="cls-search" placeholder="Search Wikidata: building, statue, school…" />
+          <div id="cls-hits"></div>
+        </div>
+      </div>
+      <h3>Also filled in, from Commons</h3>
+      <ul class="members">
+        <li>Commons category and sitelink: ${esc(newKey(n))}</li>
+        ${coordLine(n)}
+        ${area?.startsWith("Q") ? `<li>Located in: ${esc(s.area.name)} (${esc(area)})</li>` : ""}
+        ${n.address ? `<li>Street address: ${esc(n.address)}</li>` : ""}
+      </ul>
+      <h3>On OSM</h3>
+      ${
+        n.objects.length
+          ? `<ul class="members">${objects}</ul><div class="muted">Linked under Link OSM to Wikidata once the item exists.</div>`
+          : `<div class="muted">No OSM object matches it. Map it after creating the item: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}.</div>`
+      }
+      <div class="muted qs-note" id="qs-note"></div>
+      ${waiting ? waitingBar(ready(f)) : actionBar({ label: "Create on Wikidata", enabled: ready(f), reject: true })}`;
+    const refresh = () => {
+      const b = el.querySelector<HTMLButtonElement>("#link-btn");
+      if (b) b.disabled = !ready(f);
+      $("qs-note").textContent = !Object.values(f.labels).some((l) => l.trim())
+        ? "Needs a label."
+        : !f.cls
+          ? "Needs a class (instance of)."
+          : `${QS_NOTE} Fill in everything first.`;
+    };
+    refresh();
+    el.querySelectorAll<HTMLInputElement>("[data-label],[data-desc]").forEach((inp) =>
+      inp.addEventListener("input", () => {
+        if (inp.dataset.label) f.labels[inp.dataset.label] = inp.value;
+        else f.descs[inp.dataset.desc!] = inp.value;
+        refresh();
+      }),
+    );
+    el.querySelectorAll<HTMLInputElement>("input[name=cls]").forEach((r) =>
+      r.addEventListener("change", () => {
+        f.cls = n.classes.find(([cq]) => cq === r.value) ?? null;
+        refresh();
+      }),
+    );
+    const hits = el.querySelector<HTMLElement>("#cls-hits");
+    el.querySelector<HTMLInputElement>("#cls-search")?.addEventListener("input", (e) => {
+      if (hits) searchClasses((e.target as HTMLInputElement).value, hits);
+    });
+  }
+  bindLinks(el);
+  bindActionBar(el, createOnWikidata, rejectNew);
+  el.querySelector("#undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    undoNew();
+  });
+  el.querySelector("#check-btn")?.addEventListener("click", () => checkCreated(false));
+}
+
+/** Task 3, for an item made or connected from a category: its OSM object
+ * gets wikidata and wikimedia_commons. */
+async function decideNewLink(kind: "accepted" | "rejected" | null) {
+  const n = state.newSelected;
+  const q = state.newLinkQ;
+  if (!n || !q) return;
+  const d = state.decisions[q];
+  if (kind && (d || (kind === "accepted" && !n.objects.length))) return;
+  if (!kind && !d) return;
+  const before = state.rows.slice();
+  try {
+    await setDecision(
+      q,
+      kind === "accepted"
+        ? { kind, members: n.objects, tags: { wikidata: q, wikimedia_commons: newKey(n) }, at: 0 }
+        : kind === "rejected"
+          ? { kind, members: [], tags: {}, at: 0 }
+          : null,
+    );
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  updateExportButton();
+  if (kind) advance(before, { kind: "newlink", n, q });
+  else selectRow({ kind: "newlink", n, q }, false);
+}
+
+function renderNewLinkDetail() {
+  const el = $("detail");
+  const n = state.newSelected;
+  const q = state.newLinkQ;
+  const s = state.session;
+  if (!n || !q || !s) return;
+  const d = state.decisions[q];
+  const [lon, lat] = n.coord;
+  const objects = n.objects
+    .slice(0, 20)
+    .map((m) => `<li>${link(osmUrl(m), m)} ${esc(featureName(s.features[m]) || typeSummary(s.features[m]))}</li>`)
+    .join("");
+  el.innerHTML = `
+    ${d ? `<div class="banner ${d.kind}">${DECIDED[d.kind] ?? ""}${d.kind === "exported" ? "" : ` · <a href="#" id="undo">Undo</a>`}</div>` : ""}
+    <div class="item-head">
+      <h2>${esc(newForm[n.category]?.labels.en || n.label)}</h2>
+      <div class="desc">${link(`https://www.wikidata.org/wiki/${q}`, q)}, made from the Commons category ${link(candidateUrl(newKey(n)), n.category)}.</div>
+    </div>
+    <h3>${n.objects.length ? "OSM object" : "Not on OSM"}</h3>
+    ${
+      n.objects.length
+        ? `<ul class="members">${objects}</ul><div class="muted">Gets <code>wikidata=${esc(q)}</code> and <code>wikimedia_commons=${esc(newKey(n))}</code>.</div>`
+        : `<div class="muted">No OSM object matches it. Map it with <code>wikidata=${esc(q)}</code>: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}.</div>`
+    }
+    ${d ? actionBar(null) : actionBar(n.objects.length ? { label: "Link", enabled: true, reject: true } : null)}`;
+  bindLinks(el);
+  bindActionBar(el, () => decideNewLink("accepted"), () => decideNewLink("rejected"));
+  el.querySelector("#undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    decideNewLink(null);
+  });
+}
 
 /** Brings the status file to now; also run when an extract is opened, so
  * edits made since it was cut (from any computer) count. */

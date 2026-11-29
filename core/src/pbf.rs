@@ -194,8 +194,11 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
                 let place = find_tag(rel.tags(), "place");
                 let ty = find_tag(rel.tags(), "type");
                 let is_area = matches!(ty, Some("boundary") | Some("multipolygon"));
-                if is_area && (boundary == Some("administrative") || place.is_some()) {
-                    if let Some(name) = find_tag(rel.tags(), "name") {
+                let route = is_tourism_route(ty, find_tag(rel.tags(), "route"));
+                if (is_area && (boundary == Some("administrative") || place.is_some())) || route.is_some() {
+                    // Many routes carry only a ref ("T-702").
+                    let name = find_tag(rel.tags(), "name").or_else(|| route.and(find_tag(rel.tags(), "ref")));
+                    if let Some(name) = name {
                         acc.boundaries.push(BoundaryInfo {
                             id: rel.id(),
                             name: name.to_string(),
@@ -204,6 +207,7 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
                             place: place.map(String::from),
                             wikidata: wd.map(String::from),
                             name_en: find_tag(rel.tags(), "name:en").map(String::from),
+                            route: route.map(String::from),
                         });
                     }
                 }
@@ -231,31 +235,77 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Area boundary geometry.
+/// The kind of route a tourism organisation keeps (route=hiking, bicycle …),
+/// or "superroute" for one made of stages; None for transport lines and roads.
+fn is_tourism_route<'a>(ty: Option<&str>, route: Option<&'a str>) -> Option<&'a str> {
+    const KINDS: &[&str] = &[
+        "hiking", "foot", "walking", "running", "fitness_trail", "bicycle", "mtb", "horse", "piste", "ski",
+        "canoe", "inline_skates", "wheelchair",
+    ];
+    match ty {
+        Some("route") => route.filter(|r| KINDS.contains(r)),
+        Some("superroute") => route.filter(|r| KINDS.contains(r)).or(Some("superroute")),
+        _ => None,
+    }
+}
 
-pub fn load_area(path: &Path, relation_id: i64, progress: ProgressFn) -> Result<Area> {
-    type Rel = Option<(Tags, Vec<(i64, String)>)>;
-    let rel: Rel = par_scan(
+// ---------------------------------------------------------------------------
+// Area boundary geometry, or a route's lines.
+
+struct AreaRel {
+    tags: Tags,
+    ways: Vec<(i64, String)>,
+    rels: Vec<i64>,
+}
+
+/// A boundary relation, or a route relation and the strip `radius_m` either
+/// side of it. A superroute's stages are followed down three levels.
+pub fn load_area(path: &Path, relation_id: i64, radius_m: f64, progress: ProgressFn) -> Result<Area> {
+    let rels: HashMap<i64, AreaRel> = par_scan(
         path,
         progress,
-        "Reading the boundary relation",
-        || None,
-        |acc: &mut Rel, e| {
+        "Reading the boundary or route relation",
+        HashMap::new,
+        |acc: &mut HashMap<i64, AreaRel>, e| {
             if let Element::Relation(r) = &e {
-                if r.id() == relation_id {
-                    let members = r
-                        .members()
-                        .filter(|m| m.member_type == RelMemberType::Way)
-                        .map(|m| (m.member_id, m.role().unwrap_or("").to_string()))
-                        .collect();
-                    *acc = Some((tags_of(&e), members));
+                let ty = find_tag(r.tags(), "type");
+                if r.id() == relation_id || matches!(ty, Some("route" | "superroute")) {
+                    let mut ways = Vec::new();
+                    let mut rels = Vec::new();
+                    for m in r.members() {
+                        match m.member_type {
+                            RelMemberType::Way => ways.push((m.member_id, m.role().unwrap_or("").to_string())),
+                            RelMemberType::Relation => rels.push(m.member_id),
+                            RelMemberType::Node => {}
+                        }
+                    }
+                    acc.insert(r.id(), AreaRel { tags: tags_of(&e), ways, rels });
                 }
             }
         },
-        |a, b| a.or(b),
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
     )?;
-    let Some((tags, members)) = rel else { bail!("relation {relation_id} is not in the file") };
+    let Some(top) = rels.get(&relation_id) else { bail!("relation {relation_id} is not in the file") };
+    let tags = top.tags.clone();
+    let is_route = matches!(tags.get("type").map(|s| s.as_str()), Some("route" | "superroute"));
+    let mut members = top.ways.clone();
+    if is_route {
+        let mut level = top.rels.clone();
+        let mut seen: HashSet<i64> = HashSet::from([relation_id]);
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for id in level {
+                let Some(r) = rels.get(&id).filter(|_| seen.insert(id)) else { continue };
+                members.extend(r.ways.iter().cloned());
+                next.extend(r.rels.iter().copied());
+            }
+            level = next;
+        }
+    }
+    drop(rels);
     let way_ids: HashSet<i64> = members.iter().map(|m| m.0).collect();
 
     let ways: HashMap<i64, Vec<i64>> = par_scan(
@@ -278,6 +328,21 @@ pub fn load_area(path: &Path, relation_id: i64, progress: ProgressFn) -> Result<
     let node_ids: HashSet<i64> = ways.values().flatten().copied().collect();
     let nodes = read_node_coords(path, progress, "Reading boundary nodes", |id, _| node_ids.contains(&id))?;
 
+    let name = tags.get("name").or_else(|| tags.get("ref")).cloned().unwrap_or_default();
+    if is_route {
+        // Every member way, whatever its role (forward, backward, alternative).
+        let parts: Vec<Vec<(i64, Coord)>> = members
+            .iter()
+            .filter_map(|(w, _)| ways.get(w))
+            .map(|refs| refs.iter().filter_map(|n| nodes.get(n).map(|c| (*n, *c))).collect())
+            .collect();
+        let (rings, open) = geom::assemble_rings(parts);
+        let lines: Vec<Vec<Coord>> = rings.into_iter().chain(open).collect();
+        if lines.is_empty() {
+            bail!("route {relation_id} has no ways in this extract");
+        }
+        return Ok(Area::along(relation_id, name, tags, lines, radius_m));
+    }
     let mut outer_parts = Vec::new();
     let mut inner_parts = Vec::new();
     for (wid, role) in &members {
@@ -298,15 +363,7 @@ pub fn load_area(path: &Path, relation_id: i64, progress: ProgressFn) -> Result<
             open.len()
         );
     }
-    let bbox = geom::bbox_of(outers.iter().flatten());
-    Ok(Area {
-        relation_id,
-        name: tags.get("name").cloned().unwrap_or_default(),
-        tags,
-        outers,
-        inners,
-        bbox,
-    })
+    Ok(Area::boundary(relation_id, name, tags, outers, inners))
 }
 
 fn read_node_coords(
@@ -405,7 +462,8 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
                 Element::DenseNode(n) => (n.id(), [n.lon(), n.lat()], n.tags().next().is_some()),
                 _ => return,
             };
-            if !bbox.contains(c) {
+            // On a route, only the strip and the same 500 m beyond it.
+            if !bbox.contains(c) || (area.is_route() && !area.within(c, 500.0)) {
                 return;
             }
             acc.coords.insert(id, c);
@@ -524,7 +582,7 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
         parents = waiting;
     }
 
-    report(progress, "Clipping to the boundary", None);
+    report(progress, "Clipping to the area", None);
     features.retain(|f| touches_area(f, area));
     Ok(features)
 }
@@ -548,7 +606,7 @@ fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)
 }
 
 fn touches_area(f: &Feature, area: &Area) -> bool {
-    let inside = |c: Coord| geom::polygon_contains(&area.outers, &area.inners, c);
+    let inside = |c: Coord| area.contains(c);
     if inside(f.center) {
         return true;
     }

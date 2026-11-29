@@ -139,6 +139,9 @@ pub struct BoundaryInfo {
     pub place: Option<String>,
     pub wikidata: Option<String>,
     pub name_en: Option<String>,
+    /// The route's kind (hiking, bicycle …) when this is a route, not an area.
+    #[serde(default)]
+    pub route: Option<String>,
 }
 
 /// Geometry of a feature, simplified enough for display and distance checks.
@@ -191,7 +194,8 @@ pub fn street_relations(features: &[Feature]) -> std::collections::HashMap<OsmRe
     out
 }
 
-/// The settlement (or other area) being worked on.
+/// The settlement (or other area) being worked on, or the strip along a
+/// route: then `outers` is empty and `route` holds the route's lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Area {
     pub relation_id: i64,
@@ -200,6 +204,89 @@ pub struct Area {
     pub outers: Vec<Vec<Coord>>,
     pub inners: Vec<Vec<Coord>>,
     pub bbox: BBox,
+    #[serde(default)]
+    pub route: Vec<Vec<Coord>>,
+    /// How far from the route counts as on it.
+    #[serde(default)]
+    pub radius_m: f64,
+    #[serde(skip)]
+    corridor: std::sync::OnceLock<crate::geom::Corridor>,
+}
+
+/// The most anything asks beyond a route's strip (GeoNames points).
+pub const ROUTE_SLACK_M: f64 = 1500.0;
+
+impl Area {
+    pub fn boundary(relation_id: i64, name: String, tags: Tags, outers: Vec<Vec<Coord>>, inners: Vec<Vec<Coord>>) -> Area {
+        let bbox = crate::geom::bbox_of(outers.iter().flatten());
+        Area { relation_id, name, tags, outers, inners, bbox, route: Vec::new(), radius_m: 0.0, corridor: Default::default() }
+    }
+
+    /// `bbox` covers the strip, not only the lines.
+    pub fn along(relation_id: i64, name: String, tags: Tags, route: Vec<Vec<Coord>>, radius_m: f64) -> Area {
+        let bbox = crate::geom::bbox_of(route.iter().flatten()).buffered(radius_m);
+        Area { relation_id, name, tags, outers: Vec::new(), inners: Vec::new(), bbox, route, radius_m, corridor: Default::default() }
+    }
+
+    pub fn is_route(&self) -> bool {
+        !self.route.is_empty()
+    }
+
+    fn corridor(&self) -> &crate::geom::Corridor {
+        self.corridor.get_or_init(|| crate::geom::Corridor::new(&self.route, self.radius_m + ROUTE_SLACK_M))
+    }
+
+    pub fn contains(&self, c: Coord) -> bool {
+        self.within(c, 0.0)
+    }
+
+    /// Inside, or at most `slack_m` outside (up to ROUTE_SLACK_M on a route).
+    pub fn within(&self, c: Coord, slack_m: f64) -> bool {
+        if self.is_route() {
+            return self.corridor().distance_m(c).is_some_and(|d| d <= self.radius_m + slack_m);
+        }
+        if crate::geom::polygon_contains(&self.outers, &self.inners, c) {
+            return true;
+        }
+        slack_m > 0.0 && self.outers.iter().any(|r| crate::geom::polyline_dist_m(r, c) <= slack_m)
+    }
+
+    /// Whether the box may hold something of the area (always for a boundary).
+    pub fn touches(&self, b: &BBox) -> bool {
+        !self.is_route() || self.corridor().touches(b)
+    }
+
+    /// Boxes covering the area for services that search by box: one for a
+    /// boundary; for a route, the cells of `dlat` x `dlon` degrees it
+    /// passes, each row's run of cells merged.
+    pub fn boxes(&self, dlat: f64, dlon: f64) -> Vec<BBox> {
+        let b = self.bbox;
+        if !self.is_route() {
+            return vec![b];
+        }
+        let mut out = Vec::new();
+        let mut lat = b.min_lat;
+        while lat < b.max_lat {
+            let top = (lat + dlat).min(b.max_lat);
+            let mut run: Option<BBox> = None;
+            let mut lon = b.min_lon;
+            while lon < b.max_lon {
+                let cell = BBox { min_lat: lat, min_lon: lon, max_lat: top, max_lon: (lon + dlon).min(b.max_lon) };
+                if self.touches(&cell) {
+                    match &mut run {
+                        Some(r) => r.max_lon = cell.max_lon,
+                        None => run = Some(cell),
+                    }
+                } else if let Some(r) = run.take() {
+                    out.push(r);
+                }
+                lon += dlon;
+            }
+            out.extend(run);
+            lat += dlat;
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -214,7 +214,7 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
 }
 
 #[tauri::command]
-async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>, by_name: bool) -> Result<Session, String> {
+async fn analyze(app: AppHandle, relation_id: i64, radius_m: Option<f64>, lang: Option<String>, by_name: bool) -> Result<Session, String> {
     let (status, pbf, index, cache_dir) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
@@ -223,7 +223,12 @@ async fn analyze(app: AppHandle, relation_id: i64, lang: Option<String>, by_name
         (status_file(&s.data_dir, &pbf), pbf, s.index.clone().ok_or_else(none)?, s.cache_dir.clone())
     };
     let progress = emitter(&app);
-    let opts = matcher_core::AnalyzeOptions { relation_id, primary_lang: lang.filter(|l| !l.is_empty()), by_name };
+    let opts = matcher_core::AnalyzeOptions {
+        relation_id,
+        radius_m: radius_m.unwrap_or(1000.0),
+        primary_lang: lang.filter(|l| !l.is_empty()),
+        by_name,
+    };
     let session = tauri::async_runtime::spawn_blocking(move || {
         matcher_core::analyze(&pbf, &index, &status, &cache_dir, &opts, &progress)
     })
@@ -491,6 +496,33 @@ async fn image_categories(app: AppHandle, file: String) -> Result<Vec<String>, S
     .map_err(err)
 }
 
+/// The Wikidata items Commons now knows for these categories: after the
+/// mapper created them on Wikidata.
+#[tauri::command]
+async fn category_items(app: AppHandle, categories: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::commons::category_items(&sparql, &categories)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Wikidata items for a search text: the class for "instance of".
+#[tauri::command]
+async fn search_items(app: AppHandle, text: String, lang: String) -> Result<Vec<(String, String, String)>, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::commons::search_items(&sparql, &text, &lang)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
 #[tauri::command]
 async fn josm_open_file(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || matcher_core::export::josm_remote("open_file", &[("filename", path)]))
@@ -544,6 +576,8 @@ pub fn run() {
             osm_logout,
             update_status,
             image_categories,
+            category_items,
+            search_items,
             josm_open_file,
             josm_load
         ])

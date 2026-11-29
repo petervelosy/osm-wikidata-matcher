@@ -24,6 +24,8 @@ pub enum Source {
     Surname,
     /// architect=*, artist_name=*, subject=*, buried=*, operator=*, owner=*.
     TextTag,
+    /// A Commons category placed by its photos (commons.rs).
+    Commons,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,7 +307,21 @@ struct Info {
     artist: bool,
     born: Option<String>,
     died: Option<String>,
+    /// Places of burial (P119).
+    buried: Vec<String>,
 }
+
+/// Where a candidate for a grave is buried, against the grave's position.
+#[derive(Clone, Copy, PartialEq)]
+enum Burial {
+    Unknown,
+    Here,
+    Elsewhere,
+}
+
+/// A place of burial this close to the grave is its cemetery: Kerepesi is
+/// about 1.1 km across, and its item's point is near the middle.
+const BURIAL_NEAR_M: f64 = 1500.0;
 
 struct Want {
     key: &'static str,
@@ -450,7 +466,7 @@ pub fn find(
     for chunk in ids.chunks(400) {
         let v = values(chunk);
         let rows = sparql.query_any(&format!(
-            "SELECT ?h ?p ?x WHERE {{ VALUES ?h {{ {v} }} VALUES ?p {{ wdt:P31 wdt:P27 wdt:P569 wdt:P570 wdt:P106 wdt:P411 }} ?h ?p ?x }}"
+            "SELECT ?h ?p ?x WHERE {{ VALUES ?h {{ {v} }} VALUES ?p {{ wdt:P31 wdt:P27 wdt:P569 wdt:P570 wdt:P106 wdt:P411 wdt:P119 }} ?h ?p ?x }}"
         ))?;
         for r in rows {
             let (Some(h), Some(p), Some(x)) = (r.get("h").and_then(qid), r.get("p"), r.get("x")) else { continue };
@@ -462,6 +478,7 @@ pub fn find(
                 "P569" => inf.born = Some(x.value.chars().take(4).collect()),
                 "P570" => inf.died = Some(x.value.chars().take(4).collect()),
                 "P106" => occupations.entry(h).or_default().extend(qid(x)),
+                "P119" => inf.buried.extend(qid(x)),
                 _ => {}
             }
         }
@@ -512,6 +529,32 @@ pub fn find(
         inf.artist = os.iter().any(|o| is_artist.contains(o));
     }
 
+    // Where the candidates for graves lie: a namesake buried in the same
+    // cemetery is the one ("Rubik Ernő" is the father, the son is alive).
+    let places: Vec<String> = info.values().flat_map(|i| i.buried.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut place_at: HashMap<String, Vec<Coord>> = HashMap::new();
+    for chunk in places.chunks(400) {
+        report(progress, "Finding where people are buried", None);
+        let v = values(chunk);
+        for r in sparql.query_any(&format!("SELECT ?b ?c WHERE {{ VALUES ?b {{ {v} }} ?b wdt:P625 ?c }}"))? {
+            let (Some(b), Some(c)) = (r.get("b").and_then(qid), r.get("c").and_then(|c| crate::wikidata::parse_point(&c.value))) else { continue };
+            place_at.entry(b).or_default().push(c);
+        }
+    }
+    let centers: HashMap<OsmRef, Coord> = features.iter().map(|f| (f.osm, f.center)).collect();
+    let burial = |w: &Want, i: &Info| {
+        let Some(at) = centers.get(&w.primary) else { return Burial::Unknown };
+        let pts: Vec<&Coord> = i.buried.iter().filter_map(|b| place_at.get(b)).flatten().collect();
+        if pts.is_empty() {
+            Burial::Unknown
+        } else if pts.iter().any(|c| crate::geom::haversine_m(**c, *at) <= BURIAL_NEAR_M) {
+            Burial::Here
+        } else {
+            Burial::Elsewhere
+        }
+    };
+    let year = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 31_556_952) as i32 + 1970;
+
     let mut out = Vec::new();
     for w in wants {
         if let Some(v) = w.existing.as_ref().or(w.sibling.as_ref()) {
@@ -557,7 +600,7 @@ pub fn find(
         let mut cands: Vec<Entity> = hits
             .iter()
             .filter_map(|h| info.get(h).map(|i| (h, i)))
-            .filter_map(|(h, i)| score(&w, h, i, country.as_deref()))
+            .filter_map(|(h, i)| score(&w, h, i, country.as_deref(), burial(&w, i), year))
             .collect();
         if cands.is_empty() {
             continue;
@@ -601,7 +644,7 @@ pub fn find(
     Ok(out)
 }
 
-fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
+fn score(w: &Want, h: &str, i: &Info, country: Option<&str>, burial: Burial, year: i32) -> Option<Entity> {
     let mut reasons = Vec::new();
     if wants_human(w.key) && !i.human {
         return None;
@@ -615,8 +658,9 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
         return None;
     }
     let mut s = match w.source {
-        // Never scored: these rows carry a known value.
-        Source::Existing | Source::Street => 1.0,
+        // Never scored: these rows carry a known value. Commons rows are
+        // scored in commons.rs, never here.
+        Source::Existing | Source::Street | Source::Commons => 1.0,
         Source::EtymologyTag | Source::TextTag => 0.55,
         Source::Name => 0.45,
         Source::Surname => 0.25,
@@ -659,6 +703,23 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>) -> Option<Entity> {
             reasons.push("occupation does not fit".into());
         }
         _ => {}
+    }
+    if w.key == "buried:wikidata" {
+        // The living are not buried: no date of death and born within 110 years.
+        if i.died.is_none() && i.born.as_deref().and_then(|b| b.parse::<i32>().ok()).is_some_and(|b| b > year - 110) {
+            return None;
+        }
+        match burial {
+            Burial::Here => {
+                s += 0.35;
+                reasons.push("buried in this cemetery".into());
+            }
+            Burial::Elsewhere => {
+                s -= 0.3;
+                reasons.push("buried elsewhere".into());
+            }
+            Burial::Unknown => {}
+        }
     }
     if w.key == "name:etymology:wikidata" && i.human {
         // Streets and schools are named after people who have died.
@@ -770,8 +831,13 @@ fn collect_wants(features: &[Feature]) -> Vec<Want> {
             }
             for (text, source) in lookups {
                 let key = if person.as_ref().is_some_and(|p| p.0 == text) { "subject:wikidata" } else { name_key(f) };
-                // A museum linked to its person under either key has it.
-                if f.tags.contains_key(key) || person.is_some() && f.tags.contains_key("name:etymology:wikidata") {
+                // A museum linked to its person under either key has it. A grave
+                // with subject:wikidata commemorates someone a mapper did not
+                // call buried there (a cenotaph): its name is not a burial.
+                if f.tags.contains_key(key)
+                    || person.is_some() && f.tags.contains_key("name:etymology:wikidata")
+                    || key == "buried:wikidata" && f.tags.contains_key("subject:wikidata")
+                {
                     continue;
                 }
                 out.push(Want {
@@ -927,6 +993,39 @@ fn connected_runs(ways: Vec<&Feature>) -> Vec<Vec<&Feature>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graves_go_to_whoever_lies_in_this_cemetery() {
+        // Kerepesi: "Rubik Ernő" is the aircraft designer (1910–1997), not
+        // his son the inventor, who is alive and better known.
+        let w = Want {
+            key: "buried:wikidata",
+            primary: OsmRef::node(6420604405),
+            members: vec![],
+            text: "Rubik Ernő".into(),
+            source: Source::Name,
+            from_tag: "name".into(),
+            existing: None,
+            sibling: None,
+        };
+        let person = |born: &str, died: Option<&str>, sitelinks| Info {
+            label: "Rubik Ernő".into(),
+            human: true,
+            sitelinks,
+            born: Some(born.into()),
+            died: died.map(String::from),
+            ..Default::default()
+        };
+        let son = person("1944", None, 59);
+        let father = person("1910", Some("1997"), 9);
+        assert!(score(&w, "Q186089", &son, None, Burial::Unknown, 2026).is_none());
+        let here = score(&w, "Q1251492", &father, None, Burial::Here, 2026).unwrap();
+        let away = score(&w, "Q1251492", &father, None, Burial::Elsewhere, 2026).unwrap();
+        let unknown = score(&w, "Q1251492", &father, None, Burial::Unknown, 2026).unwrap();
+        assert!(here.score >= unknown.score + 0.3 && away.score <= unknown.score - 0.3);
+        // A person born long ago without a date of death is a gap in the data.
+        assert!(score(&w, "Q1", &person("1850", None, 1), None, Burial::Unknown, 2026).is_some());
+    }
 
     #[test]
     fn street_names() {
