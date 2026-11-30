@@ -53,6 +53,13 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 
 ## 2. Wikidata items to OSM objects
 
+### 2.0 Finding the area
+
+The area is searched by `name` and by `alt_name`, `short_name`, `official_name` and `name:xx` (each also with a
+language suffix; `name:etymology` is left out). Budapest's districts are named by number: "Józsefváros" is the
+`alt_name` of "VIII. kerület" (r1606100). "Erzsébetváros" was found before only because a second relation, at
+admin_level 10, carries it as its `name` (r3229918); now both appear, the district as "VII. kerület (Erzsébetváros)".
+
 ### 2.1 Which items are fetched
 
 - **With coordinates:** items whose P625 lies in the area's bounding box (a route: the boxes along it, § 2.10).
@@ -605,3 +612,4 @@ tabs side by side did not fit a phone.
 | 56 | Commons categories without a sitelink whose item exists were offered for a new item | the item named the category only in P373, or had the same name and place but no Commons link; a second item would be a duplicate | task 2 connects the category to the item; the analysis also drops categories that have an item since PetScan's answer (§ 4.8) | manual: Szombathely, Sopron runs (1 and 5 found; the three items made on 23 November left out) |
 | 57 | A new item's coordinates were partly camera locations | the middle of all of a category's photo coordinates mixed where photos were taken from with where the thing is; one set ("Plaques in Sopronkőhida") had one object location 5.9 km away | P625 only from object locations that agree and lie near the photos; camera locations only place the category and find its OSM object; the map tells the two apart (§ 4.7) | manual: GeoData `primary` on Lenck Villa (19 object, 11 camera), Faun fountain (3, 9), Hotel Palatinus (2, 0); Szombathely and Sopron counts |
 | 58 | Graves at Kerepesi given to better-known namesakes (Józsefváros, 29 November) | a grave's name was matched on fame alone: "Rubik Ernő" went to the inventor, who is alive, instead of his father the aircraft designer; Zala György to a canoeist, Mészöly Géza to a footballer; the cenotaph marked `subject:wikidata` = Petőfi was offered as his burial | graves: a person buried within 1.5 km (P119) wins, one buried elsewhere loses, the living are dropped; a grave with `subject:wikidata` gets no `buried:wikidata` from its name (§ 4.3). 92 named graves: sure 68 → 84, four picks corrected | `secondary::tests::graves_go_to_whoever_lies_in_this_cemetery`; measured, Budapest VIII |
+| 59 | Józsefváros could not be found, Erzsébetváros could (30 November) | the search read only `name`; both districts are named by number ("VIII. kerület") with the quarter's name as `alt_name`, and Erzsébetváros has an extra admin_level 10 relation under that name | other names are indexed and searched (§ 2.0); index version 3 | `pbf::tests::districts_are_found_by_their_other_names`; `bme boundaries` for Józsefváros, 8th district, Erzsébetváros |

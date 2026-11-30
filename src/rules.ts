@@ -7,6 +7,7 @@ export const RULES: [string, [string, string][]][] = [
     "Which Wikidata items are looked for",
     [
       ["With coordinates", "Items whose coordinates lie in the area, widened by 1.5 km for coordinates copied from GeoNames."],
+      ["Finding the area", "By name, alt_name, short_name, official_name or a name in another language: Józsefváros is the alt_name of VIII. kerület."],
       ["Along a route", "A hiking, cycling, riding or ski route can be the area: everything within the chosen distance of its ways (1 km unless set), all its stages included."],
       ["Without coordinates", "Items located in the area or in something in it: bus lines, quarters, companies. Their candidates must lie inside the place that brings them in."],
       ["Point only on Wikipedia", "Items without coordinates whose article in the area's Wikipedia has them, placed at the article's point. Only places count: buildings, ruins, settlements, natural features, protected areas and embassies, not companies, ministries or events. An item with no class is never suggested."],

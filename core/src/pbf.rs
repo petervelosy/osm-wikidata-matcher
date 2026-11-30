@@ -73,6 +73,24 @@ fn find_tag<'a>(mut it: impl Iterator<Item = (&'a str, &'a str)>, key: &str) -> 
     it.find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
+/// Names besides `name` a place is searched by, each once.
+fn other_names<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, v) in tags {
+        let base = k.split(':').next().unwrap_or(k);
+        let wanted = matches!(base, "alt_name" | "short_name" | "official_name") || k.starts_with("name:") && !k.contains("etymology");
+        if !wanted {
+            continue;
+        }
+        for v in v.split(';').map(str::trim) {
+            if !v.is_empty() && v != name && !out.iter().any(|o| o == v) {
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Tags that say nothing about what the object is.
 fn is_meta_key(k: &str) -> bool {
     matches!(k, "created_by" | "source" | "note" | "fixme" | "FIXME" | "attribution" | "type")
@@ -208,6 +226,7 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
                             wikidata: wd.map(String::from),
                             name_en: find_tag(rel.tags(), "name:en").map(String::from),
                             route: route.map(String::from),
+                            other_names: other_names(rel.tags(), name),
                         });
                     }
                 }
@@ -623,6 +642,17 @@ fn touches_area(f: &Feature, area: &Area) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn districts_are_found_by_their_other_names() {
+        // Budapest VIII: the name is the number, the quarter's name is alt_name.
+        let tags = [("name", "VIII. kerület"), ("alt_name", "Józsefváros"), ("alt_name:de", "Josefstadt"), ("name:en", "8th district"),
+            ("short_name", "8. kerület"), ("name:etymology:wikidata", "Q1"), ("admin_level", "9")];
+        assert_eq!(
+            super::other_names(tags.into_iter(), "VIII. kerület"),
+            ["Józsefváros", "Josefstadt", "8th district", "8. kerület"]
+        );
+    }
+
     #[test]
     fn formats_unix_time() {
         assert_eq!(super::format_unix(0), "1970-01-01 00:00 UTC");

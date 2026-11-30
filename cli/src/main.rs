@@ -48,7 +48,7 @@ fn main() -> Result<()> {
             let filter = args.get(2).map(|s| matcher_core::text::normalize(s));
             for b in &ix.boundaries {
                 if let Some(f) = &filter {
-                    if !matcher_core::text::normalize(&b.name).contains(f.as_str()) {
+                    if !std::iter::once(&b.name).chain(&b.other_names).any(|n| matcher_core::text::normalize(n).contains(f.as_str())) {
                         continue;
                     }
                 }

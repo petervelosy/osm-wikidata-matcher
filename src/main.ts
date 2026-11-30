@@ -651,18 +651,20 @@ areaInput.addEventListener("input", () => {
     areaResults.hidden = true;
     return;
   }
+  // The name, or another one it goes by: "Józsefváros" is the alt_name of "VIII. kerület".
+  const also = (b: BoundaryInfo) => (normalize(b.name).includes(q) ? null : (b.other_names ?? []).find((n) => normalize(n).includes(q)));
   const hits = all
-    .filter((b) => normalize(b.name).includes(q) || (b.name_en && normalize(b.name_en).includes(q)))
+    .filter((b) => normalize(b.name).includes(q) || also(b))
     .sort((a, b) => {
-      const sa = normalize(a.name).startsWith(q) ? 0 : 1;
-      const sb = normalize(b.name).startsWith(q) ? 0 : 1;
+      const sa = normalize(a.name).startsWith(q) || normalize(also(a) ?? "").startsWith(q) ? 0 : 1;
+      const sb = normalize(b.name).startsWith(q) || normalize(also(b) ?? "").startsWith(q) ? 0 : 1;
       return sa - sb || a.name.length - b.name.length;
     })
     .slice(0, 40);
   areaResults.innerHTML = hits
     .map(
       (b, i) =>
-        `<li data-i="${i}"><b>${esc(b.name)}</b><span>${b.route ? `${esc(b.route)} route` : b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
+        `<li data-i="${i}"><b>${esc(b.name)}</b>${also(b) ? ` (${esc(also(b)!)})` : ""}<span>${b.route ? `${esc(b.route)} route` : b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
         ` · r${b.id}${b.wikidata ? ` · ${esc(b.wikidata)}` : ""}</span></li>`,
     )
     .join("") || `<li class="none">No boundary or route with that name</li>`;

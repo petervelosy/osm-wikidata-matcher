@@ -18,6 +18,7 @@ export interface BoundaryInfo {
   place: string | null;
   wikidata: string | null;
   name_en: string | null;
+  other_names?: string[];
   /** The route's kind (hiking, bicycle …) when this is a route, not an area. */
   route: string | null;
 }

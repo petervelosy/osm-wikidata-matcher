@@ -139,6 +139,10 @@ pub struct BoundaryInfo {
     pub place: Option<String>,
     pub wikidata: Option<String>,
     pub name_en: Option<String>,
+    /// Other names to search by: alt_name, short_name, official_name and
+    /// name:xx ("Józsefváros" is the alt_name of "VIII. kerület").
+    #[serde(default)]
+    pub other_names: Vec<String>,
     /// The route's kind (hiking, bicycle …) when this is a route, not an area.
     #[serde(default)]
     pub route: Option<String>,
