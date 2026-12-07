@@ -57,11 +57,7 @@ fn client_id(s: &Server) -> Result<&'static str> {
 /// The login page to open in the browser, and the PKCE verifier to keep for
 /// the code exchange.
 pub fn authorize_url(s: &Server) -> Result<(String, String)> {
-    let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let verifier = b64.encode(raw);
-    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+    let (verifier, challenge) = pkce()?;
     let url = format!(
         "{}/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256",
         s.web,
@@ -72,7 +68,17 @@ pub fn authorize_url(s: &Server) -> Result<(String, String)> {
     Ok((url, verifier))
 }
 
-fn client() -> Result<reqwest::blocking::Client> {
+/// A PKCE verifier and its S256 challenge.
+pub fn pkce() -> Result<(String, String)> {
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let verifier = b64.encode(raw);
+    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
+}
+
+pub(crate) fn client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .user_agent(crate::wikidata::USER_AGENT)
         .timeout(Duration::from_secs(60))

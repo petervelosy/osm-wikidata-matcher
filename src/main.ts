@@ -619,7 +619,17 @@ $("open-btn").addEventListener("click", async () => {
     // iOS: open the file where it is instead of copying hundreds of MB.
     fileAccessMode: "scoped",
   });
-  if (typeof path === "string" && (await openFile(path))) await updateStatus();
+  if (typeof path === "string" && (await openFile(path))) {
+    // The area chosen before, if this extract has it; else none.
+    const b = state.file?.boundaries.find((x) => x.id === (state.boundary?.id ?? lastRelation));
+    if (b) chooseBoundary(b);
+    else if (state.boundary) {
+      state.boundary = null;
+      areaInput.value = "";
+      ($("analyze-btn") as HTMLButtonElement).disabled = true;
+    }
+    await updateStatus();
+  }
 });
 
 const areaInput = $("area-input") as HTMLInputElement;
@@ -635,8 +645,12 @@ radiusInput.addEventListener("change", () => {
   } catch {}
 });
 
+/** The area of the last search, picked again when its extract is opened. */
+let lastRelation: number | null = null;
+
 function chooseBoundary(b: BoundaryInfo) {
   state.boundary = b;
+  lastRelation = b.id;
   areaInput.value = b.name;
   $("radius-row").hidden = !b.route;
   if (!state.session) $("area-name").textContent = b.name;
@@ -1059,7 +1073,10 @@ function move(delta: number) {
 
 function tagChoices(it: MatchItem) {
   let c = state.tagChoice[it.item.qid];
-  if (!c) {
+  // Choices restored from the drafts may predate a new proposal: fill in its keys.
+  const complete = c && it.proposed.every((p) => c[p.key] && (!p.wiki_key || c[p.wiki_key]));
+  if (!complete) {
+    const saved = c;
     c = {};
     const linked = it.status === "linked";
     for (const p of it.proposed) {
@@ -1072,6 +1089,7 @@ function tagChoices(it: MatchItem) {
         c[p.wiki_key] = { on: wikiOn, value: v ?? "", picked: [] };
       }
     }
+    if (saved) for (const k of Object.keys(c)) if (saved[k]) c[k] = saved[k];
     state.tagChoice[it.item.qid] = c;
   }
   return c;
@@ -1818,6 +1836,20 @@ async function showAbout() {
 
 $("about-btn").addEventListener("click", showAbout);
 
+/** The decisions file could not be read: say so, and where it was kept. */
+function showSetAside(path: string) {
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "";
+  dlg.onclick = null;
+  dlg.innerHTML = `
+    <h2>Saved decisions could not be read</h2>
+    <p>The app starts without them. Nothing was deleted: the file was kept as</p>
+    <p><code>${esc(path)}</code></p>
+    <div class="dlg-actions"><button class="btn primary" id="close-dlg">OK</button></div>`;
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  dlg.showModal();
+}
+
 // ---------------------------------------------------------------------------
 // Setup and menu
 
@@ -1972,6 +2004,10 @@ document.addEventListener("keydown", (e) => {
   mobile = info.mobile;
   document.documentElement.classList.toggle("mobile", mobile);
   state.decisions = info.decisions;
+  lastRelation = info.last_relation;
+  await restoreDrafts();
+  if (info.decisions_set_aside)
+    showSetAside(info.decisions_set_aside);
   updateExportButton();
   if (info.autorun === "about") return showAbout();
   if (info.autorun === "rules") return showRules();
@@ -2324,8 +2360,61 @@ function saveHandedOff() {
  * when it is the local name. */
 const newForm: Record<string, { labels: Record<string, string>; descs: Record<string, string>; cls: [string, string] | null }> = {};
 
+/** Work not yet turned into a decision, kept on disk so that iOS closing the
+ * app in the background loses nothing: ticked tags, objects left out, the
+ * items being created, the changeset comment, the categories handed to
+ * QuickStatements. Decisions themselves are saved by the app on every click. */
+interface Drafts {
+  tagChoice?: typeof state.tagChoice;
+  leftOut?: typeof state.leftOut;
+  newForm?: typeof newForm;
+  comment?: string;
+  handedOff?: string[];
+}
+
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+
+function saveDrafts() {
+  clearTimeout(draftTimer);
+  draftTimer = undefined;
+  const drafts: Drafts = {
+    tagChoice: state.tagChoice,
+    leftOut: state.leftOut,
+    newForm,
+    comment: reviewComment,
+    handedOff: [...handedOff],
+  };
+  invoke("save_drafts", { drafts }).catch((e) => console.error("drafts not saved", e));
+}
+
+function scheduleDrafts() {
+  clearTimeout(draftTimer);
+  // Soon, not on backgrounding: iOS freezes the page the moment the app
+  // leaves the screen, so a save sent then only arrives when it comes back.
+  draftTimer = setTimeout(saveDrafts, 50);
+}
+
+async function restoreDrafts() {
+  const d = await invoke<Drafts | null>("load_drafts").catch(() => null);
+  if (!d) return;
+  Object.assign(state.tagChoice, d.tagChoice ?? {});
+  Object.assign(state.leftOut, d.leftOut ?? {});
+  Object.assign(newForm, d.newForm ?? {});
+  reviewComment = d.comment ?? reviewComment;
+  for (const c of d.handedOff ?? []) handedOff.add(c);
+}
+
+// Every edit is a click, a tick or a keystroke: save right after each. The
+// save on hiding covers the desktop (a window closed mid-edit).
+for (const ev of ["input", "change", "click"]) document.addEventListener(ev, scheduleDrafts, true);
+document.addEventListener("visibilitychange", () => document.hidden && saveDrafts());
+window.addEventListener("pagehide", saveDrafts);
+
 function formOf(n: NewItem) {
-  return (newForm[n.category] ??= { labels: { en: n.label }, descs: {}, cls: n.classes[0] ?? null });
+  const f = (newForm[n.category] ??= { labels: { en: n.label }, descs: {}, cls: n.classes[0] ?? null });
+  // A class found by search, restored from the drafts, is offered again.
+  if (f.cls && !n.classes.some(([q]) => q === f.cls![0])) n.classes.push(f.cls);
+  return f;
 }
 
 /** English, then the area's language. */
@@ -2426,48 +2515,102 @@ function refreshNewSelection() {
   });
 }
 
-/** QuickStatements may save the batch however it is left (it saved the
- * first item after a cancel), so opening it counts as doing it. */
-const QS_NOTE = "QuickStatements may save as soon as it opens, even if you cancel there.";
-
-/** QuickStatements v1 in a link: "|" between fields, "||" between commands. */
-function qsUrl(lines: string[]) {
-  return `https://quickstatements.toolforge.org/#/v1=${encodeURIComponent(lines.join("||"))}`;
-}
-
-/** QuickStatements has no escape for quotes in strings. */
-const qsStr = (t: string) => `"${t.replace(/"/g, "'")}"`;
-
-/** The new item: the form, and from Commons the sitelink, category,
- * coordinates, area and address. */
-function createUrl(n: NewItem) {
+/** The new item as the app sends it to Wikidata: the form, and from
+ * Commons the sitelink, category, coordinates, area and address. */
+function newItemSpec(n: NewItem) {
   const s = state.session!;
   const f = formOf(n);
   const area = s.area.tags["wikidata"];
-  const lines = ["CREATE"];
+  const labels: Record<string, string> = {};
+  const descriptions: Record<string, string> = {};
   for (const l of newLangs()) {
-    if (f.labels[l]?.trim()) lines.push(`LAST|L${l}|${qsStr(f.labels[l].trim())}`);
-    if (f.descs[l]?.trim()) lines.push(`LAST|D${l}|${qsStr(f.descs[l].trim())}`);
+    if (f.labels[l]?.trim()) labels[l] = f.labels[l].trim();
+    if (f.descs[l]?.trim()) descriptions[l] = f.descs[l].trim();
   }
-  if (f.cls) lines.push(`LAST|P31|${f.cls[0]}`);
-  // Where the object is, from Commons' object locations, sourced to Commons.
-  // Where a photo was taken from is not where the thing is: left out.
-  if (n.object_coord) {
-    const [lon, lat] = n.object_coord;
-    lines.push(`LAST|P625|@${lat.toFixed(6)}/${lon.toFixed(6)}|S143|Q565`);
-  }
-  if (area?.startsWith("Q")) lines.push(`LAST|P131|${area}`);
-  if (n.address) lines.push(`LAST|P6375|${s.primary_lang}:${qsStr(n.address)}`);
-  lines.push(`LAST|P373|${qsStr(n.category)}`);
-  lines.push(`LAST|Scommonswiki|${qsStr(newKey(n))}`);
-  return qsUrl(lines);
+  return {
+    labels,
+    descriptions,
+    class: f.cls![0],
+    // Where the object is, from Commons' object locations; where a photo was
+    // taken from is not where the thing is.
+    coord: n.object_coord ?? null,
+    area: area?.startsWith("Q") ? area : null,
+    address: n.address ? [s.primary_lang, n.address] : null,
+    category: n.category,
+  };
 }
 
-/** The category onto an item that exists: its sitelink, and P373 (an equal
- * statement is not added twice). */
-function connectUrl(n: NewItem, q: string) {
-  return qsUrl([`${q}|Scommonswiki|${qsStr(newKey(n))}`, `${q}|P373|${qsStr(n.category)}`]);
+/** The Wikidata account the app edits as: undefined until asked. */
+let wdUser: string | null | undefined;
+
+async function wikidataUser() {
+  if (wdUser === undefined) wdUser = await invoke<string | null>("wikidata_user").catch(() => null);
+  return wdUser;
 }
+
+/** The account line under the create and connect buttons. */
+function wdAccountNote() {
+  return wdUser
+    ? `Made in one edit as <b>${esc(wdUser)}</b> on Wikidata · <a href="#" id="wd-logout">log out</a>`
+    : wdUser === null
+      ? "You will be asked to log in to Wikidata."
+      : "";
+}
+
+/** Logs in to Wikidata: the browser shows a code, pasted here. True once logged in. */
+function wikidataLogin(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const dlg = $("report-dialog") as HTMLDialogElement;
+    dlg.className = "";
+    dlg.onclick = null;
+    dlg.innerHTML = `
+      <h2>Log in to Wikidata</h2>
+      <p>The app creates items with your Wikidata account. Allow it on the Wikimedia page that opens, then paste the code it shows (or the whole address) here.</p>
+      <div class="dlg-actions"><button class="btn" id="wd-open">Open the Wikimedia login</button></div>
+      <div class="login-row"><input id="wd-code" type="text" placeholder="Paste the code" />
+        <button class="btn primary" id="wd-done">Log in</button></div>
+      <p id="dlg-status" class="muted"></p>
+      <div class="dlg-actions"><button class="btn" id="close-dlg">Cancel</button></div>`;
+    const status = dlg.querySelector<HTMLElement>("#dlg-status")!;
+    const fail = (e: unknown) => {
+      status.textContent = String(e);
+      status.className = "dlg-error";
+    };
+    let done = false;
+    dlg.querySelector("#wd-open")!.addEventListener("click", async () => {
+      try {
+        await openUrl(await invoke<string>("wikidata_login_url"));
+        dlg.querySelector<HTMLInputElement>("#wd-code")!.focus();
+      } catch (e) {
+        fail(e);
+      }
+    });
+    dlg.querySelector("#wd-done")!.addEventListener("click", async () => {
+      const code = dlg.querySelector<HTMLInputElement>("#wd-code")!.value.trim();
+      if (!code) return;
+      status.textContent = "Logging in…";
+      status.className = "muted";
+      try {
+        wdUser = await invoke<string>("wikidata_login_code", { code });
+        done = true;
+        dlg.close();
+      } catch (e) {
+        fail(e);
+      }
+    });
+    dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => resolve(done), { once: true });
+    dlg.showModal();
+  });
+}
+
+/** The category being created or connected on Wikidata right now. */
+let wdBusy: string | null = null;
+
+listen<string>("wikidata-note", (e) => {
+  const el = document.getElementById("qs-note");
+  if (el && wdBusy) el.textContent = e.payload;
+});
 
 /** What the item gets as coordinates: object locations only. */
 function coordLine(n: NewItem) {
@@ -2495,15 +2638,33 @@ async function createOnWikidata() {
   if (!n || state.decisions[newKey(n)]) return;
   const connect = hasExisting(n);
   if (!connect && !ready(formOf(n))) return;
-  // Done already (an earlier run of the batch): a second run would fail, as
-  // a Commons category links one item only.
+  if (wdBusy) return;
+  // Opened in QuickStatements by an older version: made there already?
   if (handedOff.has(n.category)) {
     await checkCreated(true);
     if (state.decisions[newKey(n)]) return;
   }
-  openUrl(connect ? connectUrl(n, n.existing[state.existIdx].qid) : createUrl(n));
-  handedOff.add(n.category);
-  saveHandedOff();
+  if (!(await wikidataUser()) && !(await wikidataLogin())) return;
+  wdBusy = n.category;
+  renderDetail();
+  try {
+    let q: string;
+    if (connect) {
+      q = n.existing[state.existIdx].qid;
+      await invoke("wikidata_connect", { qid: q, category: n.category });
+    } else {
+      q = await invoke<string>("wikidata_create", { item: newItemSpec(n) });
+    }
+    await setDecision(newKey(n), { kind: "created", members: [], tags: { wikidata: q }, at: 0 });
+    if (handedOff.delete(n.category)) saveHandedOff();
+    toast(`${connect ? "Connected" : "Created"} ${q}.${n.objects.length ? " Link it to OSM under Link OSM to Wikidata." : ""}`);
+  } catch (e) {
+    toast(String(e), true);
+    // A login Wikidata no longer accepts is asked for again next time.
+    if (/log in/i.test(String(e))) wdUser = undefined;
+  } finally {
+    wdBusy = null;
+  }
   renderList();
   renderDetail();
 }
@@ -2622,7 +2783,7 @@ function waitingBar(again: boolean) {
   const keys = !mobile;
   return `<div class="action-bar">
     <button class="btn primary" id="check-btn">Check Wikidata now${keys ? " <kbd>C</kbd>" : ""}</button>
-    <button class="btn" id="link-btn" ${again ? "" : "disabled"}>Open on Wikidata again</button>
+    <button class="btn" id="link-btn" ${again ? "" : "disabled"}>${hasExisting(state.newSelected!) ? "Connect" : "Create"} on Wikidata</button>
     <button class="btn" id="reject-btn">${hasExisting(state.newSelected!) ? "None of these" : "Not this one"}${keys ? " <kbd>N</kbd>" : ""}</button>
     <button class="btn" id="next-btn">Skip${keys ? " <kbd>S</kbd>" : ""}</button>
   </div>`;
@@ -2650,6 +2811,7 @@ function renderNewDetail() {
   const q = d?.kind === "created" ? d.tags["wikidata"] : null;
   const connect = hasExisting(n);
   const waiting = !d && handedOff.has(n.category);
+  const busy = wdBusy === n.category;
   const head = `<div class="item-head">
       <h2>${esc(n.label)}</h2>
       <div class="desc">A Commons category with no Wikidata item. ${n.photos} of its photos were taken here. ${link(candidateUrl(newKey(n)), "Open on Commons")}</div>
@@ -2674,7 +2836,7 @@ function renderNewDetail() {
     return;
   }
   const banner = waiting
-    ? `<div class="banner ambiguous">Opened in QuickStatements. Once it has run, check Wikidata. <a href="#" id="undo">I did not run it</a></div>`
+    ? `<div class="banner ambiguous">Opened in QuickStatements. If it ran, check Wikidata; if not, create it here. <a href="#" id="undo">I did not run it</a></div>`
     : "";
   if (connect) {
     const ents = n.existing
@@ -2693,9 +2855,10 @@ function renderNewDetail() {
     el.innerHTML = `${banner}${head}
       <h3>${n.existing.length > 1 ? "Which item is it?" : "Is it this item?"}</h3>
       <div class="cands">${ents}</div>
-      <div class="muted qs-note">Connecting adds the category to the item on Wikidata (Commons sitelink and Commons category). ${QS_NOTE}</div>
+      <div class="muted qs-note">Connecting adds the category to the item on Wikidata (Commons sitelink and Commons category).</div>
+      <div class="muted qs-note" id="qs-note">${busy ? "Connecting…" : wdAccountNote()}</div>
       ${waiting ? waitingBar(true) : `<div class="action-bar">
-        <button class="btn primary" id="link-btn">Connect on Wikidata${mobile ? "" : " <kbd>L</kbd>"}</button>
+        <button class="btn primary" id="link-btn" ${busy ? "disabled" : ""}>${busy ? "Connecting…" : "Connect on Wikidata"}${mobile || busy ? "" : " <kbd>L</kbd>"}</button>
         <button class="btn" id="reject-btn">None of these${mobile ? "" : " <kbd>N</kbd>"}</button>
         <button class="btn" id="next-btn">Skip${mobile ? "" : " <kbd>S</kbd>"}</button>
       </div>`}`;
@@ -2750,15 +2913,16 @@ function renderNewDetail() {
           : `<div class="muted">No OSM object matches it. Map it after creating the item: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}.</div>`
       }
       <div class="muted qs-note" id="qs-note"></div>
-      ${waiting ? waitingBar(ready(f)) : actionBar({ label: "Create on Wikidata", enabled: ready(f), reject: true })}`;
+      ${waiting ? waitingBar(ready(f) && !busy) : actionBar({ label: busy ? "Creating…" : "Create on Wikidata", enabled: ready(f) && !busy, reject: true })}`;
     const refresh = () => {
+      if (busy) return;
       const b = el.querySelector<HTMLButtonElement>("#link-btn");
       if (b) b.disabled = !ready(f);
-      $("qs-note").textContent = !Object.values(f.labels).some((l) => l.trim())
+      $("qs-note").innerHTML = !Object.values(f.labels).some((l) => l.trim())
         ? "Needs a label."
         : !f.cls
           ? "Needs a class (instance of)."
-          : `${QS_NOTE} Fill in everything first.`;
+          : wdAccountNote();
     };
     refresh();
     el.querySelectorAll<HTMLInputElement>("[data-label],[data-desc]").forEach((inp) =>
@@ -2786,6 +2950,14 @@ function renderNewDetail() {
     undoNew();
   });
   el.querySelector("#check-btn")?.addEventListener("click", () => checkCreated(false));
+  el.querySelector("#wd-logout")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    await invoke("wikidata_logout");
+    wdUser = null;
+    renderNewDetail();
+  });
+  // Shows the account once known.
+  if (wdUser === undefined) wikidataUser().then(() => state.newSelected === n && renderNewDetail());
 }
 
 /** Task 3, for an item made or connected from a category: its OSM object

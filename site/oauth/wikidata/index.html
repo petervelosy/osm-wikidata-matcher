@@ -1,0 +1,56 @@
+<!doctype html>
+<!--
+  Callback of the Basilical Map Enricher's Wikidata login (OAuth 2 consumer on
+  meta.wikimedia.org). Wikimedia sends the browser here with ?code=…; the page
+  shows the code for the mapper to paste into the app. The code is useless
+  without the app's PKCE verifier, and the page sends it nowhere: keep it free
+  of analytics and third-party scripts. Upload as /oauth/wikidata/index.html.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Wikidata login code</title>
+<style>
+  :root { --bg: #f6f7f9; --panel: #fff; --text: #1c1f24; --muted: #6b7280; --accent: #2563eb; --line: #e3e5e9; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #17191d; --panel: #1f2227; --text: #e8eaed; --muted: #9aa0a6; --accent: #3b82f6; --line: #33373e; } }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 3rem auto; padding: 1.5rem; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  p { color: var(--muted); margin: .5rem 0 1rem; }
+  code { display: block; padding: .75rem; border: 1px solid var(--line); border-radius: 8px; word-break: break-all; font-size: .95rem; user-select: all; -webkit-user-select: all; }
+  button { margin-top: 1rem; padding: .6rem 1.2rem; font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 8px; }
+  @media (max-width: 36rem) { main { margin: 0; border: 0; border-radius: 0; min-height: 100vh; box-sizing: border-box; } }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Wikidata login</h1>
+  <p id="hint">Copy this code and paste it into Basilical Map Enricher.</p>
+  <code id="code"></code>
+  <button id="copy" type="button">Copy code</button>
+</main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const code = q.get("code");
+  const el = (id) => document.getElementById(id);
+  if (code) {
+    el("code").textContent = code;
+    el("copy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code);
+        el("copy").textContent = "Copied";
+      } catch {
+        getSelection().selectAllChildren(el("code"));
+      }
+    });
+  } else {
+    el("title").textContent = "No login code";
+    el("hint").textContent = q.get("error_description") || q.get("error") || "Start the login again in the app.";
+    el("code").remove();
+    el("copy").remove();
+  }
+</script>
+</body>
+</html>

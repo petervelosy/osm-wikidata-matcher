@@ -16,12 +16,15 @@ struct AppState {
     pbf: Option<PathBuf>,
     index: Option<Arc<FileIndex>>,
     decisions: Decisions,
+    decisions_set_aside: Option<PathBuf>,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     /// The reviewed changes, saved or uploaded as shown.
     plan: Option<Arc<matcher_core::export::Plan>>,
     /// PKCE verifier of the login in progress, by server.
     login: Option<(String, String)>,
+    /// PKCE verifier of the Wikidata login in progress.
+    wd_login: Option<String>,
 }
 
 type Shared = Mutex<AppState>;
@@ -66,8 +69,30 @@ fn load_settings(data_dir: &Path) -> Settings {
 fn save_settings(data_dir: &Path, f: impl FnOnce(&mut Settings)) {
     let mut s = load_settings(data_dir);
     f(&mut s);
-    let _ = std::fs::create_dir_all(data_dir);
-    let _ = std::fs::write(settings_path(data_dir), serde_json::to_vec_pretty(&s).unwrap_or_default());
+    let _ = matcher_core::write_atomic(&settings_path(data_dir), &serde_json::to_vec_pretty(&s).unwrap_or_default());
+}
+
+fn drafts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("drafts.json")
+}
+
+/// Work not yet turned into a decision (ticked tags, the item being created,
+/// the changeset comment), so iOS closing the app in the background loses
+/// nothing. The page owns its shape.
+#[tauri::command]
+fn load_drafts(state: State<Shared>) -> serde_json::Value {
+    let p = drafts_path(&state.lock().unwrap().data_dir);
+    let Ok(bytes) = std::fs::read(&p) else { return serde_json::Value::Null };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        matcher_core::set_aside(&p);
+        serde_json::Value::Null
+    })
+}
+
+#[tauri::command]
+fn save_drafts(state: State<Shared>, drafts: serde_json::Value) -> Result<(), String> {
+    let p = drafts_path(&state.lock().unwrap().data_dir);
+    matcher_core::write_atomic(&p, &serde_json::to_vec(&drafts).map_err(err)?).map_err(err)
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -95,6 +120,8 @@ struct StartInfo {
     autorun: Option<String>,
     /// iPhone and iPad: no save dialog, JOSM files go to the app's folder in Files.
     mobile: bool,
+    /// The decisions file could not be read and was moved here.
+    decisions_set_aside: Option<String>,
 }
 
 #[tauri::command]
@@ -111,6 +138,7 @@ fn start_info(state: State<Shared>) -> StartInfo {
             .filter(|p| !p.contains("/.Trash/") && Path::new(p).exists()),
         last_relation: st.last_relation,
         decisions: s.decisions.items.clone(),
+        decisions_set_aside: s.decisions_set_aside.as_ref().map(|p| p.display().to_string()),
         autorun: std::env::var("BME_AUTORUN").ok(),
         mobile: cfg!(mobile),
     }
@@ -456,6 +484,106 @@ fn osm_logout(state: State<Shared>, server: String) -> Result<(), String> {
     token::set(&dir, &server, None).map_err(err)
 }
 
+// ---------------------------------------------------------------------------
+// Wikidata: the mapper's own account makes the items (see core wikimedia.rs).
+
+const WD_TOKEN: &str = "wikidata";
+
+/// A working access token: refreshed and saved again when stale.
+fn wd_access(data_dir: &Path) -> anyhow::Result<String> {
+    use matcher_core::wikimedia;
+    let saved = token::get(data_dir, WD_TOKEN).ok_or_else(|| anyhow::anyhow!("Log in to Wikidata first."))?;
+    let mut t: wikimedia::Tokens = serde_json::from_str(&saved)?;
+    if t.stale() {
+        t = wikimedia::refresh(&t)?;
+        token::set(data_dir, WD_TOKEN, Some(&serde_json::to_string(&t)?))?;
+    }
+    Ok(t.access)
+}
+
+#[tauri::command]
+fn wikidata_login_url(state: State<Shared>) -> Result<String, String> {
+    let (url, verifier) = matcher_core::wikimedia::authorize_url().map_err(err)?;
+    state.lock().unwrap().wd_login = Some(verifier);
+    Ok(url)
+}
+
+/// The pasted code, or the whole address the login ended on.
+#[tauri::command]
+async fn wikidata_login_code(app: AppHandle, code: String) -> Result<String, String> {
+    let (verifier, data_dir) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.wd_login.clone().ok_or("Start the login again.")?, s.data_dir.clone())
+    };
+    let code = code
+        .trim()
+        .split(['?', '&', '#'])
+        .find_map(|p| p.strip_prefix("code="))
+        .map(|c| urlencoding::decode(c).map(|c| c.into_owned()).unwrap_or_else(|_| c.to_string()))
+        .unwrap_or_else(|| code.trim().to_string());
+    let (tokens, name) = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+        let t = matcher_core::wikimedia::exchange(&code, &verifier)?;
+        let n = matcher_core::wikimedia::user_name(&t.access)?;
+        Ok((t, n))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    token::set(&data_dir, WD_TOKEN, Some(&serde_json::to_string(&tokens).map_err(err)?)).map_err(err)?;
+    app.state::<Shared>().lock().unwrap().wd_login = None;
+    Ok(name)
+}
+
+/// The logged-in Wikidata account, if the saved login still works.
+#[tauri::command]
+async fn wikidata_user(app: AppHandle) -> Result<Option<String>, String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    if token::get(&data_dir, WD_TOKEN).is_none() {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || wd_access(&data_dir).and_then(|t| matcher_core::wikimedia::user_name(&t)).ok())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn wikidata_logout(state: State<Shared>) -> Result<(), String> {
+    let dir = state.lock().unwrap().data_dir.clone();
+    token::set(&dir, WD_TOKEN, None).map_err(err)
+}
+
+fn wd_noter(app: &AppHandle) -> impl Fn(String) + Sync + Send + 'static {
+    let app = app.clone();
+    move |m: String| {
+        let _ = app.emit("wikidata-note", m);
+    }
+}
+
+/// Makes the Commons category's item; returns its Q-id.
+#[tauri::command]
+async fn wikidata_create(app: AppHandle, item: matcher_core::wikimedia::NewItem) -> Result<String, String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let note = wd_noter(&app);
+    tauri::async_runtime::spawn_blocking(move || matcher_core::wikimedia::create_item(&wd_access(&data_dir)?, &item, &note))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// Puts the Commons category on an existing item.
+#[tauri::command]
+async fn wikidata_connect(app: AppHandle, qid: String, category: String) -> Result<(), String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let note = wd_noter(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        matcher_core::wikimedia::connect_category(&wd_access(&data_dir)?, &qid, &category, &note)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
 /// Reads OSM changes since the extract into its status file and
 /// checks the objects exported from here on the OSM API.
 #[tauri::command]
@@ -553,8 +681,8 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
-            let decisions = Decisions::load(&data_dir);
-            app.manage(Mutex::new(AppState { data_dir, cache_dir, decisions, ..Default::default() }));
+            let (decisions, decisions_set_aside) = Decisions::load(&data_dir);
+            app.manage(Mutex::new(AppState { data_dir, cache_dir, decisions, decisions_set_aside, ..Default::default() }));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -579,7 +707,15 @@ pub fn run() {
             category_items,
             search_items,
             josm_open_file,
-            josm_load
+            josm_load,
+            load_drafts,
+            save_drafts,
+            wikidata_login_url,
+            wikidata_login_code,
+            wikidata_user,
+            wikidata_logout,
+            wikidata_create,
+            wikidata_connect
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

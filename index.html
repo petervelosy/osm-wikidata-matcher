@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Basilical Map Enricher</title>
     <script type="module" src="/src/main.ts"></script>
   </head>
@@ -50,8 +50,9 @@
         <label>Wikipedia language
           <input id="lang-input" type="text" size="4" placeholder="auto" />
           <span class="muted">for the <code>wikipedia</code> tag; empty means the area's language</span></label>
-        <label><input id="byname-input" type="checkbox" /> Also look up every OSM name on Wikidata
-          <span class="muted">(about a minute per town; finds items with no location, mostly homonyms)</span></label>
+        <label><input id="byname-input" type="checkbox" /> Also match Wikidata items to OSM by name
+          <span class="muted">Matches items which have the exact same name, even if the Wikidata item has no coordinates
+          or P131 (located in). Usually results in many false positives.</span></label>
       </details>
     </section>
 

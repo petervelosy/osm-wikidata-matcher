@@ -49,6 +49,7 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | The User-Agent carries the website, Commons requests are spaced 0.3 s and category photos kept 30 days (23 November) | without contact details Wikimedia allows 10 requests a minute, not 200; a first analysis is still held to about 2 minutes per 400 categories (§ 4.6, catalogue 53) |
 | Commons categories of things in the area become Wikidata items: *Create items*, created through QuickStatements, then linked on OSM (23 November) | the item, not only a Commons tag, is what the Heritage app and others read; QuickStatements needs no login in the app; an in-app Wikimedia login is issue #13 |
 | Four tasks in the order of the work, behind one task button, each with To do and Done; an item made from Commons is linked to OSM in task 3, not at once (23 November) | the four names are long and did not fit as tabs on a phone; linking at once hid the OSM step and its check |
+| The app creates and connects Wikidata items itself, with the mapper's Wikidata account (OAuth 2), instead of opening QuickStatements (7 December) | QuickStatements stopped on Wikidata's maxlag answers, even for one item, and the mapper then had to find out whether it was made; one `wbeditentity` call makes the whole item or nothing and returns the Q-id; it carries no maxlag, being one edit the mapper waits on (catalogue 61) |
 | A route can be picked instead of a town: everything within a distance of it (default 1 km) is the area (23 November) | tourism organisations look after routes, not municipalities; a trail crosses dozens of them (§ 2.10) |
 
 ## 2. Wikidata items to OSM objects
@@ -454,12 +455,21 @@ them on OSM), unless an item may exist already (§ 4.8):
   - instance of (P31): the mapper's choice. Offered: building for a house and street for a street, read from the
     title; the parent categories' "category contains" (P4224), minus human (Szombathely: 26 of 167); or a search
     of Wikidata.
-- **Created** on Wikidata, not by the app: *Create on Wikidata* opens QuickStatements with the batch, which the
-  mapper runs under their own account. QuickStatements saved the first item although the mapper cancelled it there
-  (23 November), so opening the batch counts as creating: the button needs a label and a class, and says so. An
-  item made incomplete is finished on Wikidata. Creating in the app needs a Wikimedia login (issue #13).
-- **Found:** on *Check Wikidata now* (the main button of an opened row, key `C`), when the app comes back to the
-  front, and before *Open on Wikidata again*, Wikidata is asked which item links each opened category
+- **Created** by the app with the mapper's Wikidata account (7 December; until then through QuickStatements,
+  which stopped on maxlag, catalogue 60). Login is OAuth 2 with PKCE on meta.wikimedia.org, the app a public
+  client; the token is kept in the Keychain and renewed with its refresh token. *Create on Wikidata* needs a label
+  and a class, and sends the whole item in one `wbeditentity` call (`wikimedia::create_item`): labels,
+  descriptions, the statements above, P373 and the Commons sitelink. It is made whole or not at all, and the
+  answer carries the Q-id, which becomes the decision *created* at once. The edits carry no `maxlag`: each is one
+  edit the mapper clicked for and waits on, which Wikidata's maxlag rules leave to interactive tools, and with
+  `maxlag=5` a lagging query service turned every edit away (catalogue 61). A busy Wikidata (429, 5xx) is waited
+  for as it asks (Retry-After, at least 5 s, up to 5 minutes, the wait shown under the button), then given up with
+  nothing changed. When the connection fails mid-edit, Wikidata is asked whether the
+  category has an item before trying again, so an item is never made twice; the Commons sitelink, which links one
+  item only, guards the same.
+- **Found:** categories opened in QuickStatements by an earlier version stay *Opened*. On *Check Wikidata now*
+  (key `C`), when the app comes back to the front, and before *Create on Wikidata*, Wikidata is asked which item
+  links each opened category
   (`category_items`: `wbgetentities` by `commonswiki` sitelink, one request per 50, never cached). Not Commons: it
   records the link later, and still called the first item made with the app unconnected after it existed. A found
   item is a decision *created*; its OSM link becomes a row of *Link OSM to Wikidata*, marked *new*, where *Link*
@@ -481,7 +491,8 @@ duplicate, so these categories are a task of their own, *Link Commons categories
   name at least 75 % alike, without the area's words ("Szombathely Bus Station" is no "szombathelyi gettó"). A house
   matches only by address, never by its street's name. Items with another Commons category have their own: this
   one is a part or a view of them, and they are left out.
-- **Connect on Wikidata** opens QuickStatements with the category as the item's Commons sitelink and P373.
+- **Connect on Wikidata** puts the category on the item in one edit (`wikimedia::connect_category`): the Commons
+  sitelink, and P373 unless the item has that value already.
   *None of these* sends the category to task 1.
 - Szombathely: 1 (Király utca, 152 m away). Sopron: 5 (Hotel Palatinus, the Esterházy palaces, the main post
   office, two sites of a school).
@@ -613,3 +624,5 @@ tabs side by side did not fit a phone.
 | 57 | A new item's coordinates were partly camera locations | the middle of all of a category's photo coordinates mixed where photos were taken from with where the thing is; one set ("Plaques in Sopronkőhida") had one object location 5.9 km away | P625 only from object locations that agree and lie near the photos; camera locations only place the category and find its OSM object; the map tells the two apart (§ 4.7) | manual: GeoData `primary` on Lenck Villa (19 object, 11 camera), Faun fountain (3, 9), Hotel Palatinus (2, 0); Szombathely and Sopron counts |
 | 58 | Graves at Kerepesi given to better-known namesakes (Józsefváros, 29 November) | a grave's name was matched on fame alone: "Rubik Ernő" went to the inventor, who is alive, instead of his father the aircraft designer; Zala György to a canoeist, Mészöly Géza to a footballer; the cenotaph marked `subject:wikidata` = Petőfi was offered as his burial | graves: a person buried within 1.5 km (P119) wins, one buried elsewhere loses, the living are dropped; a grave with `subject:wikidata` gets no `buried:wikidata` from its name (§ 4.3). 92 named graves: sure 68 → 84, four picks corrected | `secondary::tests::graves_go_to_whoever_lies_in_this_cemetery`; measured, Budapest VIII |
 | 59 | Józsefváros could not be found, Erzsébetváros could (30 November) | the search read only `name`; both districts are named by number ("VIII. kerület") with the quarter's name as `alt_name`, and Erzsébetváros has an extra admin_level 10 relation under that name | other names are indexed and searched (§ 2.0); index version 3 | `pbf::tests::districts_are_found_by_their_other_names`; `bme boundaries` for Józsefváros, 8th district, Erzsébetváros |
+| 60 | Creating an item failed with maxlag, even a single one, and *Check Wikidata* then said it was not there (Bust of István Moóri, 6 December) | QuickStatements gives up on Wikidata's maxlag answer; the check was right: no item had been made (Wikidata, searched every way, had none, and the category was unconnected on Commons). QuickStatements makes an item in one edit, so nothing was half made | the app makes the item itself in one `wbeditentity` call (§ 4.7), without maxlag (row 61) | `wikimedia::tests::a_new_item_has_everything_the_batch_had` |
+| 61 | The first edit by the app itself was refused for 5 minutes: "Waiting for wdqs1014: 1265.8 seconds lagged" (7 December) | every edit carried `maxlag=5`, and Wikidata counts the query service's lag in maxlag: 21 minutes behind, so no edit would have gone through for as long as that lasted | interactive edits carry no maxlag (Manual:Maxlag parameter: interactive tasks, where a user waits for the result, may omit it); a busy answer (429, 5xx) is still waited through | `wikimedia::edit`; the next create on the same lag |

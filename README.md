@@ -25,7 +25,7 @@ own.
    can be picked instead: everything within the distance you set (1 km by
    default) of its ways is searched, across every municipality it passes
    (about a minute the first time for a 100 km trail, 10 s after). **Options** sets the Wikipedia language and
-   the slow look-up of every OSM name.
+   *Also match Wikidata items to OSM by name*.
 3. Work through the four tasks, in order. The button at the top of the list
    shows the current task and opens the others; each task has *To do* and
    *Done*.
@@ -34,19 +34,19 @@ own.
       schools. *On OSM* (an OSM object matches), *Not on OSM*, *Opened*. Set
       the labels and descriptions in English and in the area's language (the
       title starts in English; move it when it is the local name) and the
-      class; **Create on Wikidata** opens QuickStatements with the item filled
-      in from Commons (label, Commons sitelink and category, the photos'
-      object locations as coordinates, the area, the street address). Where a
-      photo was taken from is never used as the item's coordinates; the map
-      shows object locations as a filled dot and camera locations as hollow
-      rings. Run it there;
-      QuickStatements may save even if you cancel, so fill in everything
-      first. Nothing from OSM goes into Wikidata.
+      class; **Create on Wikidata** makes the item with your Wikidata account,
+      in one edit, filled in from Commons (label, Commons sitelink and
+      category, the photos' object locations as coordinates, the area, the
+      street address). The first time, the app asks you to log in to
+      Wikidata. When Wikidata is busy the app waits and tries again.
+      Where a photo was taken from is never used as the item's coordinates;
+      the map shows object locations as a filled dot and camera locations as
+      hollow rings. Nothing from OSM goes into Wikidata.
    2. **Link Commons categories to Wikidata:** categories whose item exists
       but is not connected: an item naming the category as its Commons
       category, or one with the same address or a like name near the photos.
-      **Connect on Wikidata** adds the category to the chosen item; **None of
-      these** sends the category to task 1.
+      **Connect on Wikidata** adds the category to the chosen item, in one
+      edit; **None of these** sends the category to task 1.
    3. **Link OSM to Wikidata:** Wikidata items no OSM object carries yet.
       *Likely match* (one object clearly fits) and *Check*; under them *Not on
       OSM* and *Not mappable* (people, events, things that are gone). Items
@@ -56,9 +56,10 @@ own.
       in OSM names and tags (`name:etymology:wikidata`, `subject:wikidata`,
       `model:wikidata`…).
 
-   After QuickStatements has run, **Check Wikidata now** (`C`) asks Wikidata
-   which item has the category as its Commons sitelink; the app also asks
-   when it comes back to the front.
+   Categories opened in QuickStatements by an earlier version stay *Opened*:
+   **Check Wikidata now** (`C`) asks Wikidata which item has the category as
+   its Commons sitelink (the app also asks when it comes back to the front),
+   and **Create on Wikidata** makes the item when the batch never ran.
 
    Under each item: **Link**, **Not this one**, **Skip**. Keys: `↓`/`↑` move,
    `1`–`8` pick an object or a person, `L` links, `N` not this one, `S` skips,
@@ -103,7 +104,7 @@ Wikidata items are collected four ways. The first three always run:
    embassies, not companies, ministries or events. The article's point stands in
    for the item's (*Coordinates only on Wikipedia* in the location filter); an
    item with no class at all is never suggested.
-4. **By name only** (optional, the *Search by name* box or `--by-name`): every
+4. **By name only** (optional, the *Also match Wikidata items to OSM by name* box or `--by-name`): every
    OSM name in the area is looked up on Wikidata, to find items with no location
    claims at all. This takes about a minute per town. In Sopron and Pécs it found
    only homonyms (films, people, companies), all of which the rules below

@@ -215,6 +215,8 @@ export interface StartInfo {
   decisions: Record<string, Decision>;
   autorun: string | null;
   mobile: boolean;
+  /** The decisions file could not be read and was moved here. */
+  decisions_set_aside: string | null;
 }
 
 export interface Skipped {

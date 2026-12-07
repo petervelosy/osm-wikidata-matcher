@@ -11,6 +11,7 @@ pub mod secondary;
 pub mod status;
 pub mod text;
 pub mod wikidata;
+pub mod wikimedia;
 
 use anyhow::Result;
 use model::*;
@@ -181,20 +182,43 @@ impl Decisions {
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join("decisions.json")
     }
-    pub fn load(data_dir: &Path) -> Decisions {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// The saved decisions. A file that cannot be read is never overwritten:
+    /// it is moved aside (the second value names where) and the app starts
+    /// empty, so the next decision cannot destroy the mapper's work.
+    pub fn load(data_dir: &Path) -> (Decisions, Option<PathBuf>) {
+        let p = Self::path(data_dir);
+        let Ok(bytes) = std::fs::read(&p) else { return (Decisions::default(), None) };
+        match serde_json::from_slice(&bytes) {
+            Ok(d) => (d, None),
+            Err(_) => (Decisions::default(), Some(set_aside(&p))),
+        }
     }
     pub fn save(&self, data_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(data_dir)?;
-        let p = Self::path(data_dir);
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, p)?;
-        Ok(())
+        write_atomic(&Self::path(data_dir), &serde_json::to_vec_pretty(self)?)
     }
+}
+
+/// Writes the whole file or nothing: a crash, a kill in the background or a
+/// power cut leaves the old file, never a half-written one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Renames an unreadable file to `<name>.unreadable-<time>` and returns the new path.
+pub fn set_aside(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = path.with_file_name(format!("{name}.unreadable-{}", now_secs()));
+    let _ = std::fs::rename(path, &aside);
+    aside
 }
 
 pub fn now_secs() -> u64 {
@@ -202,4 +226,43 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod decisions_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bme-{tag}-{}-{}", std::process::id(), now_secs()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn decisions_survive_a_round_trip() {
+        let dir = temp_dir("roundtrip");
+        let mut d = Decisions::default();
+        d.items.insert("Q1".into(), Decision { kind: DecisionKind::Rejected, members: vec![], tags: BTreeMap::new(), at: 7 });
+        d.save(&dir).unwrap();
+        let (back, aside) = Decisions::load(&dir);
+        assert!(aside.is_none());
+        assert_eq!(back.items["Q1"].at, 7);
+        assert!(!dir.join("decisions.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_set_aside_not_overwritten() {
+        let dir = temp_dir("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(Decisions::path(&dir), b"{\"items\": {\"Q1\": tru").unwrap();
+        let (d, aside) = Decisions::load(&dir);
+        assert!(d.items.is_empty());
+        let aside = aside.expect("set aside");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{\"items\": {\"Q1\": tru");
+        // The next decision writes a new file beside the old one.
+        d.save(&dir).unwrap();
+        assert!(aside.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
