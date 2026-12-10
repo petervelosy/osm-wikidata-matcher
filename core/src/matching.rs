@@ -233,6 +233,10 @@ pub(crate) fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<Str
         let v = match v {
             // Wikidata says hill where OSM maps the top as a peak.
             Some("hill") if k == "natural" && fv == "peak" => Some("peak"),
+            // Wikidata calls most memorials monuments; OSM keeps historic=monument
+            // for large ones ("Monument of Stephen I of Hungary" in Salgótarján is
+            // historic=memorial, n5286475234; 10 December).
+            Some("monument") if k == "historic" && fv == "memorial" => Some("memorial"),
             // quarter / suburb / neighbourhood follow local convention, not Wikidata's class.
             Some(_) if k == "place" => Some(fv.as_str()),
             v => v,
@@ -1648,6 +1652,8 @@ mod tests {
         assert_eq!(type_score(&hotel, &feature(&[("building", "hotel")])), (0.8, Some("building=hotel".into())));
         assert_eq!(type_score(&hotel, &feature(&[("building", "yes")])).0, 0.0);
         assert_eq!(type_score(&hotel, &feature(&[("demolished:tourism", "hotel")])).0, 0.0);
+        let monument = vec!["historic=monument".to_string()];
+        assert_eq!(type_score(&monument, &feature(&[("historic", "memorial"), ("memorial", "statue")])).0, 1.0);
     }
 
     #[test]

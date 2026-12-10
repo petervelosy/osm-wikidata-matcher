@@ -1,3 +1,4 @@
+import { linksToAdd, shownDecision, stillMissing } from "./decided.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -251,14 +252,18 @@ interface TagChoice {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
+/** The tags the item's objects still lack, counting what was saved in this session. */
+function missingOf(it: MatchItem): string[] {
+  return stillMissing(it.missing, state.decisions[it.item.qid]);
+}
+
 function viewState(it: MatchItem): ViewState {
-  const d = state.decisions[it.item.qid];
   // Exported and since seen linked on OSM: show it as linked.
-  const done = d?.kind === "exported" && it.status === "linked";
-  if (d && !done) return d.kind === "rejected" ? "rejected" : "accepted";
+  const d = shownDecision(state.decisions[it.item.qid], it.status);
+  if (d) return d.kind === "rejected" ? "rejected" : "accepted";
   if (it.status === "excluded" || it.status === "demolished") return "other";
   // Linked already, but the linked object lacks tags we could add.
-  if (it.status === "linked" && it.missing.length) return "enrich";
+  if (it.status === "linked" && missingOf(it).length) return "enrich";
   return it.status;
 }
 
@@ -869,7 +874,7 @@ function itemRowHtml(it: MatchItem, i: number) {
   const sel = state.mode === "items" && state.selected === it;
   const target =
     viewState(it) === "enrich"
-      ? `<div class="sub osm">Missing: ${esc(it.missing.join(", "))}</div>`
+      ? `<div class="sub osm">Missing: ${esc(missingOf(it).join(", "))}</div>`
       : f
         ? `<div class="sub osm">→ ${esc(featureName(f) || typeSummary(f))}${best.distance_m != null ? ` · ${Math.round(Math.max(0, best.distance_m))} m` : ""}${
             it.candidates.length > 1 ? ` · ${it.candidates.length} possible objects` : ""
@@ -1081,11 +1086,11 @@ function tagChoices(it: MatchItem) {
     const linked = it.status === "linked";
     for (const p of it.proposed) {
       // On a linked object only the missing keys are worth ticking.
-      const on = p.default_on && (!linked || it.missing.includes(p.key));
+      const on = p.default_on && (!linked || missingOf(it).includes(p.key));
       c[p.key] = { on, value: p.value, picked: on ? p.value.split(";") : [] };
       if (p.wiki_key) {
         const v = articlesOf(c[p.key].picked);
-        const wikiOn = on && v != null && (!linked || it.missing.includes(p.wiki_key));
+        const wikiOn = on && v != null && (!linked || missingOf(it).includes(p.wiki_key));
         c[p.wiki_key] = { on: wikiOn, value: v ?? "", picked: [] };
       }
     }
@@ -1420,7 +1425,7 @@ function renderDetail() {
   }
   const w = it.item;
   fetchImageCats(w);
-  const d = state.decisions[w.qid];
+  const d = shownDecision(state.decisions[w.qid], it.status);
   const choices = tagChoices(it);
   const img = w.image
     ? `<img class="thumb" loading="lazy" src="https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(w.image)}?width=360" alt="">`
@@ -1449,7 +1454,7 @@ function renderDetail() {
     .filter((f): f is Feature => !!f);
   const tagRows = it.proposed
     // A linked item lacks wikidata only on a street relation whose ways carry it.
-    .filter((p) => !(isLinked && p.key === "wikidata" && !it.missing.includes("wikidata")))
+    .filter((p) => !(isLinked && p.key === "wikidata" && !missingOf(it).includes("wikidata")))
     .map((p) => {
       const ch = choices[p.key];
       const cats = p.key === "wikimedia_commons" ? (imageCats.get(w.qid) ?? []).map((c) => `Category:${c}`) : [];
@@ -1482,7 +1487,7 @@ function renderDetail() {
         <span class="k">${esc(p.key)}</span>${valueUi}</label>${note}${catNote}${wiki}`;
     })
     .join("");
-  const enrichCount = Object.entries(choices).filter(([k, c]) => c.on && it.missing.includes(k)).length;
+  const enrichCount = linksToAdd(choices, missingOf(it));
   const optionalTargets = it.optional_targets ?? [];
   const mainTargets = it.targets.filter((r) => !optionalTargets.includes(r));
   const sameTargets = mainTargets.length === it.linked.length && mainTargets.every((r) => it.linked.includes(r));
@@ -1570,8 +1575,11 @@ function renderDetail() {
   el.querySelectorAll<HTMLInputElement>("[data-tagon]").forEach((cb) =>
     cb.addEventListener("change", () => {
       choices[cb.dataset.tagon!].on = cb.checked;
-      // A Wikipedia row follows the items ticked above it.
-      if (it.proposed.some((p) => p.key === cb.dataset.tagon && p.wiki_key)) renderDetail();
+      // Drawn again: a Wikipedia row follows the items ticked above it, and the
+      // button counts the links to add.
+      const top = $("detail").scrollTop;
+      renderDetail();
+      $("detail").scrollTop = top;
     }),
   );
   el.querySelectorAll<HTMLInputElement>("[data-tagitem]").forEach((cb) =>
@@ -1634,9 +1642,13 @@ function enrich() {
   const it = state.selected;
   if (!it || it.status !== "linked") return;
   const tags: Record<string, string> = {};
-  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && it.missing.includes(k)) tags[k] = v.value;
+  for (const [k, v] of Object.entries(tagChoices(it))) if (v.on && missingOf(it).includes(k)) tags[k] = v.value;
   if (!Object.keys(tags).length) return;
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, it.targets), tags, at: 0 });
+  // Tags saved earlier in this session stay in the decision, so they do not
+  // count as missing again; the save finds them on the object and skips them.
+  const before = state.decisions[it.item.qid];
+  const kept = before?.kind === "exported" ? before.tags : {};
+  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, it.targets), tags: { ...kept, ...tags }, at: 0 });
 }
 
 function accept(i: number) {

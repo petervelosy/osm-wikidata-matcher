@@ -18,6 +18,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --release -p matcher-core
 cargo build --release -p matcher-cli
 npx tsc --noEmit
+npm test                       # the UI's logic kept out of main.ts (src/decided.ts), with Node's test runner
 npx tauri build --bundles app
 ./target/release/bme check ~/Downloads/hungary-261208.osm.pbf   # before every commit: past fixes still hold
 ```

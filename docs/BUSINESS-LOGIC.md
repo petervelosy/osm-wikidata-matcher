@@ -145,7 +145,8 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
 - **Name:** IDF-weighted word similarity, common words of the area weigh less (`NameScorer`). Measured fix for
   "Soproni Múzeum" matching the wrong museum.
 - **Type:** the item's class tags (P1282 along P279*) against the object's tags. Any `place=*` fits any place;
-  hill and peak are one; `route=bus` matches `route_master=bus`. A thing out of use is still that thing:
+  hill and peak are one; a monument is also a `historic=memorial` (Wikidata calls most memorials monuments; OSM
+  keeps `historic=monument` for large ones: "Monument of Stephen I of Hungary" in Salgótarján, n5286475234); `route=bus` matches `route_master=bus`. A thing out of use is still that thing:
   `disused:`, `abandoned:` and `was:` prefixes fit (`disused:tourism=hotel` for a hotel; wiki: Lifecycle prefix;
   Hungary: 247 `disused:tourism`, 4,591 `disused:amenity`), `demolished:` and `removed:` do not. A building built
   as one fits less (0.8): `building=hotel` for `tourism=hotel`; a full fit let IntercityHotel Budapest's building
@@ -487,11 +488,29 @@ placed by their files (`commons::category_links`):
     places only, up to four levels: "Zagyvapálfalvai felső temető" is in "Cemeteries in Salgótarján", in
     "Cemeteries in Nógrád County", in "Cemeteries in Hungary", which says cemetery. Other parents are not
     followed past the grandparents, as they fan out into everything the town holds. For a category linked to an
-    item, the class also comes from the item's P31. A parent that contains Wikimedia's own kinds (Q17442446) names no class: "Outdoor
+    item, the class also comes from the item's P31. A set whose item has no P4224, or has no item, takes the
+    class whose own Commons category (P373) is the set's head: "Kingdom Halls in Hungary" says nothing, Kingdom
+    Hall (Q743165) has the category "Kingdom Halls"; so do church building, cemetery, statue, plaque, fountain,
+    bus station and most others. A parent that contains Wikimedia's own kinds (Q17442446) names no class: "Outdoor
     sculptures by country" contains Wikimedia categories.
-  - *A building with no tag of its own* (class under built structure, Q811979, whose classes have no P1282):
-    the one building whose outline holds the photos' object locations, when at least three agree. County Hall
-    (Salgótarján) is the Megyeháza, `building=yes`, w413076664; Franciscan Monastery (Salgótarján) w547265065.
+  - *Only the most specific classes count:* a class that another of the category's classes is a subclass of is
+    dropped (memorial beside memorial tree), and a heritage listing's tags (`historic=heritage`, `heritage=*`,
+    from "cultural property") never count: they say what is protected, not what it is. Once the set's head
+    gave classes from every parent ("Monuments and memorials in Sopron", "Sculptures in parks"), the Peace Tree
+    took the war memorial beside it and listed buildings took any listed object nearby (10 December).
+  - *Camera locations only:* a category whose photos have no object locations, only where they were taken from,
+    takes only an outline within 30 m: a church photographed from its square, not a plaque ("Stolpersteine in
+    Sopron") or a church 46 m from a statue's camera. Roads are no building for the building rule ("Ferencesek
+    utcája, Pécs" took a house).
+  - *A class's own tags first:* a class with its own OSM tag (P1282) uses only that; only a class without one
+    takes its superclasses'. A fountain is `amenity=fountain`; the `historic=monument` of a superclass made the
+    Petőfi statue 27 m away a second fountain, and Fountain (Petőfi tér, Sopron) lost its object.
+  - *One object, one category:* an object found by type for several categories goes to the closest; at a tie to
+    none.
+  - *A building with no tag of its own* (class under built structure, Q811979, when no class finds the one
+    object of its tags): the one building whose outline holds the photos' object locations, when at least three
+    agree. County Hall (Salgótarján) is the Megyeháza, `building=yes`, w413076664; Franciscan Monastery
+    (Salgótarján) w547265065.
   - *Not for parts:* a category under a thing's own category stands on or in it, and its photos lie on that
     building: "Relief of Béla Bangha in Budapest" under "Párbeszéd Háza", "Bust of Ágost Schöpf-Merei" under the
     clinic, "Kétfigurás dombormű" under "Holy Spirit Church (Sopron)" all took the building. A thing's category
@@ -604,6 +623,10 @@ duplicate, so these categories are a task of their own, *Link Commons categories
   well, Sopron"); an item with coordinates over 250 m from the photos. On the 11 test areas it offers 35, 27 right;
   the wrong ones are things housed in or standing on the category's place (three Pécs museums in house categories,
   a cinema in "Golgota Street", Ludovika tér in its memorial's category), which the mapper turns down.
+- **The item on its object:** when the one object of the category's class at its photos (§ 4.6, by type or the
+  building holding its photos) already carries an item that has no Commons category, that item is offered (score
+  0.7). "Pécs Bus Station" is r224132, whose `wikidata` is Q138835511 "Pécs autóbusz-állomás"; the names share no
+  word, so nothing else could find it (Peter, 10 December).
 - **Connect on Wikidata** puts the category on the item in one edit (`wikimedia::connect_category`): the Commons
   sitelink, and P373 unless the item has that value already.
   *None of these* sends the category to task 1.
@@ -789,8 +812,13 @@ new row with such an outcome gets its expectation in the same commit.
 | 81 | Category:County Hall (Salgótarján) found no object; it is w413076664 "Megyeháza" (Peter, 10 December) | "County Hall" and "Megyeháza" share no word; its class, built structure, has no OSM tag, and the building is `building=yes` | the one building whose outline holds three or more of its photos' object locations is taken, for a built structure (§ 4.6) |
 | 82 | The type rule's first run took the building for a relief, a bust and frescos on it, and the Radnóti statue for the Felszabadulási emlékmű (10 December) | a part's photos lie on its building; 60 m reaches the next statue | categories under a thing's own category are left out, a trailing part word makes a part, and a point must lie within 30 m (§ 4.6) |
 | 83 | Category:Fegyvert fogó munkás (Tar István) showed "Not on OSM", though n1856993409 has `wikimedia_commons` naming it (Peter, 10 December) | objects with `wikimedia_commons` were left out of the search, the one naming it too | an object naming the category is its object (§ 4.6); about 90 such in the test areas |
-| 84 | Category:Local bus station, Salgótarján is still not found; it is n1843906473 "Helyi autóbusz-állomás" (Peter, 10 December) | its parents ("Bus stations in Salgótarján", "Rákóczi út") and grandparents name no class on Wikidata, so neither the type rule nor the building rule applies | open: add P4224 = bus station (Q494829) to Q27763740 (Category:Bus stations in Hungary), or enter the object by hand |
+| 84 | Category:Local bus station, Salgótarján is still not found; it is n1843906473 "Helyi autóbusz-állomás" (Peter, 10 December) | its parents ("Bus stations in Salgótarján", "Rákóczi út") and grandparents name no class on Wikidata, so neither the type rule nor the building rule applies | P4224 = bus station (Q494829) added to Q27763740 (Category:Bus stations in Hungary) with Peter's OK: found by type, 24 m from its photos (10 December) | `regressions.json` |
 | 85 | Past fixes were checked on real data only by hand, so a later change could undo one unnoticed (the type rule's first run took buildings for their reliefs; found only by reading its output) (Peter, 10 December) | the catalogue was a document; only some rows had unit tests | `regressions.json` and `bme check`: the catalogue's concrete outcomes, checked on the test areas | `bme check` |
 | 86 | Category:Zagyvapálfalvai felső temető found no object; it is w546082481, an unnamed `landuse=cemetery` (Peter, 10 December) | the class is three levels up: only "Cemeteries in Hungary" has P4224, and the walk stopped at the grandparents | past the grandparents the walk goes on along the same set of larger places (same words before " in "/" of "), up to four levels (§ 4.6); the lower cemetery (r5249389) is found too | `same_set` test, `regressions.json` |
 | 87 | Category:Statue of sitting peasant (Salgótarján) got the class "Wikimedia category" and no object; it is n13690656472 "Ülő paraszt" (Peter, 10 December) | a grandparent, "Outdoor sculptures by country", contains (P4224) Wikimedia categories; that class has no OSM tag, and having a class stopped the walk further up | classes that are Wikimedia's own kinds (subclasses of Q17442446) are never taken (§ 4.6); once the category was made into Q142453207 (statue), its item is suggested for the node | `regressions.json` |
 | 88 | Category:Zemlinszky Rezső út, 9 (Salgótarján) and then its item Q142453822 found no object; it is w547714047 (Peter, 10 December) | the building carried `wikidata=Q142342741`, the county government office, so it was closed to the category and the item (whose best candidate became the street), and its `addr:street` says "utca" where the title says "út" | a plain building whose item is no built structure stays open to the house category and to a building item, the office moving to `operator:wikidata` on saving (§ 2.4, § 6; Peter's decision); a street differing only in its street word counts, unsure (§ 4.6): Állomás utca 6 now finds w605883833 (Állomás út 6) | `export::tests::housed_item_moves_to_operator`, `same_street` test, `regressions.json` |
+| 89 | Category:Memorial plaque to the statue of John of Nepomuk, Category:Kingdom Hall in Salgótarján and Category:Monument of Stephen I of Hungary (Salgótarján) found no object; they are n14477147796, w548701834 and n5286475234 (Peter, 10 December) | no plaque or Kingdom Hall set up to Hungary had P4224, and a "monument" class wanted `historic=monument` where OSM has `historic=memorial` | a set without P4224 takes the class whose Commons category is its head ("Kingdom Halls" is Kingdom Hall); a monument fits `historic=memorial` (§ 2.4, § 4.6); P4224 added on Wikidata to "Plaques in Hungary" (commemorative plaque) and "Bus stations in Hungary" (bus station), with Peter's OK | `type_score` test, `regressions.json` |
+| 90 | Category:Pécs Bus Station lost its object when r224132 got `wikidata=Q138835511`, and nothing offered it to that item (10 December) | objects with an item are closed to categories, and the item's Hungarian label shares no word with the English title | the item on the one object of the category's class at its photos is offered when it has no Commons category (§ 4.8) | `regressions.json` |
+| 91 | After a save the app stepped to the next object of the add-tags list, which said "Saved · Undo" though it had not been touched (Peter, 10 December) | the list counts an item saved earlier and since seen linked on OSM as linked, but its detail still showed that old decision | the detail shows the same as the list: such a decision is history, and the item is linked (`decided::shownDecision`) | `tests/decided.test.ts` (`npm test`) |
+| 92 | Q118411872 (Jézus Szíve templom, w372968864) said "Add 0 links" with `wikipedia` ticked (Peter, 10 December) | ticking a box changed the choice but did not draw the detail again, so the button kept the count from when the item was opened, when the Esperanto article was unticked | every tick draws the detail again, keeping its scroll; the count is `decided::linksToAdd` | `tests/decided.test.ts` (`npm test`) |
+| 93 | Q142448337 (Városköszöntő térplasztika, n14475877290) offered `artist:wikidata` again right after it was uploaded (Peter, 10 December) | the analysis was made before the upload and nothing took the saved tags off its "missing"; the "Saved" banner had hidden this until row 91 | tags of a decision saved in this session count as on the objects (`decided::stillMissing`), and adding more to that item keeps them in its decision | `tests/decided.test.ts` (`npm test`) |

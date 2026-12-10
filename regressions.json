@@ -31,6 +31,16 @@
     { "row": 87, "area": "r1372090", "item": "Q142453207", "object": "n13690656472", "suggested": true, "note": "a category made into a statue item matches the statue node; no Wikimedia-category class" },
     { "row": 88, "area": "r1372090", "category": "Állomás utca, 6 (Salgótarján)", "object": "w605883833", "note": "a street differing only in its street word (Állomás út on OSM)" },
     { "row": 88, "area": "r1372090", "item": "Q142453822", "object": "w547714047", "note": "the house category made into an item; the building once carried the office it houses" },
-    { "row": 84, "area": "r1372090", "category": "Local bus station, Salgótarján", "object": "n1843906473", "open": true, "note": "no class on Wikidata for its parents" }
+    { "row": 89, "area": "r1372090", "category": "Memorial plaque to the statue of John of Nepomuk (Salgótarján)", "object": "n14477147796", "note": "class from P4224 on Plaques in Hungary, or the set's head (Plaques)" },
+    { "row": 89, "area": "r1372090", "category": "Monument of Stephen I of Hungary (Salgótarján)", "object": "n5286475234", "note": "a monument also fits historic=memorial" },
+    { "row": 89, "area": "r1372090", "item": "Q142455446", "object": "w548701834", "note": "the Kingdom Hall, made into an item: its one candidate" },
+    { "row": 89, "area": "r1491393", "category": "Peace Tree (Sopron)", "not_object": "n2479742643", "note": "only the most specific class: not the war memorial beside it" },
+    { "row": 89, "area": "r1491393", "category": "Stolpersteine in Sopron", "not_object": "n11823004107", "note": "camera locations only: no point by type" },
+    { "row": 89, "area": "r1491393", "category": "Statue of John of Nepomuk (Sopron, City Parish Hall)", "not_object": "w572551361", "note": "camera locations only: no outline 46 m off" },
+    { "row": 89, "area": "r1491393", "category": "Fountain (Petőfi tér, Sopron)", "object": "w1111114222", "note": "a class's own tags first: the fountain is no monument" },
+    { "row": 89, "area": "r575380", "category": "Ferencesek utcája, Pécs", "not_object": "w690500528", "note": "a road is no building for the building rule" },
+    { "row": 89, "area": "r575380", "category": "Saint Elisabeth of Hungary church in Pécs-Kertváros", "object": "w361223737", "note": "camera locations only: an outline within 30 m" },
+    { "row": 90, "area": "r575380", "category": "Pécs Bus Station", "existing": "Q138835511", "note": "the item already on its building, which has no Commons category" },
+    { "row": 84, "area": "r1372090", "category": "Local bus station, Salgótarján", "object": "n1843906473", "note": "P4224 = bus station added to Bus stations in Hungary (Q27763740)" }
   ]
 }

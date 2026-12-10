@@ -255,6 +255,34 @@ pub(crate) fn housed_buildings(sparql: &Sparql, features: &[Feature]) -> HashSet
     cands.iter().filter(|(_, q)| not_built.contains(*q)).map(|(f, _)| f.osm).collect()
 }
 
+fn is_qid(q: &str) -> bool {
+    q.len() > 1 && q.starts_with('Q') && q[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Of these items, those with no Commons category (no P373, no Commons
+/// sitelink): Q-id -> (label in the area's language or English, description).
+fn items_without_category(sparql: &Sparql, qids: &[String], lang: &str) -> HashMap<String, (String, Option<String>)> {
+    let mut out = HashMap::new();
+    let langs = format!("{lang}|en");
+    for chunk in qids.chunks(50) {
+        let ids = chunk.join("|");
+        let Ok(r) = sparql.mediawiki(
+            "https://www.wikidata.org/w/api.php",
+            &[("action", "wbgetentities"), ("ids", ids.as_str()), ("props", "labels|descriptions|claims|sitelinks"), ("languages", langs.as_str())],
+        ) else {
+            continue;
+        };
+        for (q, e) in r["entities"].as_object().into_iter().flatten() {
+            if e["claims"].get("P373").is_some() || e["sitelinks"].get("commonswiki").is_some() {
+                continue;
+            }
+            let pick = |k: &str| e[k][lang]["value"].as_str().or_else(|| e[k]["en"]["value"].as_str()).map(String::from);
+            out.insert(q.clone(), (pick("labels").unwrap_or_else(|| q.clone()), pick("descriptions")));
+        }
+    }
+    out
+}
+
 /// Named as a set of any place: "Churches in Zagyvapálfalva" under Salgótarján,
 /// which `is_set` (the area's own name only) lets through.
 fn named_as_set(title: &str) -> bool {
@@ -555,6 +583,41 @@ pub fn category_links(
             reasons: vec![why, "the names differ".into()],
         });
         members.entry(osm).or_insert_with(|| vec![osm]);
+    }
+    // The one object of its class at its photos already has an item, which has
+    // no Commons category: that item is offered for the category. "Pécs Bus
+    // Station" is r224132, now wikidata=Q138835511 "Pécs autóbusz-állomás";
+    // the names share no word (Peter, 10 December).
+    let carried: Vec<&Feature> = features
+        .iter()
+        .filter(|f| !f.tags.contains_key("wikimedia_commons") && f.tags.get("wikidata").is_some_and(|q| is_qid(q)))
+        .collect();
+    let hits: Vec<(usize, OsmRef, f64, String)> = by_type(sparql, &carried, &mut new_items, &have, &parents)
+        .into_iter()
+        .filter(|(i, ..)| new_items[*i].existing.is_empty())
+        .collect();
+    let by_ref: HashMap<OsmRef, &Feature> = carried.iter().map(|f| (f.osm, *f)).collect();
+    let qids: Vec<String> = hits.iter().filter_map(|(_, o, ..)| by_ref.get(o).and_then(|f| f.tags.get("wikidata")).cloned()).collect();
+    let bare = items_without_category(sparql, &qids, lang);
+    for (i, osm, d, class) in hits {
+        let Some(q) = by_ref.get(&osm).and_then(|f| f.tags.get("wikidata")) else { continue };
+        let Some((label, desc)) = bare.get(q) else { continue };
+        let n = &mut new_items[i];
+        if have.get(&n.category) == Some(q) {
+            continue;
+        }
+        let why = if class.contains(':') { class.clone() } else { format!("the only {class} at its photos, {d:.0} m from them") };
+        n.existing.push(Entity {
+            qid: q.clone(),
+            label: label.clone(),
+            description: desc.clone(),
+            sitelinks: 0,
+            born: None,
+            died: None,
+            human: false,
+            score: 0.7,
+            reasons: vec![format!("on {osm}, {why}"), "it has no Commons category".into()],
+        });
     }
     let links = by_object
         .into_iter()
@@ -937,7 +1000,58 @@ fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> Ha
             v.push((q, label));
         }
     }
+    // A set with no P4224: the class whose own Commons category is the set's
+    // head. "Kingdom Halls in Hungary" says nothing; Kingdom Hall (Q743165)
+    // has the category "Kingdom Halls" (Salgótarján, w548701834, 10 December).
+    let heads: HashMap<String, Vec<&String>> = all
+        .iter()
+        .filter(|c| !contains.contains_key(c.as_str()) && named_as_set(c))
+        .filter_map(|c| [" in ", " of "].iter().find_map(|sep| c.split_once(sep)).map(|(h, _)| (h.to_string(), *c)))
+        .fold(HashMap::new(), |mut m, (h, c)| {
+            m.entry(h).or_insert_with(Vec::new).push(c);
+            m
+        });
+    if !heads.is_empty() {
+        let values = heads.keys().map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" ");
+        let q = format!(
+            "SELECT ?h ?class ?label WHERE {{ VALUES ?h {{ {values} }} ?class wdt:P373 ?h ; wdt:P279 ?up . \
+             FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q17442446 }} \
+             OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
+        );
+        for r in sparql.query_any(&q).unwrap_or_default() {
+            let (Some(h), Some(class)) = (r.get("h"), r.get("class")) else { continue };
+            let q = class.value.rsplit('/').next().unwrap_or("").to_string();
+            let label = r.get("label").map(|l| l.value.clone()).unwrap_or_else(|| q.clone());
+            for c in heads.get(&h.value).into_iter().flatten() {
+                let v = contains.entry((*c).clone()).or_default();
+                if !v.iter().any(|(x, _)| *x == q) {
+                    v.push((q.clone(), label.clone()));
+                }
+            }
+        }
+    }
     contains
+}
+
+/// The one object of these tags at this place: an outline within 60 m, a
+/// point within 30 m; a node inside an outline of the same type is that thing.
+fn the_one_of_type<'a>(open: &[&'a Feature], class_tags: &[String], at: Coord) -> Option<(&'a Feature, f64)> {
+    let mut hits: Vec<(&Feature, f64)> = open
+        .iter()
+        .filter(|f| !is_road(f) && crate::matching::type_score(class_tags, f).0 >= 1.0)
+        .map(|f| (*f, crate::geom::distance_m(&f.geom, at)))
+        // A point stands for a small thing: "the only memorial 54 m off"
+        // was another statue (Radnóti Miklós for the Felszabadulási emlékmű).
+        .filter(|(f, d)| *d <= if matches!(f.geom, Geometry::Polygon(_)) { TYPE_RADIUS_M } else { TYPE_POINT_RADIUS_M })
+        .collect();
+    // A node inside the outline of the same thing (the church as a point
+    // and as a building) is one thing: the outline is kept.
+    let outlines: Vec<&Feature> = hits.iter().filter(|(f, _)| matches!(f.geom, Geometry::Polygon(_))).map(|(f, _)| *f).collect();
+    hits.retain(|(f, _)| matches!(f.geom, Geometry::Polygon(_)) || !outlines.iter().any(|o| crate::geom::distance_m(&o.geom, f.center) == 0.0));
+    match hits.as_slice() {
+        [(f, d)] => Some((*f, *d)),
+        _ => None,
+    }
 }
 
 /// Where the photos must lie for an object found by type alone: on it, or this close.
@@ -990,23 +1104,53 @@ fn by_type(
         return vec![];
     }
     let values = class_ids.iter().map(|q| format!("wd:{q}")).collect::<Vec<_>>().join(" ");
-    let Ok(rows) = sparql.query_any(&format!("SELECT DISTINCT ?c ?tag WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* ?s . ?s wdt:P1282 ?tag }}")) else {
+    // A class's own OSM tags, else its superclasses': a fountain is
+    // amenity=fountain, not also the historic=monument of a superclass, which
+    // made the Petőfi statue a second fountain (Sopron, 10 December).
+    let Ok(all_rows) = sparql.query_any(&format!(
+        "SELECT DISTINCT ?c ?tag ?own WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* ?s . ?s wdt:P1282 ?tag BIND(?s = ?c AS ?own) }}"
+    )) else {
         return vec![];
     };
+    let has_own: HashSet<String> =
+        all_rows.iter().filter(|r| r.get("own").is_some_and(|v| v.value == "true" || v.value == "1")).filter_map(|r| r.get("c").map(|c| c.value.clone())).collect();
+    let rows: Vec<_> = all_rows
+        .into_iter()
+        .filter(|r| {
+            let c = r.get("c").map(|c| c.value.clone()).unwrap_or_default();
+            !has_own.contains(&c) || r.get("own").is_some_and(|v| v.value == "true" || v.value == "1")
+        })
+        .collect();
     // Classes that are buildings or other structures: for those, the building
     // the photos point at is the thing, whatever OSM calls it.
     let built: HashSet<String> = sparql
-        .query_any(&format!("SELECT DISTINCT ?c WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* wd:Q811979 }}"))
+        .query_any(&format!(
+            "SELECT DISTINCT ?c WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* wd:Q811979 FILTER NOT EXISTS {{ ?c wdt:P279* wd:Q34442 }} }}"
+        ))
         .unwrap_or_default()
         .iter()
         .filter_map(|r| r.get("c"))
         .map(|c| c.value.rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    // Of an item's classes only the most specific count: a memorial tree is a
+    // memorial too, and "memorial" from "Monuments and memorials in Sopron"
+    // would take any memorial nearby (Peace Tree, 10 December).
+    let broader: HashSet<(String, String)> = sparql
+        .query_any(&format!("SELECT DISTINCT ?a ?b WHERE {{ VALUES ?a {{ {values} }} VALUES ?b {{ {values} }} ?a wdt:P279+ ?b }}"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| Some((r.get("a")?.value.rsplit('/').next()?.to_string(), r.get("b")?.value.rsplit('/').next()?.to_string())))
         .collect();
     let mut tags: HashMap<String, Vec<String>> = HashMap::new();
     for r in &rows {
         let (Some(c), Some(t)) = (r.get("c"), r.get("tag")) else { continue };
         let c = c.value.rsplit('/').next().unwrap_or("").to_string();
         let t = t.value.trim_start_matches("Tag:").trim_start_matches("Key:").to_string();
+        // A heritage listing says what is protected, not what it is: "cultural
+        // property" (historic=heritage) took any listed object nearby.
+        if t.starts_with("heritage") || t == "historic=heritage" {
+            continue;
+        }
         let v = tags.entry(c).or_default();
         if !v.contains(&t) {
             v.push(t);
@@ -1037,9 +1181,23 @@ fn by_type(
         if parents.get(&n.category).into_iter().flatten().any(|p| ours.contains(p.as_str()) || buildings.contains(p)) {
             continue;
         }
-        let class_tags: Vec<String> = n.classes.iter().flat_map(|(q, _)| tags.get(q).into_iter().flatten().cloned()).collect();
+        let specific: Vec<&(String, String)> =
+            n.classes.iter().filter(|(b, _)| !n.classes.iter().any(|(a, _)| broader.contains(&(a.clone(), b.clone())))).collect();
+        let class_tags: Vec<String> = specific.iter().flat_map(|(q, _)| tags.get(q).into_iter().flatten().cloned()).collect();
+        // Where the photos show the thing. Where they were taken from is only near
+        // it: then only an outline within 30 m counts, as a church photographed
+        // from its square ("Stolpersteine in Sopron" and a statue 46 m from its
+        // camera took a plaque and a church).
+        let cameras_only = n.object_points == 0;
         let at = n.object_coord.unwrap_or(n.coord);
-        if class_tags.is_empty() {
+        let typed = if class_tags.is_empty() { None } else { the_one_of_type(open, &class_tags, at) }
+            .filter(|(f, d)| !cameras_only || (matches!(f.geom, Geometry::Polygon(_)) && *d <= TYPE_POINT_RADIUS_M));
+        if let Some((f, d)) = typed {
+            let class = specific.iter().find(|(q, _)| tags.contains_key(q)).map(|(_, l)| l.clone()).unwrap_or_default();
+            out.push((i, f.osm, d, class));
+            continue;
+        }
+        {
             // A building with no OSM tag of its own ("built structure"): the one
             // building whose outline holds the photos' object locations, when
             // at least three agree. "County Hall (Salgótarján)" is the
@@ -1056,25 +1214,21 @@ fn by_type(
             }
             continue;
         }
-        let mut hits: Vec<(&Feature, f64)> = open
-            .iter()
-            .filter(|f| !is_road(f) && crate::matching::type_score(&class_tags, f).0 >= 1.0)
-            .map(|f| (*f, crate::geom::distance_m(&f.geom, at)))
-            // A point stands for a small thing: "the only memorial 54 m off"
-            // was another statue (Radnóti Miklós for the Felszabadulási emlékmű).
-            .filter(|(f, d)| *d <= if matches!(f.geom, Geometry::Polygon(_)) { TYPE_RADIUS_M } else { TYPE_POINT_RADIUS_M })
-            .collect();
-        // A node inside the outline of the same thing (the church as a point
-        // and as a building) is one thing: the outline is kept.
-        let outlines: Vec<&Feature> = hits.iter().filter(|(f, _)| matches!(f.geom, Geometry::Polygon(_))).map(|(f, _)| *f).collect();
-        hits.retain(|(f, _)| {
-            matches!(f.geom, Geometry::Polygon(_)) || !outlines.iter().any(|o| crate::geom::distance_m(&o.geom, f.center) == 0.0)
-        });
-        if let [(f, d)] = hits.as_slice() {
-            let class = n.classes.iter().find(|(q, _)| tags.contains_key(q)).map(|(_, l)| l.clone()).unwrap_or_default();
-            out.push((i, f.osm, *d, class));
-        }
     }
+    // One object found by type for several categories is the closest one's:
+    // the war memorial at 0 m, not the Peace Tree 10 m off (Sopron).
+    let mut best: HashMap<OsmRef, f64> = HashMap::new();
+    for (_, o, d, _) in &out {
+        let e = best.entry(*o).or_insert(f64::INFINITY);
+        *e = e.min(*d);
+    }
+    let firsts: HashMap<OsmRef, usize> = out.iter().fold(HashMap::new(), |mut m, (_, o, d, _)| {
+        if *d == best[o] {
+            *m.entry(*o).or_insert(0) += 1;
+        }
+        m
+    });
+    out.retain(|(_, o, d, _)| *d == best[o] && firsts[o] == 1);
     out
 }
 
