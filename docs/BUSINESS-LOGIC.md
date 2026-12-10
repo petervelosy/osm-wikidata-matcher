@@ -491,7 +491,9 @@ placed by their files (`commons::category_links`):
     item, the class also comes from the item's P31. A set whose item has no P4224, or has no item, takes the
     class whose own Commons category (P373) is the set's head: "Kingdom Halls in Hungary" says nothing, Kingdom
     Hall (Q743165) has the category "Kingdom Halls"; so do church building, cemetery, statue, plaque, fountain,
-    bus station and most others. A parent that contains Wikimedia's own kinds (Q17442446) names no class: "Outdoor
+    bus station and most others. A heritage listing (a class under cultural heritage, Q210272: "cultural
+    property") names no class either: it says what is protected, and it stopped the walk before "built structure"
+    for the Keleti Városrészi Óvoda in Pécs. A parent that contains Wikimedia's own kinds (Q17442446) names no class: "Outdoor
     sculptures by country" contains Wikimedia categories.
   - *Only the most specific classes count:* a class that another of the category's classes is a subclass of is
     dropped (memorial beside memorial tree), and a heritage listing's tags (`historic=heritage`, `heritage=*`,
@@ -503,10 +505,13 @@ placed by their files (`commons::category_links`):
     Sopron") or a church 46 m from a statue's camera. Roads are no building for the building rule ("Ferencesek
     utcája, Pécs" took a house).
   - *A class's own tags first:* a class with its own OSM tag (P1282) uses only that; only a class without one
-    takes its superclasses'. A fountain is `amenity=fountain`; the `historic=monument` of a superclass made the
+    takes its superclasses'. When the own tags find nothing, the inherited ones are tried: "Domus Áruház (Pécs)",
+    a retail building, is `building=commercial`. A fountain is `amenity=fountain`; the `historic=monument` of a superclass made the
     Petőfi statue 27 m away a second fountain, and Fountain (Petőfi tér, Sopron) lost its object.
-  - *One object, one category:* an object found by type for several categories goes to the closest; at a tie to
-    none.
+  - *One object, one category:* an object found by type for several categories goes to the closest; at a tie
+    each is offered, never sure, and the mapper picks. Only matches by type compete: the building holding a
+    category's photos is a weaker claim, so the granary in Pécs is offered to the Granary Visitor Centre (its
+    photos in it) and to the Gosztonyi Lapidarium (the only museum, 16 m off).
   - *A building with no tag of its own* (class under built structure, Q811979, when no class finds the one
     object of its tags): the one building whose outline holds the photos' object locations, when at least three
     agree. County Hall (Salgótarján) is the Megyeháza, `building=yes`, w413076664; Franciscan Monastery
@@ -822,3 +827,4 @@ new row with such an outcome gets its expectation in the same commit.
 | 91 | After a save the app stepped to the next object of the add-tags list, which said "Saved · Undo" though it had not been touched (Peter, 10 December) | the list counts an item saved earlier and since seen linked on OSM as linked, but its detail still showed that old decision | the detail shows the same as the list: such a decision is history, and the item is linked (`decided::shownDecision`) | `tests/decided.test.ts` (`npm test`) |
 | 92 | Q118411872 (Jézus Szíve templom, w372968864) said "Add 0 links" with `wikipedia` ticked (Peter, 10 December) | ticking a box changed the choice but did not draw the detail again, so the button kept the count from when the item was opened, when the Esperanto article was unticked | every tick draws the detail again, keeping its scroll; the count is `decided::linksToAdd` | `tests/decided.test.ts` (`npm test`) |
 | 93 | Q142448337 (Városköszöntő térplasztika, n14475877290) offered `artist:wikidata` again right after it was uploaded (Peter, 10 December) | the analysis was made before the upload and nothing took the saved tags off its "missing"; the "Saved" banner had hidden this until row 91 | tags of a decision saved in this session count as on the objects (`decided::stillMissing`), and adding more to that item keeps them in its decision | `tests/decided.test.ts` (`npm test`) |
+| 94 | Row 89's refinements gave up Domus Áruház, Keleti Városrészi Óvoda and Gosztonyi Lapidarium in Pécs (Peter asked to fix them, 10 December) | own tags only missed a retail building mapped `building=commercial`; "cultural property" counted as a class and stopped the walk; a tie dropped both categories in one building | the inherited tags are tried when the own find nothing; heritage listings are no class; a tie offers each (§ 4.6). Not won back: Corpus 1993 (Veszprém), whose earlier object was another statue ("Ödön, az utcazenész"), and the Three Graces fountain, an unnamed sculpture 15 m from the only camera | `regressions.json` |

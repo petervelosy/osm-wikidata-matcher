@@ -973,7 +973,9 @@ fn parents_of(sparql: &Sparql, titles: &[String]) -> HashMap<String, Vec<String>
 
 /// What each category contains (P4224 of the item whose Commons category it is), humans left out,
 /// and Wikimedia's own kinds (Q17442446): "Outdoor sculptures by country" contains Wikimedia categories,
-/// which is no class of a thing and stopped the walk further up (10 December).
+/// which is no class of a thing and stopped the walk further up (10 December), and
+/// heritage listings (under cultural heritage, Q210272): "cultural property" says a
+/// thing is protected, not what it is, and stopped the walk for a kindergarten.
 fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> HashMap<String, Vec<(String, String)>> {
     let all: HashSet<&String> = cats.collect();
     let mut contains: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -984,6 +986,7 @@ fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> Ha
     let q = format!(
         "SELECT ?c ?class ?label WHERE {{ VALUES ?c {{ {values} }} ?cat wdt:P373 ?c ; wdt:P4224 ?class . \
          FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q17442446 }} \
+         FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q210272 }} \
          OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
     );
     let Ok(rows) = sparql.query_any(&q) else { return contains };
@@ -1016,6 +1019,7 @@ fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> Ha
         let q = format!(
             "SELECT ?h ?class ?label WHERE {{ VALUES ?h {{ {values} }} ?class wdt:P373 ?h ; wdt:P279 ?up . \
              FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q17442446 }} \
+             FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q210272 }} \
              OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
         );
         for r in sparql.query_any(&q).unwrap_or_default() {
@@ -1115,7 +1119,8 @@ fn by_type(
     let has_own: HashSet<String> =
         all_rows.iter().filter(|r| r.get("own").is_some_and(|v| v.value == "true" || v.value == "1")).filter_map(|r| r.get("c").map(|c| c.value.clone())).collect();
     let rows: Vec<_> = all_rows
-        .into_iter()
+        .iter()
+        .cloned()
         .filter(|r| {
             let c = r.get("c").map(|c| c.value.clone()).unwrap_or_default();
             !has_own.contains(&c) || r.get("own").is_some_and(|v| v.value == "true" || v.value == "1")
@@ -1141,21 +1146,29 @@ fn by_type(
         .iter()
         .filter_map(|r| Some((r.get("a")?.value.rsplit('/').next()?.to_string(), r.get("b")?.value.rsplit('/').next()?.to_string())))
         .collect();
-    let mut tags: HashMap<String, Vec<String>> = HashMap::new();
-    for r in &rows {
-        let (Some(c), Some(t)) = (r.get("c"), r.get("tag")) else { continue };
-        let c = c.value.rsplit('/').next().unwrap_or("").to_string();
-        let t = t.value.trim_start_matches("Tag:").trim_start_matches("Key:").to_string();
-        // A heritage listing says what is protected, not what it is: "cultural
-        // property" (historic=heritage) took any listed object nearby.
-        if t.starts_with("heritage") || t == "historic=heritage" {
-            continue;
+    // The class's own tags (else its superclasses'), and all it inherits: the
+    // inherited ones are tried when the own find nothing. "Domus Áruház (Pécs)",
+    // a retail building, is building=commercial (10 December).
+    let tag_map = |rows: &[crate::wikidata::Row]| {
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        for r in rows {
+            let (Some(c), Some(t)) = (r.get("c"), r.get("tag")) else { continue };
+            let c = c.value.rsplit('/').next().unwrap_or("").to_string();
+            let t = t.value.trim_start_matches("Tag:").trim_start_matches("Key:").to_string();
+            // A heritage listing says what is protected, not what it is: "cultural
+            // property" (historic=heritage) took any listed object nearby.
+            if t.starts_with("heritage") || t == "historic=heritage" {
+                continue;
+            }
+            let v = tags.entry(c).or_default();
+            if !v.contains(&t) {
+                v.push(t);
+            }
         }
-        let v = tags.entry(c).or_default();
-        if !v.contains(&t) {
-            v.push(t);
-        }
-    }
+        tags
+    };
+    let tags = tag_map(&rows);
+    let inherited = tag_map(&all_rows);
     // A category under a thing's own category is a part of it, or stands in
     // it: its photos lie on that building, which is not it. "Relief of Béla
     // Bangha in Budapest" is under "Párbeszéd Háza", "Bust of Ágost
@@ -1190,8 +1203,11 @@ fn by_type(
         // camera took a plaque and a church).
         let cameras_only = n.object_points == 0;
         let at = n.object_coord.unwrap_or(n.coord);
-        let typed = if class_tags.is_empty() { None } else { the_one_of_type(open, &class_tags, at) }
-            .filter(|(f, d)| !cameras_only || (matches!(f.geom, Geometry::Polygon(_)) && *d <= TYPE_POINT_RADIUS_M));
+        let near = |(f, d): &(&Feature, f64)| !cameras_only || (matches!(f.geom, Geometry::Polygon(_)) && *d <= TYPE_POINT_RADIUS_M);
+        let all_tags: Vec<String> = specific.iter().flat_map(|(q, _)| inherited.get(q).into_iter().flatten().cloned()).collect();
+        let typed = (!class_tags.is_empty()).then(|| the_one_of_type(open, &class_tags, at)).flatten().filter(near).or_else(|| {
+            (all_tags.len() > class_tags.len()).then(|| the_one_of_type(open, &all_tags, at)).flatten().filter(near)
+        });
         if let Some((f, d)) = typed {
             let class = specific.iter().find(|(q, _)| tags.contains_key(q)).map(|(_, l)| l.clone()).unwrap_or_default();
             out.push((i, f.osm, d, class));
@@ -1216,19 +1232,21 @@ fn by_type(
         }
     }
     // One object found by type for several categories is the closest one's:
-    // the war memorial at 0 m, not the Peace Tree 10 m off (Sopron).
+    // the war memorial at 0 m, not the Peace Tree 10 m off (Sopron). At a tie
+    // each is offered and the mapper picks: the granary in Pécs holds the
+    // Gosztonyi Lapidarium and the Granary Visitor Centre.
+    // Only matches by type compete: the building holding a category's photos
+    // (its reason has a colon) is a weaker claim and does not push one out.
+    let by_building = |c: &String| c.contains(':');
     let mut best: HashMap<OsmRef, f64> = HashMap::new();
-    for (_, o, d, _) in &out {
+    for (_, o, d, c) in &out {
+        if by_building(c) {
+            continue;
+        }
         let e = best.entry(*o).or_insert(f64::INFINITY);
         *e = e.min(*d);
     }
-    let firsts: HashMap<OsmRef, usize> = out.iter().fold(HashMap::new(), |mut m, (_, o, d, _)| {
-        if *d == best[o] {
-            *m.entry(*o).or_insert(0) += 1;
-        }
-        m
-    });
-    out.retain(|(_, o, d, _)| *d == best[o] && firsts[o] == 1);
+    out.retain(|(_, o, d, c)| by_building(c) || *d == best[o]);
     out
 }
 

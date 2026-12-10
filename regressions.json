@@ -41,6 +41,11 @@
     { "row": 89, "area": "r575380", "category": "Ferencesek utcája, Pécs", "not_object": "w690500528", "note": "a road is no building for the building rule" },
     { "row": 89, "area": "r575380", "category": "Saint Elisabeth of Hungary church in Pécs-Kertváros", "object": "w361223737", "note": "camera locations only: an outline within 30 m" },
     { "row": 90, "area": "r575380", "category": "Pécs Bus Station", "existing": "Q138835511", "note": "the item already on its building, which has no Commons category" },
+    { "row": 94, "area": "r575380", "category": "Domus Áruház (Pécs)", "object": "w31765057", "note": "inherited tags when the own find nothing (building=commercial)" },
+    { "row": 94, "area": "r575380", "category": "Keleti Városrészi Óvoda Dr. Majorossy Imre Utcai Tagóvodája", "object": "w256201055", "note": "cultural property is no class: the building rule applies" },
+    { "row": 94, "area": "r575380", "category": "Gosztonyi Lapidarium", "object": "w204662559", "note": "a building-rule claim does not push out a type match" },
+    { "row": 94, "area": "r575380", "category": "Granary Visitor Centre (Pécs)", "object": "w204662559", "note": "the building holding its photos, beside the lapidarium's claim" },
+    { "row": 94, "area": "r1078442", "category": "Corpus 1993 by Lajos Velekei József in Veszprém", "not_object": "n7803624850", "note": "camera only: not the street musician statue" },
     { "row": 84, "area": "r1372090", "category": "Local bus station, Salgótarján", "object": "n1843906473", "note": "P4224 = bus station added to Bus stations in Hungary (Q27763740)" }
   ]
 }
