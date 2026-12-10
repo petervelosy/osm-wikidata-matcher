@@ -243,12 +243,19 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
 
 #[tauri::command]
 async fn analyze(app: AppHandle, relation_id: i64, radius_m: Option<f64>, lang: Option<String>, by_name: bool) -> Result<Session, String> {
-    let (status, pbf, index, cache_dir) = {
+    let (status, pbf, index, cache_dir, created) = {
         let state = app.state::<Shared>();
         let s = state.lock().unwrap();
         let none = || "open an extract first".to_string();
         let pbf = s.pbf.clone().ok_or_else(none)?;
-        (status_file(&s.data_dir, &pbf), pbf, s.index.clone().ok_or_else(none)?, s.cache_dir.clone())
+        let created: Vec<String> = s
+            .decisions
+            .items
+            .iter()
+            .filter(|(_, d)| d.kind == matcher_core::DecisionKind::Created)
+            .filter_map(|(k, _)| k.strip_prefix("Category:").map(String::from))
+            .collect();
+        (status_file(&s.data_dir, &pbf), pbf, s.index.clone().ok_or_else(none)?, s.cache_dir.clone(), created)
     };
     let progress = emitter(&app);
     let opts = matcher_core::AnalyzeOptions {
@@ -256,6 +263,8 @@ async fn analyze(app: AppHandle, relation_id: i64, radius_m: Option<f64>, lang: 
         radius_m: radius_m.unwrap_or(1000.0),
         primary_lang: lang.filter(|l| !l.is_empty()),
         by_name,
+        created,
+        fresh: true,
     };
     let session = tauri::async_runtime::spawn_blocking(move || {
         matcher_core::analyze(&pbf, &index, &status, &cache_dir, &opts, &progress)
@@ -659,6 +668,13 @@ async fn josm_open_file(path: String) -> Result<(), String> {
         .map_err(err)
 }
 
+/// The current state of any OSM object, for linking an item to an object the
+/// matcher did not offer.
+#[tauri::command]
+async fn osm_object(osm: OsmRef) -> Result<Option<matcher_core::model::Feature>, String> {
+    tauri::async_runtime::spawn_blocking(move || matcher_core::live::object(osm, &[])).await.map_err(err)?.map_err(err)
+}
+
 #[tauri::command]
 async fn josm_load(objects: Vec<OsmRef>) -> Result<(), String> {
     let list = objects.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(",");
@@ -696,6 +712,7 @@ pub fn run() {
             save_josm,
             josm_share,
             josm_shared,
+            osm_object,
             upload,
             set_upload_server,
             osm_login_url,

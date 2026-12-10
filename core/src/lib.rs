@@ -2,6 +2,7 @@ pub mod commons;
 pub mod oauth;
 pub mod export;
 pub mod geom;
+pub mod live;
 pub mod matching;
 pub mod model;
 pub mod models;
@@ -101,6 +102,14 @@ pub struct AnalyzeOptions {
     /// Also look up every OSM name in the area on Wikidata, for items with no
     /// location claims at all. Slow (a minute for a city) and low-yield.
     pub by_name: bool,
+    /// Commons categories the mapper made items for (titles without
+    /// "Category:"): looked at even after Commons and Wikidata know the new
+    /// item, so its link to OSM stays a task until it is done.
+    pub created: Vec<String>,
+    /// Ask Wikidata, PetScan and Wikipedia afresh instead of reusing answers
+    /// up to a day old: the mapper opening an area expects today's items
+    /// (Peter, 10 December). Commons' photo locations stay kept.
+    pub fresh: bool,
 }
 
 pub fn analyze(
@@ -119,8 +128,26 @@ pub fn analyze(
         status::apply_to_index(&mut index, &st);
         status::apply_to_features(&mut features, &st);
     }
+    // The area's own edits since the extract, whole: new objects, names and
+    // tags, which the status file does not follow. OSM is a third-party
+    // service here too; the analysis goes on with the extract without it.
+    if opts.fresh {
+        if let Some(since) = pbf::header_secs(pbf_path) {
+            match live::area_edits(&area, since, &features, progress) {
+                Ok(edits) => {
+                    edits.apply(&mut features);
+                    edits.apply_to_index(&mut index);
+                    report(progress, &format!("{} OSM edits since the extract taken in", edits.edited.len()), None);
+                }
+                Err(e) => report(progress, &format!("OSM edits since the extract skipped ({e})"), None),
+            }
+        }
+    }
     let index = &index;
-    let sparql = wikidata::Sparql::new(Some(cache_dir.to_path_buf()))?;
+    let mut sparql = wikidata::Sparql::new(Some(cache_dir.to_path_buf()))?;
+    if opts.fresh {
+        sparql.max_age = std::time::Duration::ZERO;
+    }
     let lang = opts.primary_lang.clone().unwrap_or_else(|| guess_language(&area, &features, &sparql));
     let mut langs = vec![lang.clone()];
     for l in ["en", "de"] {
@@ -134,7 +161,7 @@ pub fn analyze(
     report(progress, "Looking up vehicle models", None);
     tag_suggestions.extend(models::find(&features, &sparql, &langs)?);
     // Commons is a third-party service here; the analysis goes on without it.
-    let commons = commons::category_links(&features, &area, &wd.items, &lang, &sparql, progress).unwrap_or_else(|e| {
+    let commons = commons::category_links(&features, &area, &wd.items, &lang, &opts.created, &sparql, progress).unwrap_or_else(|e| {
         report(progress, &format!("Commons categories skipped ({e})"), None);
         Default::default()
     });

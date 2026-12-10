@@ -129,17 +129,43 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
 - **Name:** IDF-weighted word similarity, common words of the area weigh less (`NameScorer`). Measured fix for
   "Soproni Múzeum" matching the wrong museum.
 - **Type:** the item's class tags (P1282 along P279*) against the object's tags. Any `place=*` fits any place;
-  hill and peak are one; `route=bus` matches `route_master=bus`.
+  hill and peak are one; `route=bus` matches `route_master=bus`. A thing out of use is still that thing:
+  `disused:`, `abandoned:` and `was:` prefixes fit (`disused:tourism=hotel` for a hotel; wiki: Lifecycle prefix;
+  Hungary: 247 `disused:tourism`, 4,591 `disused:amenity`), `demolished:` and `removed:` do not. A building built
+  as one fits less (0.8): `building=hotel` for `tourism=hotel`; a full fit let IntercityHotel Budapest's building
+  outline tie with the hotel mapped beside it (catalogue 65). Rolling stock (Q1414135 and everything
+  under it), which no class on Wikidata gives OSM tags, fits `historic=locomotive` and `historic=railway_car`
+  (`ROOT_TAGS`), so an engine on display is found by its number: `ref=A21 052` is the item "A21 052"
+  (catalogue 70).
+- **"Former" words:** a name beginning with one ("Az egykori Karancs Szálló", "The former Royal Hotel"; per
+  language in `names.json`) is also compared without it, and the better score counts, so "Volt egyszer egy
+  Hangulat" (a pub) loses nothing. Hungary: 1,184 names begin with "(az) egykori" or "(a) volt", 30 of them on
+  objects with an item (catalogue 65).
 - **Ruins:** Hungary maps a ruined church or monastery as `historic=ruins` or `historic=archaeological_site` with
   `ruins=church|monastery|castle` (taginfo, Nov 2026: 2,238 `ruins=*`, 944 `historic=ruins`, 710
   `historic=archaeological_site`; only 3 `ruins:amenity`). For items of structures, archaeological sites, ruins,
   and dissolved settlements, such an object fits fully when `ruins=*` names the item's kind (`ruins=church` for
   `building=church`), otherwise like a generic building (0.6). A living quarter does not fit a ruin (Tettye,
   Pécs, picked up "Tettyei rom").
+- **Same subject:** an object whose `subject:wikidata` holds a value of the item's "commemorates" (P547) counts
+  as a 0.85 name when the type fits at least as a generic building (≥ 0.6), like a ref in the name. Items
+  without coordinates also take such objects into their pool, whatever their name: December 8. emlékmű
+  (Q142434719, Salgótarján) and "1956.December 8-i sortűz emlékhelye" (n1843539390, `subject:wikidata=Q27502491`,
+  the 1956 volley) share no name a matcher would trust. Two things commemorating the same event in the same
+  place are rarely different, so the match may be suggested (Peter, 10 December). Only P547: "depicts" (P180)
+  and "main subject" (P921) are what a statue shows, and many statues of one saint stand in one town.
 - **Score:** with a distance `0.55 name + 0.25 type + 0.20 exp(-d/80 m)`; without, `0.6 name + 0.25 type
   + 0.15 address`. Wikidata pointing at the object scores 1; the same Wikipedia article adds 0.4.
 - **Suggested** when the best is ≥ 0.7 and leads the second by ≥ 0.12, the item was not found by name only, and
-  no likely duplicate stands nearby (§ 2.6). Otherwise *Unsure*.
+  no likely duplicate stands nearby (§ 2.6). Otherwise *Unsure*. A rival inside the best candidate's outline
+  (polygon), with a lower name score and no better type, is a part of the whole and does not count as the second:
+  the flagpole node "Országzászló" inside the memorial site r22921105 "Országzászló Emlékhely" (0.88 against 0.99,
+  Salgótarján; catalogue 72). A same-named building inside its grounds still counts (equal name score).
+- **Entered by the mapper:** any item not yet on OSM (not linked, not set aside) can be linked to an object the
+  matcher did not offer: node, way or relation and its id, or a pasted openstreetmap.org link. The app reads it
+  from the OSM API (`live::object`, with its shape; a route_master's from its routes) and adds it as a candidate
+  marked "entered", with its distance from the item's point and any wikidata it already has. It is shown on the
+  map and in the list before anything is linked; Link then works as for any candidate (Peter, 10 December).
 - **Shared suggestions:** when one object is the clear pick for several items (two statues of the same saint),
   only the far better item stays suggested (`demote_shared_suggestions`).
 
@@ -171,8 +197,14 @@ the Roman town onto the modern one (Sopron's node has `name:la=Scarbantia`).
 
 ### 2.7 Lines
 
-- A line is matched to its `route_master`; the direction routes under a matched master are dropped from the
-  candidates (`drop_routes_under_masters`).
+- A line is matched to its `route_master`, never to one direction or to the directions together: a direction
+  route that is a candidate moves up to its master (`lift_to_masters`), even when only the routes carry the
+  `ref` (Salgótarján's masters have `name=4` and no `ref`; all 27 lines there went on routes, catalogue 66). A
+  master that already carries another item is left alone. Only a direction route moves, and only to its own line's
+  master: the master's `ref`, or its `name` without one, equals the route's `ref` (Budapest's 87A routes sit in
+  the master of 87; Salgótarján's "63-63S" holds the masters of 63 and 63S). A route under two masters goes to the
+  one with its own `ref`. The direction routes under a matched master are
+  dropped from the candidates (`drop_routes_under_masters`).
 - Where OSM has no master (Pécs), the direction routes with the same `route` and `ref` are offered together.
 - A `ref` appearing in the item's name ("13-as busz", `ref=13`) counts as a 0.85 name match, only with a fitting
   type. One-character refs ("7") are allowed.
@@ -421,7 +453,8 @@ The categories of § 4.6 are things that could have a Wikidata item. Those place
 them on OSM), unless an item may exist already (§ 4.8):
 
 - **Asked:** besides the categories sharing a rarer word with the area's OSM names, those whose title names the
-  area's category ("Old prison building in Szombathely", which nothing on OSM is named like). Szombathely: 715
+  area's category ("Old prison building in Szombathely", which nothing on OSM is named like), in brackets too:
+  "A21 052 (Salgótarján)" (catalogue 69; until then the brackets were dropped first, against the rule). Szombathely: 715
   without an item under its category, many of them villages' churches five levels down. Sopron: 957, of which 543
   name the town; 799 asked instead of 384, about 4 minutes the first time at 200 requests a minute, then kept 30
   days.
@@ -451,10 +484,14 @@ them on OSM), unless an item may exist already (§ 4.8):
     form says so (Szombathely: 10 of 162; Sopron: 59 of 266). The map shows the object location as a filled dot
     and the camera locations as hollow rings;
   - located in (P131): the area's item;
+  - country (P17): the area item's own country, its preferred statement, else its normal one (Sopron: Hungary,
+    not its normal Austria-Hungary), asked from Wikidata when the item is created. Wikidata's constraints want a
+    country beside every P131 (catalogue 63);
   - street address (P6375): from a house's title;
   - instance of (P31): the mapper's choice. Offered: building for a house and street for a street, read from the
     title; the parent categories' "category contains" (P4224), minus human (Szombathely: 26 of 167); or a search
-    of Wikidata.
+    of Wikidata, in the area's language (which finds English words too), its results named in English like the
+    rest of the app (catalogue 64).
 - **Created** by the app with the mapper's Wikidata account (7 December; until then through QuickStatements,
   which stopped on maxlag, catalogue 60). Login is OAuth 2 with PKCE on meta.wikimedia.org, the app a public
   client; the token is kept in the Keychain and renewed with its refresh token. *Create on Wikidata* needs a label
@@ -475,7 +512,10 @@ them on OSM), unless an item may exist already (§ 4.8):
   item is a decision *created*; its OSM link becomes a row of *Link OSM to Wikidata*, marked *new*, where *Link*
   gives the matched OSM objects `wikidata` and `wikimedia_commons`. Nothing is linked on OSM without that step.
 - **Already linked:** the analysis asks Wikidata the same for every category; PetScan's answer may be a day old,
-  and items made since are left out.
+  and items made since are left out, except the mapper's own: categories with a decision *created* are always
+  looked at, whatever PetScan and Wikidata say, so the OSM link stays a row until it is done. Without this the
+  new item was on no list for a day or more: gone from Commons' categories without an item, and not yet in the
+  area's items, whose query is kept 24 hours and asked of QLever's copy of Wikidata (Üvegfúvók, catalogue 67).
 
 Left for the mapper: people whose graves are photographed ("Ödön Bozzay") and events without a year in brackets
 ("Savaria Történelmi Karnevál") come through; *Not this one* drops them.
@@ -520,6 +560,17 @@ tabs side by side did not fit a phone.
 - Runs when an extract is opened as well as on "Update status", so edits made since it was cut count from the
   start, whichever computer made them.
 - The objects exported from this app are also checked on the OSM API and go into `recent` with the time of asking.
+- **The area's edits, whole.** The status file keeps only link tags, so objects mapped, renamed or retagged since
+  the extract stayed invisible until the next extract (Peter, 10 December: a memorial area mapped the day before,
+  a renamed plaque, two locomotives retagged from `historic=memorial`). So every analysis in the app
+  (`AnalyzeOptions::fresh`; `--fresh` in the CLI) also asks the OSM API for the changesets closed after the
+  extract's data time whose bounding box meets the area's (100 per call, at most 1,000), downloads each, and
+  keeps every element's newest version made after that time (`live::area_edits`). Nodes are placed by their own
+  position; ways by a node in the downloads or, failing that, by asking for their first node; relations by a
+  member in the area or among the edits (at most 30 others are fetched whole to see). Changed ways and relations
+  are read with `/full` for their shape. Every edited element replaces the extract's copy; deleted or untagged
+  ones drop out, and their wikidata links in the index follow. Salgótarján on the 8 December extract: 32
+  changesets, 4,843 elements, about 30 s. If OSM cannot be reached the analysis goes on with the extract.
 - Overpass is not used (Peter: its slowness is why this tool exists).
 - Saved as `<name>.status.json` and applied to every analysis of it: the app keeps it in its data folder
   (`status/`), because the sandbox lets it read the picked extract but not write next to it; the CLI keeps it next
@@ -553,8 +604,17 @@ tabs side by side did not fit a phone.
 
 - **Wikipedia language:** among the country's official languages, the one whose `name:xx` is most frequent in the
   area. Wikidata lists minority languages as official (German for Hungary), which gave `de` for Pécs.
-- **QLever:** UNION queries are slow; labels, aliases and descriptions are separate queries. Responses are cached
-  for 24 h; transport errors and 429/5xx are retried with backoff.
+- **QLever:** UNION queries are slow; labels, aliases and descriptions are separate queries. Transport errors and
+  429/5xx are retried with backoff.
+- **Fresh answers:** an analysis in the app asks Wikidata (QLever, else query.wikidata.org), PetScan and Wikipedia
+  afresh: the mapper opening an area expects the items made or changed yesterday (Peter, 10 December; A21 052's
+  new P131 was missing for a day). Answers are still saved, and used when both Wikidata services fail, with a
+  note. Commons' photo locations and parent categories stay kept for 30 days, being slow to ask and slow to
+  change; Commons categories asked when an item is opened, a day. The CLI reuses answers up to a day old unless
+  given `--fresh` (catalogue 68). QLever's copy of Wikidata itself is updated about daily.
+- **Wikipedia, Commons and Wikidata APIs:** an answer with an `error` body is never kept, and one kept by an
+  earlier version is asked again; maxlag, "too busy" (GeoData runs on the search cluster) and `ratelimited` are
+  retried like 429 (catalogue 62).
 - **No machine translation:** an item labelled only in another language ("Saint George Orthodox Church
   (Pomáz)", "Church of St. George, Somberek", the Esperanto church items) shares no name word with "Szent
   György-templom". Matching stays fast and cheap: such an item still gets a candidate from a fitting type within
@@ -626,3 +686,16 @@ tabs side by side did not fit a phone.
 | 59 | Józsefváros could not be found, Erzsébetváros could (30 November) | the search read only `name`; both districts are named by number ("VIII. kerület") with the quarter's name as `alt_name`, and Erzsébetváros has an extra admin_level 10 relation under that name | other names are indexed and searched (§ 2.0); index version 3 | `pbf::tests::districts_are_found_by_their_other_names`; `bme boundaries` for Józsefváros, 8th district, Erzsébetváros |
 | 60 | Creating an item failed with maxlag, even a single one, and *Check Wikidata* then said it was not there (Bust of István Moóri, 6 December) | QuickStatements gives up on Wikidata's maxlag answer; the check was right: no item had been made (Wikidata, searched every way, had none, and the category was unconnected on Commons). QuickStatements makes an item in one edit, so nothing was half made | the app makes the item itself in one `wbeditentity` call (§ 4.7), without maxlag (row 61) | `wikimedia::tests::a_new_item_has_everything_the_batch_had` |
 | 61 | The first edit by the app itself was refused for 5 minutes: "Waiting for wdqs1014: 1265.8 seconds lagged" (7 December) | every edit carried `maxlag=5`, and Wikidata counts the query service's lag in maxlag: 21 minutes behind, so no edit would have gone through for as long as that lasted | interactive edits carry no maxlag (Manual:Maxlag parameter: interactive tasks, where a user waits for the result, may omit it); a busy answer (429, 5xx) is still waited through | `wikimedia::edit`; the next create on the same lag |
+| 62 | VIII. and XI. kerület had no Wikipedia articles at all (8 December); the app showed no article points there | GeoData answered "Search is currently too busy" (`cirrussearch-too-busy-error`) with status 200; the error body was kept in the cache and read as an answer with no pages, so the areas stayed empty for as long as it was kept. 14 such answers were in the cache, the oldest from 23 November | error bodies are never kept, cached ones are asked again, "too busy" and `ratelimited` are retried; when the retries run out, the articles are skipped with a message instead of silently | manual: `bme articles` r1606100 r221998 before and after: 0 → 213 and 0 → 181 articles |
+| 63 | A created item got Wikidata's warning "An entity with located in the administrative territorial entity should also have a statement country" (9 December) | the app gave new items P131 and no P17, as the QuickStatements batch had | the item also gets the area's country (P17), read from the area's item: preferred, else normal, never deprecated | `wikimedia::tests::a_new_item_has_everything_the_batch_had`; `country_of_test_areas` (ignored, asks Wikidata): Sopron → Hungary, not Austria-Hungary; VIII. kerület → Hungary |
+| 64 | *Instance of* offered "szobor", "emlékmű" in an English app (9 December) | the class search asked Wikidata for labels in the area's language (`uselang=hu`); the classes from parent categories were already English | the search still matches in the area's language, the labels come in English (`uselang=en`) | tried on Wikidata: "szobor" → sculpture, group of sculptures; "memorial" with `language=hu` → memorial |
+| 65 | Hotel Karancs (Q141535302) not suggested on its building, "Az egykori Karancs Szálló" (10 December) | the class ("former hotel" → `tourism=hotel`) did not fit `building=hotel` + `disused:tourism=hotel`, and "Az egykori" ("the former") lowered the name to 66 %: score 0.56 | lifecycle prefixes fit, a `building=` of the class's value fits at 0.8 (at 1 it tied IntercityHotel Budapest's building outline with its hotel); names are also compared without a leading "former" word (`names.json` `former_words`: hu, de, en) | `matching::tests` (type: disused, building, not demolished), `language_examples` (kind former); Salgótarján: Q141535302 suggested, 1.00; all test areas compared before and after |
+| 66 | A bus line went on its direction routes although it has a route master (Salgótarján 4-es busz, r8357152; 10 December) | the item was found by `ref`, which only the routes carry; the master has `name=4` only | a candidate route moves up to its route master, unless the master has another item | `matching::tests::a_line_goes_on_its_route_master`; Salgótarján: all 27 bus lines now on their masters |
+| 67 | Üvegfúvók (Q142434678), made into an item in the app, could not be put on OSM (10 December) | the OSM-link row needs the category among the Commons finds, which keep only categories without an item; the item itself was not yet among the area's items (query kept 24 h, QLever's copy) | categories with a decision *created* are always looked at (`AnalyzeOptions::created`; the CLI reads them with `--decisions <app data dir>`) | Salgótarján with Peter's decisions: 105 categories instead of 91, Üvegfúvók on n5286854377 |
+| 68 | Opening Salgótarján on a new extract did not show items made or changed the day before (A21 052 with its new P131; 10 December) | every Wikidata, PetScan and Wikipedia answer was reused for 24 hours, whatever the extract | the app's analysis asks them afresh (`AnalyzeOptions::fresh`); kept answers only when both Wikidata services fail; Commons photo data still kept | Salgótarján with an empty cache: A21 052 and MÁV 377-210 come in through P131 |
+| 69 | "A21 052 (Salgótarján)" was never asked about (10 December) | a title must share a rarer word with the area or name the place; "A21" is short, "052" a number, and the place was in brackets, which were dropped before the check (the comment said they counted) | the brackets count for naming the place | categories offered to create, before → after: Sopron 261 → 299, Pécs 189 → 222, Veszprém 143 → 151, Salgótarján 91 → 103, Nőtincs 0 → 1, the rest unchanged; the new ones are statues, reliefs, fountains, gates and houses, and some bus lines ("Bus line 3 (Pécs)"), whose items exist without a Commons link: left to the mapper |
+| 70 | The locomotives MÁV 377-210 and A21 052 found no candidate though OSM has `historic=locomotive` + `ref=377.210` / `ref=A21 052` (10 December) | no class up their tree has OSM tags on Wikidata, so the type never fitted and a ref in the name did not count | rolling stock fits `historic=locomotive` and `historic=railway_car`; the ref then counts as a 0.85 name | Salgótarján: classes "tank locomotive", "Rába M 033" now carry the tags; the nodes' new tags (9 December) are after the 8 December extract; they reach the analysis through the area's changesets (catalogue 71) |
+| 71 | Országzászló Emlékhely, Millenniumi tabló, A21 052 and MÁV 377-210 showed no OSM object though Peter had mapped, renamed or retagged them the day before (10 December) | the status since the extract follows only link tags; the new relation r22921105, the new name of n3469960224 and the new `historic=locomotive` of the two nodes were not seen | the area's changesets since the extract are read from the OSM API and their elements replace the extract's (§ 5) | Salgótarján: all four now have the object as candidate; three suggested |
+| 72 | Országzászló Emlékhely stayed unsure with its memorial area at 0.99 (10 December) | the flagpole node "Országzászló" inside the area scored 0.88, a lead of 0.11 | a less fully named rival inside the best candidate's outline does not count as the second (§ 2.4) | |
+| 73 | No way to link an item to an object the matcher did not offer (Peter, 10 December) | candidates come only from the matcher | the mapper enters node/way/relation and id, sees name, place and distance, then links (§ 2.4) | |
+| 74 | December 8. emlékmű (Q142434719) never got its node n1843539390 "1956.December 8-i sortűz emlékhelye" (10 December) | the item has no coordinates, so a candidate needs a 0.7 name; the names are too unlike | an object whose `subject:wikidata` is among the item's P547 is taken in and counts as a 0.85 name (§ 2.4); the item needs P547 = Q27502491 on Wikidata | |

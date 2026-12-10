@@ -110,6 +110,20 @@ fn main() -> Result<()> {
                 println!("Category:{c}");
             }
         }
+        "articles" => {
+            // bme articles <pbf> <relation> [--lang hu] : Wikipedia articles in the area without a Wikidata item
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
+            let lang = flag(&args, "--lang").unwrap_or_else(|| "hu".into());
+            let area = matcher_core::pbf::load_area(pbf, rel, radius(&args)?, &progress)?;
+            let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
+            let all = matcher_core::wikidata::area_article_count(&sparql, &lang, &area, &progress)?;
+            let none = matcher_core::wikidata::unconnected_articles(&sparql, &lang, &area, &progress)?;
+            eprintln!("{}: {lang}wiki, {all} articles with a point in the area, {} without an item", area.name, none.len());
+            for (t, c) in none {
+                println!("{t}\t{:.5},{:.5}", c[1], c[0]);
+            }
+        }
         "features" => {
             // bme features <pbf> <relation> key=value : objects in the area with that tag
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
@@ -129,6 +143,20 @@ fn main() -> Result<()> {
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
             let opts = matcher_core::AnalyzeOptions { relation_id: rel, radius_m: radius(&args)?, primary_lang: flag(&args, "--lang"),
                 by_name: args.iter().any(|a| a == "--by-name"),
+                // --decisions <dir>: the app's data folder, for the categories made into items there.
+                created: flag(&args, "--decisions")
+                    .map(|d| {
+                        matcher_core::Decisions::load(Path::new(&d))
+                            .0
+                            .items
+                            .into_iter()
+                            .filter(|(_, d)| d.kind == matcher_core::DecisionKind::Created)
+                            .filter_map(|(k, _)| k.strip_prefix("Category:").map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                // As the app does; without it, answers up to a day old are reused.
+                fresh: args.iter().any(|a| a == "--fresh"),
             };
             let s = matcher_core::analyze(pbf, &ix, &matcher_core::status::status_path(pbf), &cache_dir(), &opts, &progress)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -248,7 +276,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        _ => bail!("usage: bme boundaries <pbf> [filter] | bme match <pbf> <relation> | bme export <pbf> <relation> <out.osm>"),
+        _ => bail!("usage: bme boundaries <pbf> [filter] | bme match <pbf> <relation> [--decisions <app data dir>] [--fresh] | bme export <pbf> <relation> <out.osm> | bme articles <pbf> <relation> [--lang xx]"),
     }
     Ok(())
 }

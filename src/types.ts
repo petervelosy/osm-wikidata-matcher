@@ -82,6 +82,8 @@ export interface Candidate {
   matched_name: string | null;
   type_score: number;
   reasons: string[];
+  /** Entered by the mapper (type and id), not found by the matcher. */
+  manual?: boolean;
 }
 
 export interface ProposedTag {

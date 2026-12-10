@@ -1085,6 +1085,7 @@ mod tests {
                         }
                     }
                     "borrowed" => names_a_street(&e.name),
+                    "former" => crate::names::without_former(&e.name) == Some(crate::text::normalize(&want)),
                     k => panic!("unknown kind {k}"),
                 };
                 if !ok {
@@ -1092,6 +1093,7 @@ mod tests {
                         "street" => format!("{:?}", name_lookups(&e.name, true)),
                         "museum" => format!("{:?}", museum_person(&e.name)),
                         "other" => format!("{:?}", name_lookups(&e.name, false)),
+                        "former" => format!("{:?}", crate::names::without_former(&e.name)),
                         _ => "not a street".into(),
                     };
                     wrong.push(format!("{} {:?}: want {want:?} {source:?}, got {got}", l.code, e.name));
@@ -1151,6 +1153,7 @@ mod tests {
             geom: Geometry::Line(vec![[16.59, 47.68], [16.6, 47.69]]),
             ends: None,
             street_ways,
+            routes: Vec::new(),
         }
     }
 

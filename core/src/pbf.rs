@@ -98,7 +98,7 @@ fn is_meta_key(k: &str) -> bool {
         || k.starts_with("note:")
 }
 
-fn meaningful(tags: &Tags) -> bool {
+pub(crate) fn meaningful(tags: &Tags) -> bool {
     tags.keys().any(|k| !is_meta_key(k))
 }
 
@@ -147,6 +147,16 @@ pub fn header_bbox(path: &Path) -> Option<(f64, f64, f64, f64)> {
         let b = h.bbox()?;
         // osmpbf's docs swap top and bottom; order them here.
         return Some((b.bottom.min(b.top), b.left.min(b.right), b.bottom.max(b.top), b.left.max(b.right)));
+    }
+    None
+}
+
+/// The extract's data time in Unix seconds.
+pub fn header_secs(path: &Path) -> Option<i64> {
+    let mut reader = BlobReader::from_path(path).ok()?;
+    let blob = reader.next()?.ok()?;
+    if let Ok(BlobDecode::OsmHeader(h)) = blob.decode() {
+        return h.osmosis_replication_timestamp();
     }
     None
 }
@@ -517,15 +527,12 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
                 acc.members.insert(w.id(), pts.clone());
             }
             let tags = tags_of(&e);
-            if !meaningful(&tags) || pts.len() < 2 {
+            if !meaningful(&tags) {
                 return;
             }
-            let line: Vec<Coord> = pts.iter().map(|p| p.1).collect();
-            let closed = refs.len() >= 4 && refs.first() == refs.last() && pts.len() == refs.len();
-            let linear = tags.contains_key("highway") || tags.contains_key("barrier") || tags.contains_key("railway");
-            let area_yes = tags.get("area").map(|s| s.as_str()) == Some("yes");
-            let g = if closed && (!linear || area_yes) { Geometry::Polygon(vec![line]) } else { Geometry::Line(line) };
-            acc.features.push(make_feature(OsmRef::way(w.id()), tags, g, Some((refs[0], *refs.last().unwrap()))));
+            if let Some(g) = way_geometry(&tags, &refs, &pts) {
+                acc.features.push(make_feature(OsmRef::way(w.id()), tags, g, Some((refs[0], *refs.last().unwrap()))));
+            }
         },
         |mut a, b| {
             a.features.extend(b.features);
@@ -551,32 +558,10 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
             parents.push((id, r));
             continue;
         }
-        let parts: Vec<Vec<(i64, Coord)>> = r.ways.iter().filter_map(|(w, _)| ways.members.get(w).cloned()).collect();
+        let parts: Vec<(Vec<(i64, Coord)>, &str)> =
+            r.ways.iter().filter_map(|(w, role)| ways.members.get(w).map(|p| (p.clone(), role.as_str()))).collect();
         let pts: Vec<Coord> = r.nodes.iter().filter_map(|n| coords.get(n).copied()).collect();
-        if parts.is_empty() && pts.is_empty() {
-            continue;
-        }
-        let is_mp = matches!(r.tags.get("type").map(|s| s.as_str()), Some("multipolygon" | "boundary"));
-        let g = if is_mp {
-            let outer: Vec<Vec<(i64, Coord)>> = r
-                .ways
-                .iter()
-                .filter(|(_, role)| role != "inner")
-                .filter_map(|(w, _)| ways.members.get(w).cloned())
-                .collect();
-            let (rings, open) = geom::assemble_rings(outer);
-            if !rings.is_empty() && open.is_empty() {
-                Geometry::Polygon(rings)
-            } else {
-                Geometry::Lines(parts.iter().map(|p| p.iter().map(|c| c.1).collect()).collect())
-            }
-        } else if !parts.is_empty() {
-            Geometry::Lines(parts.iter().map(|p| p.iter().map(|c| c.1).collect()).collect())
-        } else if pts.len() == 1 {
-            Geometry::Point(pts[0])
-        } else {
-            Geometry::Lines(vec![pts])
-        };
+        let Some(g) = relation_geometry(&r.tags, parts, pts) else { continue };
         rel_lines.insert(id, as_lines(&g));
         let street = r.tags.get("type").map(|s| s.as_str()) == Some("street");
         let mut f = make_feature(OsmRef::relation(id), r.tags, g, None);
@@ -596,7 +581,12 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
                 continue;
             }
             rel_lines.insert(id, lines.clone());
-            features.push(make_feature(OsmRef::relation(id), r.tags, Geometry::Lines(lines), None));
+            let master = r.tags.get("type").map(|s| s.as_str()) == Some("route_master");
+            let mut f = make_feature(OsmRef::relation(id), r.tags, Geometry::Lines(lines), None);
+            if master {
+                f.routes = r.rels.clone();
+            }
+            features.push(f);
         }
         parents = waiting;
     }
@@ -606,7 +596,7 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
     Ok(features)
 }
 
-fn as_lines(g: &Geometry) -> Vec<Vec<Coord>> {
+pub(crate) fn as_lines(g: &Geometry) -> Vec<Vec<Coord>> {
     match g {
         Geometry::Point(c) => vec![vec![*c]],
         Geometry::Line(l) => vec![l.clone()],
@@ -614,17 +604,56 @@ fn as_lines(g: &Geometry) -> Vec<Vec<Coord>> {
     }
 }
 
-fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)>) -> Feature {
+/// A way's shape: closed ways are areas unless they are lines by nature
+/// (highways, barriers, railways without area=yes). `pts` are the nodes
+/// found, which may be fewer than `refs` at the edge of the extract.
+pub(crate) fn way_geometry(tags: &Tags, refs: &[i64], pts: &[(i64, Coord)]) -> Option<Geometry> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let line: Vec<Coord> = pts.iter().map(|p| p.1).collect();
+    let closed = refs.len() >= 4 && refs.first() == refs.last() && pts.len() == refs.len();
+    let linear = tags.contains_key("highway") || tags.contains_key("barrier") || tags.contains_key("railway");
+    let area_yes = tags.get("area").map(|s| s.as_str()) == Some("yes");
+    Some(if closed && (!linear || area_yes) { Geometry::Polygon(vec![line]) } else { Geometry::Line(line) })
+}
+
+/// A relation's shape from its member ways (with roles) and nodes: rings for
+/// a complete multipolygon, else its parts as lines, else its nodes.
+pub(crate) fn relation_geometry(tags: &Tags, parts: Vec<(Vec<(i64, Coord)>, &str)>, pts: Vec<Coord>) -> Option<Geometry> {
+    if parts.is_empty() && pts.is_empty() {
+        return None;
+    }
+    let lines = || parts.iter().map(|p| p.0.iter().map(|c| c.1).collect()).collect();
+    let is_mp = matches!(tags.get("type").map(|s| s.as_str()), Some("multipolygon" | "boundary"));
+    Some(if is_mp {
+        let outer: Vec<Vec<(i64, Coord)>> = parts.iter().filter(|(_, role)| *role != "inner").map(|p| p.0.clone()).collect();
+        let (rings, open) = geom::assemble_rings(outer);
+        if !rings.is_empty() && open.is_empty() {
+            Geometry::Polygon(rings)
+        } else {
+            Geometry::Lines(lines())
+        }
+    } else if !parts.is_empty() {
+        Geometry::Lines(lines())
+    } else if pts.len() == 1 {
+        Geometry::Point(pts[0])
+    } else {
+        Geometry::Lines(vec![pts])
+    })
+}
+
+pub(crate) fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option<(i64, i64)>) -> Feature {
     let bbox = match &geom {
         Geometry::Point(c) => geom::bbox_of([c]),
         Geometry::Line(l) => geom::bbox_of(l.iter()),
         Geometry::Polygon(rs) | Geometry::Lines(rs) => geom::bbox_of(rs.iter().flatten()),
     };
     let center = geom::center_of(&geom);
-    Feature { osm, tags, center, bbox, geom, ends, street_ways: Vec::new() }
+    Feature { osm, tags, center, bbox, geom, ends, street_ways: Vec::new(), routes: Vec::new() }
 }
 
-fn touches_area(f: &Feature, area: &Area) -> bool {
+pub(crate) fn touches_area(f: &Feature, area: &Area) -> bool {
     let inside = |c: Coord| area.contains(c);
     if inside(f.center) {
         return true;

@@ -3,6 +3,7 @@
     {
       "code": "hu",
       "name": "Hungarian",
+      "former_words": ["az egykori", "egykori", "a volt"],
       "street_after": ["utca", "út", "útja", "tér", "tere", "köz", "köze", "sor", "sétány", "körút", "rakpart", "lépcső", "lejtő", "dűlő", "fasor", "liget", "park", "sugárút", "udvar", "lakótelep", "telep", "határút", "árok", "kert", "híd", "átjáró", "ösvény", "parkja", "tanösvény", "körtér"],
       "road_words": ["utca", "út", "útja", "tér", "tere", "köz", "sor", "sétány", "körút", "rakpart", "fasor", "lakótelep"],
       "street_adjectives": ["utcai", "úti", "téri", "közi", "sori", "sétányi", "körúti", "rakparti", "fasori", "lakótelepi"],
@@ -18,12 +19,13 @@
         {"kind": "museum", "name": "Petőfi Sándor Emlékház és Múzeum", "person": "Petőfi Sándor"},
         {"kind": "museum", "name": "Kresz Géza Mentőmúzeum", "person": ""},
         {"kind": "other", "name": "Szent István szobor", "person": "Szent István"},
-        {"kind": "borrowed", "name": "Kodály Zoltán Utcai Óvoda"}
-      ]
+        {"kind": "borrowed", "name": "Kodály Zoltán Utcai Óvoda"},
+        {"kind": "former", "name": "Az egykori Karancs Szálló", "person": "Karancs Szálló"}]
     },
     {
       "code": "de",
       "name": "German",
+      "former_words": ["der ehemalige", "die ehemalige", "das ehemalige", "ehemalige", "ehemaliger", "ehemaliges"],
       "street_after": ["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer", "steig", "damm", "markt", "promenade", "hof"],
       "glued": ["straße", "strasse", "gasse", "platz", "weg", "allee", "ring", "brücke", "ufer"],
       "road_words": ["straße", "strasse", "gasse", "platz", "allee"],
@@ -39,12 +41,13 @@
         {"kind": "street", "name": "Mozartgasse", "person": "Mozart", "surname": true},
         {"kind": "museum", "name": "Beethoven-Haus", "person": "Beethoven", "surname": true},
         {"kind": "other", "name": "Kaiserin-Elisabeth-Denkmal", "person": ""},
-        {"kind": "borrowed", "name": "Grundschule Goethestraße"}
-      ]
+        {"kind": "borrowed", "name": "Grundschule Goethestraße"},
+        {"kind": "former", "name": "Ehemaliges Rathaus Wiesloch", "person": "Rathaus Wiesloch"}]
     },
     {
       "code": "en",
       "name": "English",
+      "former_words": ["the former", "former"],
       "street_after": ["street", "road", "avenue", "square", "lane", "drive", "boulevard", "place", "way", "court", "bridge", "crescent", "terrace", "close", "gardens"],
       "road_words": ["street", "road", "avenue", "square"],
       "museum_words": ["house", "home", "birthplace", "memorial", "collection", "cottage", "studio"],
@@ -58,8 +61,8 @@
         {"kind": "museum", "name": "The Freud Museum", "person": "Freud", "surname": true},
         {"kind": "museum", "name": "Charles Dickens Birthplace", "person": "Charles Dickens"},
         {"kind": "other", "name": "Statue of Winston Churchill", "person": "Winston Churchill"},
-        {"kind": "borrowed", "name": "Baker Street Primary School"}
-      ]
+        {"kind": "borrowed", "name": "Baker Street Primary School"},
+        {"kind": "former", "name": "The former Royal Hotel", "person": "Royal Hotel"}]
     },
     {
       "code": "nl",

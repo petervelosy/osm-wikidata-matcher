@@ -159,18 +159,28 @@ fn diff_path(seq: u64) -> String {
 
 /// An element in an .osc file.
 #[derive(Debug, PartialEq)]
-struct OscElement {
-    r: OsmRef,
+pub(crate) struct OscElement {
+    pub(crate) r: OsmRef,
     /// None when deleted.
-    tags: Option<Tags>,
-    at: Option<String>,
+    pub(crate) tags: Option<Tags>,
+    pub(crate) at: Option<String>,
+    pub(crate) version: u64,
     /// A node's (lat, lon).
-    pos: Option<(f64, f64)>,
+    pub(crate) pos: Option<(f64, f64)>,
+    /// A way's nodes.
+    pub(crate) nds: Vec<i64>,
+    /// A relation's members and their roles.
+    pub(crate) members: Vec<(OsmRef, String)>,
 }
 
-/// Every element in an .osc file.
+/// Every element in a gzipped .osc file.
 fn parse_osc(bytes: &[u8]) -> Result<Vec<OscElement>> {
-    let mut reader = quick_xml::Reader::from_reader(BufReader::new(GzDecoder::new(bytes)));
+    parse_osc_from(BufReader::new(GzDecoder::new(bytes)))
+}
+
+/// Every element in an osmChange document (a changeset's download).
+pub(crate) fn parse_osc_from(input: impl std::io::BufRead) -> Result<Vec<OscElement>> {
+    let mut reader = quick_xml::Reader::from_reader(input);
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut deleting = false;
@@ -187,11 +197,12 @@ fn parse_osc(bytes: &[u8]) -> Result<Vec<OscElement>> {
                 b"delete" => deleting = true,
                 b"create" | b"modify" => deleting = false,
                 n @ (b"node" | b"way" | b"relation") => {
-                    let (mut id, mut at, mut lat, mut lon) = (None, None, None, None);
+                    let (mut id, mut at, mut lat, mut lon, mut version) = (None, None, None, None, 0);
                     for a in e.attributes().flatten() {
                         let v = std::str::from_utf8(&a.value).ok();
                         match a.key.as_ref() {
                             b"id" => id = v.and_then(|v| v.parse::<i64>().ok()),
+                            b"version" => version = v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
                             b"timestamp" => at = v.map(String::from),
                             b"lat" => lat = v.and_then(|v| v.parse::<f64>().ok()),
                             b"lon" => lon = v.and_then(|v| v.parse::<f64>().ok()),
@@ -204,12 +215,47 @@ fn parse_osc(bytes: &[u8]) -> Result<Vec<OscElement>> {
                             b"way" => OsmRef::way(id),
                             _ => OsmRef::relation(id),
                         };
-                        let el = OscElement { r, tags: (!deleting).then(Tags::new), at, pos: lat.zip(lon) };
+                        let el = OscElement {
+                            r,
+                            tags: (!deleting).then(Tags::new),
+                            at,
+                            version,
+                            pos: lat.zip(lon),
+                            nds: Vec::new(),
+                            members: Vec::new(),
+                        };
                         if empty {
                             out.push(el);
                         } else {
                             cur = Some(el);
                         }
+                    }
+                }
+                b"nd" => {
+                    let r = e.attributes().flatten().find(|a| a.key.as_ref() == b"ref");
+                    if let (Some(c), Some(id)) = (cur.as_mut(), r.and_then(|a| std::str::from_utf8(&a.value).ok()?.parse().ok())) {
+                        c.nds.push(id);
+                    }
+                }
+                b"member" => {
+                    let (mut t, mut id, mut role) = (None, None, String::new());
+                    for a in e.attributes().flatten() {
+                        let v = std::str::from_utf8(&a.value).ok();
+                        match a.key.as_ref() {
+                            b"type" => t = v.map(String::from),
+                            b"ref" => id = v.and_then(|v| v.parse::<i64>().ok()),
+                            b"role" => role = a.unescape_value().map(|c| c.to_string()).unwrap_or_default(),
+                            _ => {}
+                        }
+                    }
+                    let r = match (t.as_deref(), id) {
+                        (Some("node"), Some(id)) => Some(OsmRef::node(id)),
+                        (Some("way"), Some(id)) => Some(OsmRef::way(id)),
+                        (Some("relation"), Some(id)) => Some(OsmRef::relation(id)),
+                        _ => None,
+                    };
+                    if let (Some(c), Some(r)) = (cur.as_mut(), r) {
+                        c.members.push((r, role));
                     }
                 }
                 b"tag" => {
@@ -395,7 +441,7 @@ fn read_planet(
 }
 
 /// "2026-11-21T10:00:00Z" -> Unix seconds.
-fn parse_iso(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso(s: &str) -> Option<i64> {
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let secs = n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?;
@@ -409,7 +455,7 @@ fn parse_iso(s: &str) -> Option<i64> {
 }
 
 /// Unix seconds -> "2026-11-21T10:00:00Z".
-fn iso(secs: i64) -> String {
+pub(crate) fn iso(secs: i64) -> String {
     let label = pbf::format_unix(secs); // "2026-11-21 10:00 UTC"
     format!("{}T{}:{:02}Z", &label[..10], &label[11..16], secs.rem_euclid(60))
 }
@@ -533,6 +579,7 @@ mod tests {
         assert_eq!(out[0].at.as_deref(), Some("2026-11-21T10:00:00Z"));
         assert_eq!(out[0].pos, Some((47.5, 19.0)));
         assert_eq!((out[1].r, out[1].tags.clone()), (OsmRef::way(2), Some(Tags::new())));
+        assert_eq!((out[1].nds.clone(), out[0].version), (vec![1], 2));
         assert_eq!((out[2].r, out[2].tags.clone()), (OsmRef::relation(3), None));
     }
 }

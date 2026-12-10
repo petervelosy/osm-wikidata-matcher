@@ -335,11 +335,6 @@ textarea:disabled {
   flex-direction: column;
 }
 
-.task-menu .task-text span {
-  color: var(--muted);
-  font-size: 12px;
-}
-
 .seg-main {
   display: flex;
   background: var(--chip);
@@ -1642,4 +1637,22 @@ body:not(.has-session) .filters {
 
 .legend {
   max-width: calc(100% - 150px);
+}
+
+/* Linking an item to an OSM object entered by type and id. */
+.pick-object {
+  margin: 10px 0;
+}
+.pick-object summary {
+  cursor: pointer;
+  color: var(--accent, #1a73e8);
+}
+.pick-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pick-row input {
+  flex: 1;
+  min-width: 0;
 }

@@ -156,8 +156,9 @@ fn commons_sitelink(category: &str) -> Value {
 }
 
 /// The whole new item, for wbeditentity: the same content the QuickStatements
-/// batch had.
-pub fn item_data(n: &NewItem) -> Result<Value> {
+/// batch had, and the area's country (P17), which Wikidata's constraints want
+/// beside every P131.
+pub fn item_data(n: &NewItem, country: Option<&str>) -> Result<Value> {
     if n.labels.values().all(|l| l.trim().is_empty()) {
         bail!("The item needs a label.");
     }
@@ -176,6 +177,9 @@ pub fn item_data(n: &NewItem) -> Result<Value> {
     }
     if let Some(a) = n.area.as_deref().filter(|a| a.starts_with('Q')) {
         claims.push(statement("P131", item_value(a)?));
+    }
+    if let Some(c) = country.filter(|c| c.starts_with('Q')) {
+        claims.push(statement("P17", item_value(c)?));
     }
     if let Some((lang, text)) = &n.address {
         claims.push(statement("P6375", json!({ "value": { "text": text, "language": lang }, "type": "monolingualtext" })));
@@ -280,9 +284,31 @@ pub fn item_of_category(category: &str) -> Option<String> {
     r["entities"].as_object()?.keys().find(|q| q.starts_with('Q')).cloned()
 }
 
+/// The country (P17) of an item: its preferred statement, else its first
+/// normal one; deprecated ones never.
+pub fn country_of(qid: &str) -> Result<Option<String>> {
+    let r: Value = client()?
+        .get(API)
+        .query(&[("action", "wbgetclaims"), ("entity", qid), ("property", "P17"), ("format", "json"), ("formatversion", "2")])
+        .send()?
+        .json()?;
+    if let Some((code, info)) = api_error(&r) {
+        bail!("Wikidata did not give {qid}'s country ({code}): {info}");
+    }
+    let claims = r["claims"]["P17"].as_array().cloned().unwrap_or_default();
+    let of_rank = |rank: &str| {
+        claims.iter().filter(|s| s["rank"] == rank).find_map(|s| s["mainsnak"]["datavalue"]["value"]["id"].as_str().map(String::from))
+    };
+    Ok(of_rank("preferred").or_else(|| of_rank("normal")))
+}
+
 /// Creates the item; returns its Q-id.
 pub fn create_item(access: &str, n: &NewItem, note: Note) -> Result<String> {
-    let data = serde_json::to_string(&item_data(n)?)?;
+    let country = match n.area.as_deref().filter(|a| a.starts_with('Q')) {
+        Some(a) => country_of(a)?,
+        None => None,
+    };
+    let data = serde_json::to_string(&item_data(n, country.as_deref())?)?;
     let summary = format!("New item for [[c:Category:{}]], made with Basilical Map Enricher", n.category);
     note("Creating the item on Wikidata…".into());
     let r = edit(access, &[("new", "item"), ("data", &data), ("summary", &summary)], note, &|| {
@@ -332,24 +358,35 @@ mod tests {
             address: Some(("hu".into(), "Erzsébet utca 2".into())),
             category: "Lenck Villa (Sopron)".into(),
         };
-        let d = item_data(&n).unwrap();
+        let d = item_data(&n, Some("Q28")).unwrap();
         // Empty and padded labels: trimmed, the empty one left out.
         assert_eq!(d["labels"], json!({ "en": { "language": "en", "value": "Lenck Villa" } }));
         assert_eq!(d["descriptions"]["hu"]["value"], "villa Sopronban");
         let props: Vec<&str> = d["claims"].as_array().unwrap().iter().map(|c| c["mainsnak"]["property"].as_str().unwrap()).collect();
-        assert_eq!(props, ["P31", "P625", "P131", "P6375", "P373"]);
+        assert_eq!(props, ["P31", "P625", "P131", "P17", "P6375", "P373"]);
         assert_eq!(d["claims"][0]["mainsnak"]["datavalue"]["value"]["numeric-id"], 811979);
         let c = &d["claims"][1];
         assert_eq!(c["mainsnak"]["datavalue"]["value"]["latitude"], 47.680124);
         assert_eq!(c["mainsnak"]["datavalue"]["value"]["longitude"], 16.587123);
         assert_eq!(c["references"][0]["snaks"]["P143"][0]["datavalue"]["value"]["id"], "Q565");
-        assert_eq!(d["claims"][3]["mainsnak"]["datavalue"]["value"], json!({ "text": "Erzsébet utca 2", "language": "hu" }));
+        assert_eq!(d["claims"][3]["mainsnak"]["datavalue"]["value"]["id"], "Q28");
+        assert_eq!(d["claims"][4]["mainsnak"]["datavalue"]["value"], json!({ "text": "Erzsébet utca 2", "language": "hu" }));
         assert_eq!(d["sitelinks"]["commonswiki"]["title"], "Category:Lenck Villa (Sopron)");
+    }
+
+    /// Asks Wikidata: `cargo test -p matcher-core -- --ignored country`.
+    #[test]
+    #[ignore]
+    fn country_of_test_areas() {
+        // Sopron (preferred Hungary, normal Austria-Hungary), Budapest VIII. kerülete.
+        for q in ["Q168648", "Q597182"] {
+            assert_eq!(country_of(q).unwrap().as_deref(), Some("Q28"), "{q}");
+        }
     }
 
     #[test]
     fn no_label_no_item() {
         let n = NewItem { class: "Q811979".into(), category: "X".into(), ..Default::default() };
-        assert!(item_data(&n).is_err());
+        assert!(item_data(&n, None).is_err());
     }
 }

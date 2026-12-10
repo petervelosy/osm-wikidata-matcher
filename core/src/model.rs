@@ -175,6 +175,9 @@ pub struct Feature {
     /// ways are left alone.
     #[serde(skip)]
     pub street_ways: Vec<i64>,
+    /// The routes of a route_master, which the line's item goes on.
+    #[serde(skip)]
+    pub routes: Vec<i64>,
 }
 
 impl Feature {

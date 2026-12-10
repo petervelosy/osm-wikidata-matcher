@@ -193,19 +193,35 @@ fn feature_names(f: &Feature) -> impl Iterator<Item = &str> {
 }
 
 /// How well the item's class tags (P1282) fit the feature: 1 specific match,
-/// 0.6 only a generic building match, 0.35 nothing known, 0 a known mismatch.
+/// 0.8 a building built as one, 0.6 only a generic building match, 0.35
+/// nothing known, 0 a known mismatch.
 fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
     if class_tags.is_empty() {
         return (0.35, None);
     }
     let mut generic = None;
+    let mut built = None;
     for t in class_tags {
         let (k, v) = match t.split_once('=') {
             Some((k, v)) => (k, Some(v)),
             None => (t.as_str(), None),
         };
-        // A line on Wikidata (route=bus) is the route_master in OSM.
-        let fv = f.tags.get(k).or_else(|| if k == "route" { f.tags.get("route_master") } else { None });
+        // A line on Wikidata (route=bus) is the route_master in OSM. A
+        // closed hotel is still the hotel: disused:tourism=hotel, and
+        // abandoned: and was: likewise (wiki: Lifecycle prefix).
+        let fv = f.tags.get(k).or_else(|| if k == "route" { f.tags.get("route_master") } else { None }).or_else(|| {
+            ["disused", "abandoned", "was"].iter().find_map(|p| f.tags.get(&format!("{p}:{k}")))
+        });
+        // Built as one: building=hotel for tourism=hotel. Less than the
+        // hotel itself, which may be mapped beside its building
+        // (IntercityHotel Budapest: tourism=hotel on the multipolygon).
+        if fv.is_none() && k != "building" {
+            if let Some(v) = v.filter(|v| *v != "*" && *v != "yes") {
+                if f.tags.get("building").is_some_and(|b| b == v) {
+                    built = Some(format!("building={v}"));
+                }
+            }
+        }
         let Some(fv) = fv else { continue };
         let v = match v {
             // Wikidata says hill where OSM maps the top as a peak.
@@ -226,9 +242,10 @@ fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
             }
         }
     }
-    match generic {
-        Some(t) => (0.6, Some(t)),
-        None => (0.0, None),
+    match (built, generic) {
+        (Some(t), _) => (0.8, Some(t)),
+        (None, Some(t)) => (0.6, Some(t)),
+        (None, None) => (0.0, None),
     }
 }
 
@@ -694,6 +711,22 @@ pub fn build_session(
     let grid = Grid::new(&features);
     let chains = Chains::new(&features);
     let by_ref: HashMap<OsmRef, usize> = features.iter().enumerate().map(|(i, f)| (f.osm, i)).collect();
+    // Route -> its route_master; under two, the one with the route's ref
+    // (Salgótarján's 63S routes are also in a master "63-63S").
+    let mut master_of: HashMap<OsmRef, usize> = HashMap::new();
+    for (i, f) in features.iter().enumerate() {
+        for r in &f.routes {
+            let route = OsmRef::relation(*r);
+            let ref_of = |j: usize| features[j].tags.get("ref").cloned();
+            let route_ref = by_ref.get(&route).and_then(|&j| ref_of(j));
+            match master_of.get(&route) {
+                Some(&m) if route_ref.is_some() && ref_of(m) == route_ref => {}
+                _ => {
+                    master_of.insert(route, i);
+                }
+            }
+        }
+    }
     // Streets mapped as a street relation are tagged on the relation only.
     let street_of = crate::model::street_relations(&features);
     // Item -> objects naming it as their operator.
@@ -716,6 +749,13 @@ pub fn build_session(
 
     let names = NameIndex::new(&features);
     let addresses = AddressIndex::new(&features);
+    // subject:wikidata -> features, for memorials found by what they commemorate.
+    let mut by_subject: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in features.iter().enumerate() {
+        for q in f.tags.get("subject:wikidata").into_iter().flat_map(|v| v.split(';')).map(str::trim) {
+            by_subject.entry(q).or_default().push(i);
+        }
+    }
     let mut by_wikidata: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, f) in features.iter().enumerate() {
         for q in f.tags.get("wikidata").into_iter().flat_map(|v| v.split(';')) {
@@ -739,6 +779,7 @@ pub fn build_session(
                     "business" | "government agency" => false,
                     "settlement" | "structure" | "archaeological site" | "ruins" | "destroyed building" => false,
                     "geographical feature" | "protected area" | "embassy" | "consulate" | "transport network" => false,
+                    "rolling stock" => false,
                     _ => true,
                 })
                 .cloned()
@@ -788,6 +829,9 @@ pub fn build_session(
             if let Some(a) = &item.address {
                 v.extend(addresses.lookup(a));
             }
+            for q in item.claims.get("P547").into_iter().flatten() {
+                v.extend(by_subject.get(q.as_str()).into_iter().flatten().copied());
+            }
             // Placed through a village, a suburb or a street: only what lies
             // there (Catholic church of village A, not of village B).
             if let Some(region) = item
@@ -834,8 +878,11 @@ pub fn build_session(
                 let addr = item.address.as_deref().is_some_and(|a| address_matches(a, f));
                 let mut best_name = (0.0, None);
                 for n in feature_names(f) {
+                    // "Az egykori Karancs Szálló" is the Karancs Szálló; the
+                    // name as written counts too ("Volt egyszer egy…" is a pub).
+                    let bare = crate::names::without_former(n);
                     for wn in &item.names {
-                        let s = scorer.similarity(wn, n);
+                        let s = bare.as_deref().map_or(0.0, |b| scorer.similarity(wn, b)).max(scorer.similarity(wn, n));
                         if s > best_name.0 {
                             best_name = (s, Some(n.to_string()));
                         }
@@ -865,6 +912,14 @@ pub fn build_session(
                 if ref_hit && best_name.0 < 0.85 {
                     best_name = (0.85, f.tags.get("ref").cloned());
                 }
+                // The item commemorates (P547) what the object's subject:wikidata
+                // names: as good as a near name, if the type fits at all
+                // (December 8. emlékmű, Salgótarján: no coordinates, a name
+                // unlike "1956.December 8-i sortűz emlékhelye").
+                let subject_hit = ts >= 0.6 && same_subject(item, f);
+                if subject_hit && best_name.0 < 0.85 {
+                    best_name = (0.85, f.name().map(String::from));
+                }
                 // From over the boundary: only the same name on a fitting object
                 // (Szanda's item found Szanda's postal-code boundary from Bercel).
                 if item.outside && !(best_name.0 >= 0.9 && ts >= 1.0) {
@@ -880,7 +935,7 @@ pub fn build_session(
                     // No distance to lean on: the name or the address has to carry it.
                     None => best_name.0 >= 0.7 || (addr && ts >= 0.6),
                 };
-                if !(pointed || wiki || plausible) {
+                if !(pointed || wiki || plausible || subject_hit) {
                     continue;
                 }
                 let mut score = match d_eff {
@@ -912,6 +967,9 @@ pub fn build_session(
                 }
                 if ref_hit {
                     reasons.push(format!("ref {} in the name", f.tags.get("ref").map(|s| s.as_str()).unwrap_or("")));
+                }
+                if subject_hit {
+                    reasons.push(format!("commemorates the same ({})", f.tags.get("subject:wikidata").map(|s| s.as_str()).unwrap_or("")));
                 }
                 reasons.push(match d {
                     Some(d) if d <= 0.0 && item.article_point.is_some() => {
@@ -952,6 +1010,7 @@ pub fn build_session(
             let db = b.distance_m.unwrap_or(f64::INFINITY);
             b.score.total_cmp(&a.score).then(da.total_cmp(&db))
         });
+        lift_to_masters(&mut cands, &features, &master_of, link_key);
         drop_routes_under_masters(&mut cands, &features, &by_ref);
         // Pieces of one street show up once, under their best piece.
         let mut seen_members: HashSet<OsmRef> = HashSet::new();
@@ -989,7 +1048,18 @@ pub fn build_session(
                     && f.name() == top.name()
                     && crate::geom::haversine_m(f.center, top.center) <= STOP_SPREAD_M
             };
-            let second = cands.iter().skip(1).find(|c| !same_stop(c)).map(|c| c.score).unwrap_or(0.0);
+            // A part inside the top candidate's outline, named less fully, is
+            // a piece of the whole: the flagpole "Országzászló" inside the
+            // memorial site "Országzászló Emlékhely" (Salgótarján).
+            let part_of_top = |c: &Candidate| {
+                let f = &features[by_ref[&c.primary]];
+                let Geometry::Polygon(rings) = &top.geom else { return false };
+                c.name_score < cands[0].name_score
+                    && c.type_score <= cands[0].type_score
+                    && f.osm != top.osm
+                    && crate::geom::polygon_contains(rings, &[], f.center)
+            };
+            let second = cands.iter().skip(1).find(|c| !same_stop(c) && !part_of_top(c)).map(|c| c.score).unwrap_or(0.0);
             // A match on the name alone is never more than a lead. Nor is one
             // whose namesake nearby already carries another item.
             // Nor is a dissolved village or monastery: whether the suburb or
@@ -1115,12 +1185,49 @@ fn demote_shared_suggestions(items: &mut [MatchItem]) {
     }
 }
 
+/// The item commemorates (P547) one of the object's subject:wikidata.
+fn same_subject(item: &WdItem, f: &Feature) -> bool {
+    let Some(subjects) = f.tags.get("subject:wikidata") else { return false };
+    let qs: Vec<&str> = subjects.split(';').map(str::trim).collect();
+    item.claims.get("P547").is_some_and(|v| v.iter().any(|q| qs.contains(&q.as_str())))
+}
+
 fn ref_matches(names: &[String], f: &Feature) -> bool {
     let Some(r) = f.tags.get("ref") else { return false };
     r.split(';').map(normalize).filter(|r| !r.is_empty()).any(|r| {
         let r = format!(" {r} ");
         names.iter().any(|n| format!(" {} ", normalize(n)).contains(&r))
     })
+}
+
+/// A line goes on its route master, never on one direction or on the
+/// directions together: Salgótarján's masters carry name=4 and no ref, so the
+/// item "4-es busz" found only the routes (10 December). A master that
+/// already carries another item is left alone.
+fn lift_to_masters(cands: &mut [Candidate], features: &[Feature], master_of: &HashMap<OsmRef, usize>, link_key: &str) {
+    for c in cands.iter_mut() {
+        // Only a direction route: Salgótarján's "63-63S" holds the masters of 63 and 63S.
+        let is_route = features.iter().find(|f| f.osm == c.primary).is_some_and(|f| f.tags.get("type").is_some_and(|t| t == "route"));
+        if !is_route {
+            continue;
+        }
+        let Some(&m) = master_of.get(&c.primary) else { continue };
+        let master = &features[m];
+        if master.tags.contains_key(link_key) {
+            continue;
+        }
+        // The same line only: Budapest's 87A routes sit in the master of 87.
+        // A master without a ref names the line (Salgótarján: name=4).
+        let route_ref = features.iter().find(|f| f.osm == c.primary).and_then(|f| f.tags.get("ref")).map(|r| normalize(r));
+        let master_ref = master.tags.get("ref").or_else(|| master.tags.get("name")).map(|r| normalize(r));
+        if route_ref.is_some() && master_ref.is_some() && route_ref != master_ref {
+            continue;
+        }
+        c.primary = master.osm;
+        c.members = vec![master.osm];
+        c.optional = Vec::new();
+        c.reasons.push("on its route master".to_string());
+    }
 }
 
 /// A line's direction routes are members of its route_master; when the
@@ -1239,7 +1346,19 @@ mod tests {
             geom: Geometry::Point([0.0, 0.0]),
             ends: None,
             street_ways: Vec::new(),
+            routes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn same_subject_memorial() {
+        // December 8. emlékmű (Q142434719) and the node of the 1956 volley's memorial.
+        let mut it = WdItem { qid: "Q142434719".into(), ..Default::default() };
+        let f = feature(&[("historic", "memorial"), ("subject:wikidata", "Q1;Q27502491")]);
+        assert!(!same_subject(&it, &f), "without P547");
+        it.claims.insert("P547".into(), vec!["Q27502491".into()]);
+        assert!(same_subject(&it, &f));
+        assert!(!same_subject(&it, &feature(&[("historic", "memorial"), ("subject:wikidata", "Q5")])));
     }
 
     #[test]
@@ -1325,6 +1444,61 @@ mod tests {
     }
 
     #[test]
+    fn a_line_goes_on_its_route_master() {
+        // Salgótarján's bus 4: master r8357152 (name=4, no ref) over r5384334 and r8357133.
+        let rel = |id: i64, tags: &[(&str, &str)]| Feature { osm: OsmRef::relation(id), ..feature(tags) };
+        let mut master = rel(8357152, &[("type", "route_master"), ("route_master", "bus"), ("name", "4")]);
+        // 87A's route inside the master of 87 (Budapest) stays a route; see below.
+        master.routes = vec![5384334, 8357133];
+        let features = vec![
+            master,
+            rel(5384334, &[("type", "route"), ("route", "bus"), ("ref", "4")]),
+            rel(8357133, &[("type", "route"), ("route", "bus"), ("ref", "4")]),
+        ];
+        let master_of: HashMap<OsmRef, usize> =
+            features.iter().enumerate().flat_map(|(i, f)| f.routes.iter().map(move |r| (OsmRef::relation(*r), i))).collect();
+        let cand = |primary: OsmRef, members: Vec<OsmRef>| Candidate {
+            primary,
+            members,
+            optional: vec![],
+            score: 0.76,
+            distance_m: None,
+            name_score: 0.85,
+            matched_name: Some("4".into()),
+            type_score: 1.0,
+            reasons: vec![],
+        };
+        let mut cands = vec![cand(OsmRef::relation(8357133), vec![OsmRef::relation(8357133), OsmRef::relation(5384334)])];
+        lift_to_masters(&mut cands, &features, &master_of, "wikidata");
+        assert_eq!(cands[0].primary, OsmRef::relation(8357152));
+        assert_eq!(cands[0].members, vec![OsmRef::relation(8357152)]);
+        // A master stays itself, even inside another master (63-63S holds 63 and 63S).
+        let mut outer = rel(8357160, &[("type", "route_master"), ("route_master", "bus"), ("ref", "63-63S")]);
+        outer.routes = vec![8357152];
+        let mut with_outer = features.clone();
+        with_outer.push(outer);
+        let master_of2: HashMap<OsmRef, usize> =
+            with_outer.iter().enumerate().flat_map(|(i, f)| f.routes.iter().map(move |r| (OsmRef::relation(*r), i))).collect();
+        let mut cands2 = vec![cand(OsmRef::relation(8357152), vec![OsmRef::relation(8357152)])];
+        lift_to_masters(&mut cands2, &with_outer, &master_of2, "wikidata");
+        assert_eq!(cands2[0].primary, OsmRef::relation(8357152));
+        // Another line's master: 87A's route in the master of 87.
+        let mut m87 = rel(412252, &[("type", "route_master"), ("route_master", "bus"), ("ref", "87")]);
+        m87.routes = vec![412234];
+        let fs87 = vec![m87, rel(412234, &[("type", "route"), ("route", "bus"), ("ref", "87A")])];
+        let mo87: HashMap<OsmRef, usize> = [(OsmRef::relation(412234), 0)].into();
+        let mut c87 = vec![cand(OsmRef::relation(412234), vec![OsmRef::relation(412234)])];
+        lift_to_masters(&mut c87, &fs87, &mo87, "wikidata");
+        assert_eq!(c87[0].primary, OsmRef::relation(412234));
+        // A master with another item keeps its hands off: the routes stay.
+        let mut features = features;
+        features[0].tags.insert("wikidata".into(), "Q1".into());
+        let mut cands = vec![cand(OsmRef::relation(8357133), vec![OsmRef::relation(8357133)])];
+        lift_to_masters(&mut cands, &features, &master_of, "wikidata");
+        assert_eq!(cands[0].primary, OsmRef::relation(8357133));
+    }
+
+    #[test]
     fn coarse_coordinates() {
         // Isten-hegy (Q26232450): 47°53′N 19°25′E from GeoNames.
         let s = coarse_slack_m(&[[19.416666666667, 47.883333333333]]);
@@ -1393,6 +1567,12 @@ mod tests {
         let f = feature(&[("historic", "castle"), ("ruins", "no")]);
         assert_eq!(ruins_score(&church, &f).0, 0.0);
         assert_eq!(type_score(&church, &feature(&[("historic", "ruins"), ("ruins", "church")])).0, 0.0);
+        // A closed hotel is the hotel; so is the building built as one (Karancs Szálló, 10 December).
+        let hotel = vec!["tourism=hotel".to_string()];
+        assert_eq!(type_score(&hotel, &feature(&[("disused:tourism", "hotel")])).0, 1.0);
+        assert_eq!(type_score(&hotel, &feature(&[("building", "hotel")])), (0.8, Some("building=hotel".into())));
+        assert_eq!(type_score(&hotel, &feature(&[("building", "yes")])).0, 0.0);
+        assert_eq!(type_score(&hotel, &feature(&[("demolished:tourism", "hotel")])).0, 0.0);
     }
 
     #[test]

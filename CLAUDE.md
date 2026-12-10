@@ -21,6 +21,10 @@ npx tsc --noEmit
 npx tauri build --bundles app
 ```
 
+Install on this Mac only with `scripts/install-mac.sh`: it builds, replaces `/Applications/Basilical Map Enricher.app`,
+removes the build output and unregisters every other copy (old builds, the old name "OSM Wikidata Matcher"), so
+Spotlight and Launchpad offer one app, the latest.
+
 App Store / TestFlight build (sandboxed, signed by Xcode for team 57NQ47JRP2; edit `macos/project.yml`, then
 run `xcodegen` in `macos/`):
 

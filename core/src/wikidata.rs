@@ -95,7 +95,14 @@ pub const EXCLUDED_ROOTS: &[(&str, &str)] = &[
     ("Q3917681", "embassy"),
     ("Q7843791", "consulate"),
     ("Q924286", "transport network"),
+    // Never excluding: an engine or carriage on display. Wikidata gives no
+    // class of rolling stock OSM tags (P1282); OSM maps them as
+    // historic=locomotive or historic=railway_car (Key:historic).
+    ("Q1414135", "rolling stock"),
 ];
+
+/// OSM tags for roots whose classes have none on Wikidata.
+const ROOT_TAGS: &[(&str, &[&str])] = &[("rolling stock", &["historic=locomotive", "historic=railway_car"])];
 
 /// Roots of a place in geographic space, for articles whose item has no
 /// coordinates. Embassies count (Peter, 22 November): OSM maps their building.
@@ -173,6 +180,11 @@ impl Sparql {
         Ok(Sparql { client, cache_dir, max_age: Duration::from_secs(24 * 3600), last_mediawiki: Default::default() })
     }
 
+    /// The same client and cache, keeping answers for `max_age`.
+    pub fn with_max_age(&self, max_age: Duration) -> Sparql {
+        Sparql { client: self.client.clone(), cache_dir: self.cache_dir.clone(), max_age, last_mediawiki: Default::default() }
+    }
+
     fn cache_path(&self, ep: Endpoint, q: &str) -> Option<PathBuf> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (ep.url(), q).hash(&mut h);
@@ -245,8 +257,14 @@ impl Sparql {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (api, &all).hash(&mut h);
         let cache = self.cache_dir.as_ref().map(|d| d.join("mediawiki").join(format!("{:016x}.json", h.finish())));
-        if let Some(t) = cache.as_ref().and_then(|p| read_fresh(p, max_age)) {
-            return Ok(serde_json::from_str(&t)?);
+        // Earlier versions kept error answers: those are asked again.
+        if let Some(v) = cache
+            .as_ref()
+            .and_then(|p| read_fresh(p, max_age))
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .filter(|v| v.get("error").is_none())
+        {
+            return Ok(v);
         }
         let mut attempt = 0;
         let text = loop {
@@ -266,8 +284,9 @@ impl Sparql {
                 }
                 r.text().map(|t| (status, t))
             });
-            // maxlag answers 200 with an error body.
-            let lagged = matches!(&sent, Ok((_, t)) if t.contains("\"code\":\"maxlag\""));
+            // maxlag and a busy search (GeoData runs on it) answer 200 with
+            // an error body.
+            let lagged = matches!(&sent, Ok((_, t)) if ["\"code\":\"maxlag\"", "too-busy-error\"", "\"code\":\"ratelimited\""].iter().any(|c| t.contains(c)));
             let retry = lagged
                 || match &sent {
                     Ok((status, _)) => matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504),
@@ -278,7 +297,10 @@ impl Sparql {
                 continue;
             }
             let (status, text) = sent.with_context(|| format!("contacting {api}"))?;
-            if !status.is_success() || lagged {
+            // An error body is never kept: read as an answer, it said "nothing
+            // here" until the cache expired (catalogue 62).
+            let error = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("error").cloned());
+            if !status.is_success() || lagged || error.is_some() {
                 bail!("{api} answered {status}: {}", text.chars().take(300).collect::<String>());
             }
             break text;
@@ -402,9 +424,32 @@ pub struct ArticlePoint {
 }
 
 /// Articles in a Wikipedia with their main point inside the area, and their
-/// items: (title, Q-id, point). GeoData answers boxes of up to about 400 km²
-/// and 500 pages; bigger ones are split. On a route, only cells it passes.
+/// items: (title, Q-id, point).
 pub fn article_points(sparql: &Sparql, lang: &str, area: &Area, progress: ProgressFn) -> Result<Vec<(String, String, Coord)>> {
+    let mut out: BTreeMap<String, (String, String, Coord)> = BTreeMap::new();
+    for (title, q, c) in area_articles(sparql, lang, area, progress)? {
+        if let Some(q) = q {
+            out.insert(q.clone(), (title, q, c));
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
+/// Articles in a Wikipedia with their main point inside the area that have no
+/// Wikidata item: (title, point).
+pub fn unconnected_articles(sparql: &Sparql, lang: &str, area: &Area, progress: ProgressFn) -> Result<Vec<(String, Coord)>> {
+    Ok(area_articles(sparql, lang, area, progress)?.into_iter().filter(|a| a.1.is_none()).map(|(t, _, c)| (t, c)).collect())
+}
+
+/// How many articles have their main point inside the area.
+pub fn area_article_count(sparql: &Sparql, lang: &str, area: &Area, progress: ProgressFn) -> Result<usize> {
+    Ok(area_articles(sparql, lang, area, progress)?.len())
+}
+
+/// Every article with its main point inside the area: (title, Q-id if any,
+/// point). GeoData answers boxes of up to about 400 km² and 500 pages; bigger
+/// ones are split. On a route, only cells it passes.
+fn area_articles(sparql: &Sparql, lang: &str, area: &Area, progress: ProgressFn) -> Result<Vec<(String, Option<String>, Coord)>> {
     let api = format!("https://{lang}.wikipedia.org/w/api.php");
     // Cells of 0.1° latitude by 0.15° longitude: at most 11 x 17 km.
     let (dlat, dlon) = (0.1, 0.15);
@@ -421,7 +466,7 @@ pub fn article_points(sparql: &Sparql, lang: &str, area: &Area, progress: Progre
         }
     }
     let total = todo.len();
-    let mut out: BTreeMap<String, (String, String, Coord)> = BTreeMap::new();
+    let mut out: BTreeMap<String, (String, Option<String>, Coord)> = BTreeMap::new();
     let mut done = 0;
     while let Some(cell) = todo.pop() {
         report(progress, "Finding Wikipedia articles in the area", Some(done as f32 / total.max(1) as f32));
@@ -448,12 +493,13 @@ pub fn article_points(sparql: &Sparql, lang: &str, area: &Area, progress: Progre
         }
         done += 1;
         for p in pages {
-            let (Some(title), Some(q)) = (p["title"].as_str(), p["pageprops"]["wikibase_item"].as_str()) else { continue };
+            let Some(title) = p["title"].as_str() else { continue };
+            let q = p["pageprops"]["wikibase_item"].as_str().map(String::from);
             let Some(co) = p["coordinates"].as_array().and_then(|a| a.first()) else { continue };
             let (Some(lat), Some(lon)) = (co["lat"].as_f64(), co["lon"].as_f64()) else { continue };
             let c: Coord = [lon, lat];
             if area.contains(c) {
-                out.insert(q.to_string(), (title.to_string(), q.to_string(), c));
+                out.insert(title.to_string(), (title.to_string(), q, c));
             }
         }
     }
@@ -523,7 +569,16 @@ pub fn fetch(
         Ok(d) => Ok(d),
         Err(e) => {
             report(progress, &format!("QLever failed ({e}); trying query.wikidata.org"), None);
-            fetch_from(sparql, Endpoint::Wdqs, area, osm_names, langs, progress)
+            fetch_from(sparql, Endpoint::Wdqs, area, osm_names, langs, progress).or_else(|e| {
+                // Asked fresh and both failed: the answers kept from earlier
+                // are better than nothing, and the mapper is told.
+                if sparql.max_age > Duration::from_secs(24 * 3600) {
+                    return Err(e);
+                }
+                report(progress, &format!("Wikidata unreachable ({e}); using its answers kept from earlier"), None);
+                let old = sparql.with_max_age(Duration::from_secs(365 * 24 * 3600));
+                fetch_from(&old, Endpoint::QLever, area, osm_names, langs, progress)
+            })
         }
     }
 }
@@ -893,6 +948,20 @@ fn fetch_from(
                 let name = EXCLUDED_ROOTS.iter().find(|(q, _)| *q == ex).map(|(_, n)| n.to_string());
                 if let Some(n) = name {
                     push_unique(&mut classes.get_mut(&c).unwrap().excluded, &n);
+                }
+            }
+        }
+        for c in chunk {
+            let cl = classes.get_mut(c).unwrap();
+            // Not for services: Wikidata files train services (S60, Z80)
+            // under rolling stock too, and as occurrences they stay out.
+            if cl.tags.is_empty() && !cl.excluded.iter().any(|e| e == "occurrence") {
+                for (root, tags) in ROOT_TAGS {
+                    if cl.excluded.iter().any(|e| e == root) {
+                        for t in *tags {
+                            push_unique(&mut cl.tags, t);
+                        }
+                    }
                 }
             }
         }

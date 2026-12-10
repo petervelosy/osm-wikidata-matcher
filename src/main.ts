@@ -48,11 +48,11 @@ type Row =
 /** The four tasks, in the order they are done. */
 type Section = "create" | "commons" | "link" | "add";
 
-const TASKS: { key: Section; name: string; desc: string }[] = [
-  { key: "create", name: "Create Wikidata items from Commons", desc: "Commons categories of things here that no Wikidata item knows" },
-  { key: "commons", name: "Link Commons categories to Wikidata", desc: "Commons categories whose Wikidata item exists but is not connected" },
-  { key: "link", name: "Link OSM to Wikidata", desc: "Wikidata items that no OSM object carries yet" },
-  { key: "add", name: "Fill secondary wiki tags on OSM", desc: "Wikipedia, Commons and namesake links missing on linked OSM objects" },
+const TASKS: { key: Section; name: string }[] = [
+  { key: "create", name: "Create Wikidata items from Commons" },
+  { key: "commons", name: "Link Commons categories to Wikidata" },
+  { key: "link", name: "Link OSM to Wikidata" },
+  { key: "add", name: "Fill secondary wiki tags on OSM" },
 ];
 
 /** What a row is, in the words the lists use. */
@@ -789,7 +789,7 @@ function renderSections(all: Row[]) {
   $("task-menu").innerHTML = TASKS.map(
     (t, j) => `<button data-task="${t.key}" class="${t.key === state.section ? "on" : ""}">
       <span class="task-num">${j + 1}</span>
-      <span class="task-text"><b>${esc(t.name)}</b><span>${esc(t.desc)}</span></span>
+      <span class="task-text">${esc(t.name)}</span>
       <span class="task-count">${todo(t.key)}</span>
     </button>`,
   ).join("");
@@ -1196,7 +1196,7 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
         <b>${esc(featureName(f) || "(no name)")}</b>${more}
         <div class="sub">${f ? esc(typeSummary(f)) : ""}</div>
       </div>
-      <div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>
+      ${c.manual ? `<span class="badge">entered</span>` : `<div class="score-pill" style="--s:${c.score}">${Math.round(c.score * 100)}</div>`}
     </div>
     <div class="reasons">${c.reasons.map(esc).join(" · ")}</div>
     ${chosen ? optionalBox(it.item.qid, c.primary, c.optional ?? []) : ""}
@@ -1207,6 +1207,80 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
     </div>
     ${chosen ? `<details><summary>All tags</summary><table class="tags">${tags}</table></details>` : ""}
   </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Linking an item to an OSM object the matcher did not offer
+
+function pickObjectBox(it: MatchItem) {
+  const open = it.candidates.length === 0 ? "open" : "";
+  return `<details class="pick-object" ${open}>
+    <summary>${it.candidates.length ? "None of these? Enter the OSM object" : "It is on OSM: enter the object"}</summary>
+    <div class="pick-row">
+      <select id="pick-type" aria-label="Object type">
+        <option value="node">Node</option><option value="way">Way</option><option value="relation">Relation</option>
+      </select>
+      <input id="pick-id" type="text" inputmode="numeric" autocomplete="off" placeholder="ID, or its openstreetmap.org link" />
+      <button class="btn small" id="pick-go">Show</button>
+    </div>
+    <p class="muted">The object is read from OSM and shown on the map with its name and distance. Nothing is linked until you press Link.</p>
+  </details>`;
+}
+
+/** "123" with the chosen type, "n123"/"w45"/"r6", or an openstreetmap.org link. */
+function parseObjectRef(text: string, type: string): OsmRef | null {
+  const t = text.trim();
+  const url = t.match(/(node|way|relation)\/(\d+)/i);
+  if (url) return `${url[1][0].toLowerCase()}${url[2]}`;
+  const short = t.match(/^([nwr])\s*(\d+)$/i);
+  if (short) return `${short[1].toLowerCase()}${short[2]}`;
+  if (/^\d+$/.test(t)) return `${type[0]}${t}`;
+  return null;
+}
+
+function distanceM(a: [number, number], b: [number, number]) {
+  const rad = Math.PI / 180;
+  const dLat = (b[1] - a[1]) * rad;
+  const dLon = (b[0] - a[0]) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[1] * rad) * Math.cos(b[1] * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6_371_000 * Math.asin(Math.sqrt(h));
+}
+
+function bindPickObject(el: HTMLElement, it: MatchItem) {
+  const input = el.querySelector<HTMLInputElement>("#pick-id");
+  const type = el.querySelector<HTMLSelectElement>("#pick-type");
+  const go = el.querySelector<HTMLButtonElement>("#pick-go");
+  if (!input || !type || !go) return;
+  const show = async () => {
+    const r = parseObjectRef(input.value, type.value);
+    if (!r) return toast("Enter the object's number, or paste its openstreetmap.org link.", true);
+    const known = it.candidates.findIndex((c) => c.primary === r || c.members.includes(r));
+    if (known >= 0) return pickCandidate(known);
+    const f = await busy("Reading the object from OSM", () => invoke<Feature | null>("osm_object", { osm: r }));
+    if (f === undefined) return;
+    if (!f) return toast(`${r} is not on OSM, or it was deleted.`, true);
+    state.session!.features[r] = f;
+    const d = it.item.coords.length ? Math.min(...it.item.coords.map((c) => distanceM(c, f!.center))) : null;
+    const reasons = ["entered by you"];
+    if (d != null) reasons.push(d < 1000 ? `${Math.round(d)} m from the item's point` : `${(d / 1000).toFixed(1)} km from the item's point`);
+    else reasons.push("the item has no coordinates to compare with");
+    if (f.tags.wikidata) reasons.push(`already has wikidata=${f.tags.wikidata}`);
+    it.candidates.push({ primary: r, members: [r], optional: [], score: 0, distance_m: d, name_score: 0, matched_name: null, type_score: 0, reasons, manual: true });
+    state.candidateIdx = it.candidates.length - 1;
+    renderDetail();
+    refreshSelection();
+    fitItem(it);
+  };
+  go.addEventListener("click", (e) => {
+    e.preventDefault();
+    show();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      show();
+    }
+  });
 }
 
 /** Item -> its image's Commons categories, asked when the item is opened. */
@@ -1369,6 +1443,7 @@ function renderDetail() {
     <div class="tagbox">${tagRows}</div>
     <h3>${isLinked ? "On OSM" : it.candidates.length > 1 ? "Which OSM object is it?" : "OSM object"}</h3>
     <div class="cands">${cands}</div>
+    ${isLinked || d || it.status === "excluded" ? "" : pickObjectBox(it)}
     ${actionBar(
       d
         ? null
@@ -1433,6 +1508,7 @@ function renderDetail() {
       renderDetail();
     }),
   );
+  bindPickObject(el, it);
   bindActionBar(el, () => accept(state.candidateIdx), reject);
   el.querySelector("#undo")?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -1893,6 +1969,8 @@ function languageRules(l: NameLanguage): string {
   const looks = (e: NameExample) =>
     e.kind === "borrowed"
       ? "names a street: nothing"
+      : e.kind === "former"
+        ? `also compared as <b>${esc(e.person ?? "")}</b>`
       : e.person
         ? `<b>${esc(e.person)}</b>${e.surname ? " (surname)" : ""}`
         : "nothing";

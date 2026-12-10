@@ -49,6 +49,9 @@ pub struct Language {
     /// Rolling stock class words: "MÁV 424 sorozat", "Baureihe 52".
     pub class_after: Vec<String>,
     pub class_before: Vec<String>,
+    /// Begin the name of a thing that no longer serves: "Az egykori Karancs
+    /// Szálló". Names are also compared without them.
+    pub former_words: Vec<String>,
     pub examples: Vec<Example>,
 }
 
@@ -74,6 +77,8 @@ pub struct Words {
     pub name_particles: HashSet<String>,
     pub class_after: Vec<String>,
     pub class_before: Vec<String>,
+    /// Normalized, longest first.
+    pub former_words: Vec<String>,
 }
 
 pub fn languages() -> &'static [Language] {
@@ -100,6 +105,8 @@ pub fn words() -> &'static Words {
         };
         let mut glued = list(|l| &l.glued);
         glued.sort_by_key(|g| std::cmp::Reverse(g.len()));
+        let mut former_words: Vec<String> = list(|l| &l.former_words).iter().map(|w| crate::text::normalize(w)).collect();
+        former_words.sort_by_key(|g| std::cmp::Reverse(g.len()));
         Words {
             street_after: set(|l| &l.street_after),
             street_before: set(|l| &l.street_before),
@@ -115,6 +122,16 @@ pub fn words() -> &'static Words {
             name_particles: set(|l| &l.name_particles),
             class_after: list(|l| &l.class_after),
             class_before: list(|l| &l.class_before),
+            former_words,
         }
+    })
+}
+
+/// The name without a leading "former" ("Az egykori Karancs Szálló" →
+/// "karancs szallo", normalized); None when it has none or nothing follows.
+pub fn without_former(name: &str) -> Option<String> {
+    let n = crate::text::normalize(name);
+    words().former_words.iter().find_map(|w| {
+        n.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix(' ')).filter(|r| !r.is_empty()).map(String::from)
     })
 }

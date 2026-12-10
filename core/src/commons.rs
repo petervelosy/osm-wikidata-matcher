@@ -210,6 +210,7 @@ pub fn category_links(
     area: &Area,
     items: &[crate::wikidata::WdItem],
     lang: &str,
+    created: &[String],
     sparql: &Sparql,
     progress: ProgressFn,
 ) -> Result<CommonsFinds> {
@@ -238,6 +239,14 @@ pub fn category_links(
         .map(|t| t.replace('_', " "))
         .filter(|t| !is_event(t))
         .collect();
+    // The mapper's own: PetScan leaves them out once the item is linked
+    // (Üvegfúvók, created 9 December, was then on no list at all).
+    let mut titles = titles;
+    for c in created {
+        if !titles.contains(c) {
+            titles.push(c.clone());
+        }
+    }
 
     // Words of the area's names and addresses, to ask only about categories
     // sharing a rarer one with something here.
@@ -263,8 +272,9 @@ pub fn category_links(
             });
             // Things not on the map share no word with it, but name the place:
             // "Old prison building in Szombathely".
-            let named = place.trim().chars().count() >= 4 && format!(" {} ", title_core(&t, &[])).contains(&place);
-            (!is_set(&t, &root) && (rare || named)).then_some((t, core))
+            // The brackets count: "A21 052 (Salgótarján)" (title_core drops them).
+            let named = place.trim().chars().count() >= 4 && format!(" {} ", normalize(&t)).contains(&place);
+            (created.contains(&t) || (!is_set(&t, &root) && (rare || named))).then_some((t, core))
         })
         .take(MAX_CATEGORIES)
         .collect();
@@ -404,7 +414,7 @@ pub fn category_links(
     // PetScan's answer is a day old at most; items made since have the link.
     let titles: Vec<String> = new_items.iter().map(|n| n.category.clone()).collect();
     if let Ok(have) = category_items(sparql, &titles) {
-        new_items.retain(|n| !have.contains_key(&n.category));
+        new_items.retain(|n| created.contains(&n.category) || !have.contains_key(&n.category));
     }
     existing_items(sparql, items, lang, &scorer, &area_words, &mut new_items);
     let links = by_object
@@ -702,11 +712,14 @@ pub fn category_items(sparql: &Sparql, categories: &[String]) -> Result<BTreeMap
     Ok(out)
 }
 
-/// Wikidata items for a search text, for "instance of": (Q-id, label, description).
+/// Wikidata items for a search text, for "instance of": (Q-id, label,
+/// description). Searched in the area's language, which also finds English
+/// words ("szobor" and "sculpture" both work); shown in English, the app's
+/// language, as the classes from the parent categories are.
 pub fn search_items(sparql: &Sparql, text: &str, lang: &str) -> Result<Vec<(String, String, String)>> {
     let r = sparql.mediawiki(
         "https://www.wikidata.org/w/api.php",
-        &[("action", "wbsearchentities"), ("type", "item"), ("limit", "8"), ("search", text), ("language", lang), ("uselang", lang)],
+        &[("action", "wbsearchentities"), ("type", "item"), ("limit", "8"), ("search", text), ("language", lang), ("uselang", "en")],
     )?;
     Ok(r["search"]
         .as_array()

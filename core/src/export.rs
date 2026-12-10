@@ -45,28 +45,28 @@ pub struct ExportReport {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ApiMember {
     #[serde(rename = "type")]
-    t: String,
+    pub(crate) t: String,
     #[serde(rename = "ref")]
-    r: i64,
-    role: String,
+    pub(crate) r: i64,
+    pub(crate) role: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ApiElement {
     #[serde(rename = "type")]
-    t: String,
-    id: i64,
-    version: u64,
+    pub(crate) t: String,
+    pub(crate) id: i64,
+    pub(crate) version: u64,
     #[serde(default = "yes")]
-    visible: bool,
-    lat: Option<f64>,
-    lon: Option<f64>,
+    pub(crate) visible: bool,
+    pub(crate) lat: Option<f64>,
+    pub(crate) lon: Option<f64>,
     #[serde(default)]
-    tags: Tags,
+    pub(crate) tags: Tags,
     #[serde(default)]
-    nodes: Vec<i64>,
+    pub(crate) nodes: Vec<i64>,
     #[serde(default)]
-    members: Vec<ApiMember>,
+    pub(crate) members: Vec<ApiMember>,
 }
 
 fn yes() -> bool {
@@ -74,7 +74,7 @@ fn yes() -> bool {
 }
 
 impl ApiElement {
-    fn osm(&self) -> Option<OsmRef> {
+    pub(crate) fn osm(&self) -> Option<OsmRef> {
         Some(match self.t.as_str() {
             "node" => OsmRef::node(self.id),
             "way" => OsmRef::way(self.id),
@@ -98,7 +98,7 @@ impl OsmApi {
         Ok(OsmApi { client, base: OSM_API.to_string() })
     }
 
-    fn get(&self, url: &str) -> Result<Option<Vec<ApiElement>>> {
+    pub(crate) fn get(&self, url: &str) -> Result<Option<Vec<ApiElement>>> {
         #[derive(Deserialize)]
         struct Resp {
             elements: Vec<ApiElement>,
@@ -111,8 +111,22 @@ impl OsmApi {
         }
     }
 
+    /// The body of `url`, None when the API has no such thing.
+    pub(crate) fn bytes(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let resp = self.client.get(url).send().with_context(|| format!("GET {url}"))?;
+        match resp.status().as_u16() {
+            200 => Ok(Some(resp.bytes()?.to_vec())),
+            404 | 410 => Ok(None),
+            s => bail!("OSM API answered {s} for {url}"),
+        }
+    }
+
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     /// Current state of the given elements; deleted or missing ones are left out.
-    fn fetch(&self, t: OsmType, ids: &[i64], progress: ProgressFn) -> Result<Vec<ApiElement>> {
+    pub(crate) fn fetch(&self, t: OsmType, ids: &[i64], progress: ProgressFn) -> Result<Vec<ApiElement>> {
         let plural = format!("{}s", t.name());
         let mut out = Vec::new();
         let chunks: Vec<&[i64]> = ids.chunks(150).collect();
