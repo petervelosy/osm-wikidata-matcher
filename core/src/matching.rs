@@ -39,6 +39,10 @@ pub struct Candidate {
     pub matched_name: Option<String>,
     pub type_score: f64,
     pub reasons: Vec<String>,
+    /// The item on the object now, which names what the building houses (an
+    /// office): saving moves it to operator:wikidata. Never suggested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -125,11 +129,14 @@ pub struct Settings {
     pub radius_m: f64,
     /// Search radius for big things (rivers, parks, forests), metres.
     pub big_radius_m: f64,
+    /// Buildings whose wikidata names what they house (an office, a company),
+    /// not the building: open to the building's own item.
+    pub housed: HashSet<OsmRef>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { primary_lang: "en".into(), radius_m: 300.0, big_radius_m: 1500.0 }
+        Settings { primary_lang: "en".into(), radius_m: 300.0, big_radius_m: 1500.0, housed: HashSet::new() }
     }
 }
 
@@ -860,8 +867,22 @@ pub fn build_session(
                 let d = located
                     .then(|| item.coords.iter().map(|c| geom::distance_m(&f.geom, *c)).fold(f64::INFINITY, f64::min));
                 // Already linked to some other item: not ours to change. A
-                // building with its own item can still get its operator.
-                if f.tags.contains_key(link_key) {
+                // building with its own item can still get its operator. A
+                // building whose item is the office it houses is open to the
+                // building's own item: the office moves to operator:wikidata
+                // (Zemlinszky Rezső út 9, w547714047, Peter, 10 December).
+                let moves = f
+                    .tags
+                    .get("wikidata")
+                    .filter(|q| {
+                        link_key == "wikidata"
+                            && remains
+                            && **q != item.qid
+                            && settings.housed.contains(&f.osm)
+                            && f.tags.get("operator:wikidata").is_none_or(|o| o == *q)
+                    })
+                    .cloned();
+                if f.tags.contains_key(link_key) && moves.is_none() {
                     let other = f.tags.get("wikidata").filter(|q| **q != item.qid);
                     // Label against name, nothing else: Sopron's node has
                     // name:la=Scarbantia and is no duplicate of the Roman town.
@@ -1004,9 +1025,12 @@ pub fn build_session(
                 let members: Vec<OsmRef> = chains
                     .chain(&features, i)
                     .into_iter()
-                    .filter(|&j| !features[j].tags.contains_key(link_key))
+                    .filter(|&j| !features[j].tags.contains_key(link_key) || (j == i && moves.is_some()))
                     .map(|j| features[j].osm)
                     .collect();
+                if let Some(q) = &moves {
+                    reasons.push(format!("its wikidata, {q}, is what it houses: it moves to operator:wikidata"));
+                }
                 let optional = if stop_kind(f).is_some() { members.iter().copied().filter(|m| *m != f.osm).collect() } else { vec![] };
                 cands.push(Candidate {
                     primary: f.osm,
@@ -1018,6 +1042,7 @@ pub fn build_session(
                     matched_name: best_name.1,
                     type_score: ts,
                     reasons,
+                    moves,
                 });
             }
         }
@@ -1088,6 +1113,7 @@ pub fn build_session(
                 && twins.is_empty()
                 && !demolished
                 && !item.place_unsure
+                && cands[0].moves.is_none()
             {
                 ItemStatus::Suggested
             } else {
@@ -1515,6 +1541,7 @@ mod tests {
             matched_name: Some("4".into()),
             type_score: 1.0,
             reasons: vec![],
+            moves: None,
         };
         let mut cands = vec![cand(OsmRef::relation(8357133), vec![OsmRef::relation(8357133), OsmRef::relation(5384334)])];
         lift_to_masters(&mut cands, &features, &master_of, "wikidata");

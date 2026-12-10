@@ -84,6 +84,8 @@ export interface Candidate {
   reasons: string[];
   /** Entered by the mapper (type and id), not found by the matcher. */
   manual?: boolean;
+  /** The item on the object now, naming what the building houses: saving moves it to operator:wikidata. */
+  moves?: string;
 }
 
 export interface ProposedTag {

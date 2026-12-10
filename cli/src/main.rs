@@ -7,6 +7,9 @@
 //!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json] [--radius 1000]
 //!   (a route relation instead of a boundary: the strip --radius metres either side)
 //!   bme export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
+//!   bme check <file.pbf> [regressions.json]   (the anomaly catalogue's expectations on the test areas)
+
+mod check;
 
 use anyhow::{bail, Context, Result};
 use matcher_core::matching::ItemStatus;
@@ -42,6 +45,15 @@ fn main() -> Result<()> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     let t0 = Instant::now();
     match cmd {
+        "check" => {
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let file = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("regressions.json"));
+            let ok = check::run(pbf, &file, &cache_dir(), &progress)?;
+            eprintln!("({:.0}s)", t0.elapsed().as_secs_f32());
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "boundaries" => {
             let pbf = Path::new(args.get(1).context("missing pbf path")?);
             let ix = matcher_core::load_index(pbf, &cache_dir(), &progress)?;
@@ -276,7 +288,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        _ => bail!("usage: bme boundaries <pbf> [filter] | bme match <pbf> <relation> [--decisions <app data dir>] [--fresh] | bme export <pbf> <relation> <out.osm> | bme articles <pbf> <relation> [--lang xx]"),
+        _ => bail!("usage: bme boundaries <pbf> [filter] | bme match <pbf> <relation> [--decisions <app data dir>] [--fresh] | bme check <pbf> [regressions.json] | bme export <pbf> <relation> <out.osm> | bme articles <pbf> <relation> [--lang xx]"),
     }
     Ok(())
 }

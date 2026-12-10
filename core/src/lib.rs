@@ -161,13 +161,15 @@ pub fn analyze(
     report(progress, "Looking up vehicle models", None);
     tag_suggestions.extend(models::find(&features, &sparql, &langs)?);
     // Commons is a third-party service here; the analysis goes on without it.
-    let commons = commons::category_links(&features, &area, &wd.items, &lang, &opts.created, &sparql, progress).unwrap_or_else(|e| {
+    // Buildings whose item is what they house (an office): open to the building's own item and category.
+    let housed = commons::housed_buildings(&sparql, &features);
+    let commons = commons::category_links(&features, &area, &wd.items, &lang, &opts.created, &housed, &sparql, progress).unwrap_or_else(|e| {
         report(progress, &format!("Commons categories skipped ({e})"), None);
         Default::default()
     });
     tag_suggestions.extend(commons.links);
     let keep = tag_suggestions.iter().flat_map(|t| t.members.iter().copied()).collect();
-    let settings = matching::Settings { primary_lang: lang, ..Default::default() };
+    let settings = matching::Settings { primary_lang: lang, housed, ..Default::default() };
     let mut session = matching::build_session(area, features, &wd, index, &settings, &keep);
     session.tag_suggestions = tag_suggestions;
     session.new_items = commons.new_items;

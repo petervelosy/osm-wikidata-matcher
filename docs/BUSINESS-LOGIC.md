@@ -40,6 +40,7 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | One stop item may go on several stops: its other directions are offered, ticked, and can be left out (21 November) | Budapest and Vienna map a stop once per direction and put the item on each stop position, hardly ever on the `stop_area` (§ 2.9) |
 | `model:wikidata` for vehicles on display (21 November) | the OSM wiki approves it for aircraft, locomotives and tanks; their `wikidata` belongs to the one vehicle, and is often the model by mistake (§ 4.5) |
 | A vehicle's `wikidata` holding its model is not moved to `model:wikidata` (22 November) | exports never remove or overwrite tags; the model is only added beside it (§ 4.5) |
+| A plain building whose `wikidata` is the organisation it houses may take the building's own item, the organisation moving to `operator:wikidata` (10 December) | w547714047 on Zemlinszky Rezső út 9 carried the county government office (Q142342741); the building's item, made from its Commons category, could not be matched. The one exception to "never overwritten": shown as a reason, never suggested, and only when `operator:wikidata` is empty or holds that item already (§ 2.4, § 6) |
 | The rules are shown in the app as a table (Rules, beside About; 22 November), with every language's name words and examples | the mapper sees why a match is suggested or a tag offered; all languages are listed, as the area's language need not be the mapper's |
 | Name words are kept per language in one data file (22 November) | the table shows exactly what the matcher uses, and the rules can later be extended per language |
 | Articles whose item has no coordinates count only when the item is a place; with no class at all, unsure; embassies are places (22 November) | most such articles are companies, ministries and events, which rightly have no coordinates on Wikidata; OSM maps an embassy's building (§ 2.1) |
@@ -136,6 +137,11 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
   address (P6375); objects Wikidata points at (P402, P10689, P11693).
 - **Skipped:** objects already carrying the link key for another item ("not ours to change"); a building with
   its own item can still get its operator.
+- **A building's item housed elsewhere:** a plain building (an address, no `amenity`, `tourism`, `office`,
+  `historic` or other feature key) whose `wikidata` is no built structure (an office, a company; P31 not under
+  Q811979) stays a candidate for an item that is a structure. Its reason says the item there moves to
+  `operator:wikidata`; never suggested, and not when `operator:wikidata` holds another item
+  (`commons::housed_buildings`). On a school or museum mapped as such, the school's item is right and stays.
 - **Name:** IDF-weighted word similarity, common words of the area weigh less (`NameScorer`). Measured fix for
   "Soproni Múzeum" matching the wrong museum.
 - **Type:** the item's class tags (P1282 along P279*) against the object's tags. Any `place=*` fits any place;
@@ -448,7 +454,9 @@ placed by their files (`commons::category_links`):
   and it is not asked ("Michaelerplatz (Sommeruni Wien/Salzburg 2016)").
 - **Matched,** within 150 m plus that spread, by what the title says, in any language (`category_kind`): a street
   word and a number after it make a house, matched only by a building with that `addr:street` and
-  `addr:housenumber` ("Ógabona tér 28 (Sopron)"; a shop's address put "Batsányi utca" on a milk vending hut),
+  `addr:housenumber` ("Ógabona tér 28 (Sopron)"; a shop's address put "Batsányi utca" on a milk vending hut);
+  a street differing only in its street word ("Zemlinszky Rezső út" on Commons, "… utca" on OSM) counts at 0.85,
+  never sure; a plain building whose item is the office it houses counts too (§ 2.4),
   and so does a name ending in a number with no separate street word ("Minoritenplatz 9", "Graben 31", which
   had gone to the square and the street); a
   street word alone a street, matched only by roads (not bus stops or platforms), all its ways together; anything
@@ -475,8 +483,12 @@ placed by their files (`commons::category_links`):
   Salgótarján" is the Kisboldogasszony-templom, "Sacred Heart Church in Zagyvapálfalva" the Jézus Szíve
   templom, so their connected items showed "Not on OSM" (Peter, 10 December).
   - *The class* comes from the parent categories (P4224); when they name none, from the grandparents ("Churches
-    in Zagyvapálfalva" has none, "Churches in Hungary" has); for a category linked to an item, also from the
-    item's P31.
+    in Zagyvapálfalva" has none, "Churches in Hungary" has), and beyond them along the same set of ever larger
+    places only, up to four levels: "Zagyvapálfalvai felső temető" is in "Cemeteries in Salgótarján", in
+    "Cemeteries in Nógrád County", in "Cemeteries in Hungary", which says cemetery. Other parents are not
+    followed past the grandparents, as they fan out into everything the town holds. For a category linked to an
+    item, the class also comes from the item's P31. A parent that contains Wikimedia's own kinds (Q17442446) names no class: "Outdoor
+    sculptures by country" contains Wikimedia categories.
   - *A building with no tag of its own* (class under built structure, Q811979, whose classes have no P1282):
     the one building whose outline holds the photos' object locations, when at least three agree. County Hall
     (Salgótarján) is the Megyeháza, `building=yes`, w413076664; Franciscan Monastery (Salgótarján) w547265065.
@@ -659,7 +671,9 @@ tabs side by side did not fit a phone.
   architects, artists, subjects or patron saints. `wikidata`, `wikipedia` and `wikimedia_commons` still conflict
   (`export::merge`).
 - An element whose `wikidata` is another item is skipped for an item's tags, except for companies, whose
-  `operator:wikidata` may go on a building with an item of its own.
+  `operator:wikidata` may go on a building with an item of its own, and except a building whose item the mapper
+  chose to move to `operator:wikidata` (§ 2.4): then, and only when `operator:wikidata` is empty or holds that
+  item, `wikidata` is replaced; the review shows it before and after (`export::new_tags`).
 
 ## 7. Other rules
 
@@ -683,6 +697,12 @@ tabs side by side did not fit a phone.
   not help: of 103 Hungarian church items without a Hungarian label, 6 have one (QLever, Nov 2026).
 
 ## 8. Anomaly catalogue
+
+Each row with a concrete outcome on a test area also has an expectation in `regressions.json`, checked on real
+data by `bme check <pbf>` before every commit (Peter, 10 December: "a catalog from all our past errors to avoid
+regressions"). It runs the areas as the app does (fresh answers, OSM edits since the extract, the app's status
+file), so an item linked on OSM since passes as done, and a known failure is marked `open` until it is fixed. A
+new row with such an outcome gets its expectation in the same commit.
 
 | # | Case | What happened | Change | Pinned by |
 |---|---|---|---|---|
@@ -770,3 +790,7 @@ tabs side by side did not fit a phone.
 | 82 | The type rule's first run took the building for a relief, a bust and frescos on it, and the Radnóti statue for the Felszabadulási emlékmű (10 December) | a part's photos lie on its building; 60 m reaches the next statue | categories under a thing's own category are left out, a trailing part word makes a part, and a point must lie within 30 m (§ 4.6) |
 | 83 | Category:Fegyvert fogó munkás (Tar István) showed "Not on OSM", though n1856993409 has `wikimedia_commons` naming it (Peter, 10 December) | objects with `wikimedia_commons` were left out of the search, the one naming it too | an object naming the category is its object (§ 4.6); about 90 such in the test areas |
 | 84 | Category:Local bus station, Salgótarján is still not found; it is n1843906473 "Helyi autóbusz-állomás" (Peter, 10 December) | its parents ("Bus stations in Salgótarján", "Rákóczi út") and grandparents name no class on Wikidata, so neither the type rule nor the building rule applies | open: add P4224 = bus station (Q494829) to Q27763740 (Category:Bus stations in Hungary), or enter the object by hand |
+| 85 | Past fixes were checked on real data only by hand, so a later change could undo one unnoticed (the type rule's first run took buildings for their reliefs; found only by reading its output) (Peter, 10 December) | the catalogue was a document; only some rows had unit tests | `regressions.json` and `bme check`: the catalogue's concrete outcomes, checked on the test areas | `bme check` |
+| 86 | Category:Zagyvapálfalvai felső temető found no object; it is w546082481, an unnamed `landuse=cemetery` (Peter, 10 December) | the class is three levels up: only "Cemeteries in Hungary" has P4224, and the walk stopped at the grandparents | past the grandparents the walk goes on along the same set of larger places (same words before " in "/" of "), up to four levels (§ 4.6); the lower cemetery (r5249389) is found too | `same_set` test, `regressions.json` |
+| 87 | Category:Statue of sitting peasant (Salgótarján) got the class "Wikimedia category" and no object; it is n13690656472 "Ülő paraszt" (Peter, 10 December) | a grandparent, "Outdoor sculptures by country", contains (P4224) Wikimedia categories; that class has no OSM tag, and having a class stopped the walk further up | classes that are Wikimedia's own kinds (subclasses of Q17442446) are never taken (§ 4.6); once the category was made into Q142453207 (statue), its item is suggested for the node | `regressions.json` |
+| 88 | Category:Zemlinszky Rezső út, 9 (Salgótarján) and then its item Q142453822 found no object; it is w547714047 (Peter, 10 December) | the building carried `wikidata=Q142342741`, the county government office, so it was closed to the category and the item (whose best candidate became the street), and its `addr:street` says "utca" where the title says "út" | a plain building whose item is no built structure stays open to the house category and to a building item, the office moving to `operator:wikidata` on saving (§ 2.4, § 6; Peter's decision); a street differing only in its street word counts, unsure (§ 4.6): Állomás utca 6 now finds w605883833 (Állomás út 6) | `export::tests::housed_item_moves_to_operator`, `same_street` test, `regressions.json` |

@@ -204,6 +204,57 @@ fn is_set(title: &str, root: &str) -> bool {
     })
 }
 
+/// The same street: equal, or equal but for the street word ("Zemlinszky
+/// Rezső út" on Commons, "… utca" on OSM, 10 December), which is never sure.
+fn same_street(osm: &str, title: &str) -> f64 {
+    if osm == title {
+        return 1.0;
+    }
+    let core = |s: &str| s.split(' ').filter(|t| !street_words().contains(*t)).collect::<Vec<_>>().join(" ");
+    let (a, b) = (core(osm), core(title));
+    if !a.is_empty() && a == b && a != osm && b != title {
+        0.85
+    } else {
+        0.0
+    }
+}
+
+/// Keys that make an object more than a building.
+const FEATURE_KEYS: &[&str] = &[
+    "amenity", "tourism", "shop", "office", "leisure", "historic", "craft", "healthcare", "club", "man_made",
+    "public_transport", "railway", "government", "religion", "sport", "emergency", "military",
+];
+
+/// Plain buildings with an address (no amenity, tourism, office…) whose
+/// Wikidata item is no built structure (an office, a company): the item is
+/// what the building houses.
+pub(crate) fn housed_buildings(sparql: &Sparql, features: &[Feature]) -> HashSet<OsmRef> {
+    let cands: Vec<(&Feature, &String)> = features
+        .iter()
+        .filter(|f| f.tags.contains_key("building") && f.tags.contains_key("addr:housenumber") && !f.tags.contains_key("wikimedia_commons"))
+        // Only a plain building: on a school or a museum mapped as such, the
+        // school's item is the right wikidata.
+        .filter(|f| !FEATURE_KEYS.iter().any(|k| f.tags.contains_key(*k)))
+        .filter_map(|f| f.tags.get("wikidata").filter(|q| q.starts_with('Q') && q[1..].chars().all(|c| c.is_ascii_digit())).map(|q| (f, q)))
+        .collect();
+    let mut not_built: HashSet<String> = HashSet::new();
+    let ids = |rows: &[crate::wikidata::Row]| -> HashSet<String> {
+        rows.iter().filter_map(|r| r.get("i")).map(|v| v.value.rsplit('/').next().unwrap_or("").to_string()).collect()
+    };
+    for chunk in cands.chunks(200) {
+        let values = chunk.iter().map(|(_, q)| format!("wd:{q}")).collect::<Vec<_>>().join(" ");
+        let (Ok(typed), Ok(built)) = (
+            sparql.query_any(&format!("SELECT DISTINCT ?i WHERE {{ VALUES ?i {{ {values} }} ?i wdt:P31 ?k }}")),
+            sparql.query_any(&format!("SELECT DISTINCT ?i WHERE {{ VALUES ?i {{ {values} }} ?i wdt:P31/wdt:P279* wd:Q811979 }}")),
+        ) else {
+            continue;
+        };
+        let built = ids(&built);
+        not_built.extend(ids(&typed).into_iter().filter(|q| !built.contains(q)));
+    }
+    cands.iter().filter(|(_, q)| not_built.contains(*q)).map(|(f, _)| f.osm).collect()
+}
+
 /// Named as a set of any place: "Churches in Zagyvapálfalva" under Salgótarján,
 /// which `is_set` (the area's own name only) lets through.
 fn named_as_set(title: &str) -> bool {
@@ -246,6 +297,7 @@ pub fn category_links(
     items: &[crate::wikidata::WdItem],
     lang: &str,
     created: &[String],
+    housed: &HashSet<OsmRef>,
     sparql: &Sparql,
     progress: ProgressFn,
 ) -> Result<CommonsFinds> {
@@ -322,6 +374,11 @@ pub fn category_links(
         .iter()
         .filter(|f| !f.tags.contains_key("wikimedia_commons") && !f.tags.contains_key("wikidata"))
         .collect();
+    // A building whose item is what it houses, not the building: the county
+    // government office on Zemlinszky Rezső út 9 (w547714047, Q142342741,
+    // 10 December). A house category is still the building's own.
+
+    let houses: Vec<&Feature> = open.iter().copied().chain(features.iter().filter(|f| housed.contains(&f.osm))).collect();
     // Rows whose name differs from the category's: never sure.
     let mut loose: HashSet<(OsmRef, String)> = HashSet::new();
     let mut by_object: BTreeMap<OsmRef, Vec<Entity>> = BTreeMap::new();
@@ -404,7 +461,8 @@ pub fn category_links(
             }
         }
         let mut found: Vec<(f64, f64, &Feature, String)> = Vec::new();
-        for f in &open {
+        let pool = if matches!(kind, CategoryKind::Address(..)) { &houses } else { &open };
+        for f in pool {
             let d = haversine_m(mid, f.center);
             if d > CATEGORY_RADIUS_M + spread {
                 continue;
@@ -412,10 +470,18 @@ pub fn category_links(
             let (sim, why) = match &kind {
                 // A house: the building with that address.
                 CategoryKind::Address(street, number) => {
-                    let same = f.tags.contains_key("building")
-                        && f.tags.get("addr:street").is_some_and(|s| normalize(s) == *street)
-                        && f.tags.get("addr:housenumber").is_some_and(|h| normalize(h) == *number);
-                    (if same { 1.0 } else { 0.0 }, "same address".to_string())
+                    let street_sim = f.tags.get("addr:street").map_or(0.0, |s| same_street(&normalize(s), street));
+                    let same = f.tags.contains_key("building") && f.tags.get("addr:housenumber").is_some_and(|h| normalize(h) == *number);
+                    let sim = if same { street_sim } else { 0.0 };
+                    let why = match (sim < 1.0, housed.contains(&f.osm)) {
+                        (_, true) => format!("same address; its wikidata, {}, is what it houses", f.tags.get("wikidata").map_or("", |q| q.as_str())),
+                        (true, false) => "same address but for the street word".to_string(),
+                        _ => "same address".to_string(),
+                    };
+                    if sim > 0.0 && housed.contains(&f.osm) {
+                        loose.insert((f.osm, title.clone()));
+                    }
+                    (sim, why)
                 }
                 CategoryKind::Street if is_road(f) => (scorer.similarity(core, f.name().unwrap_or("")), "street of that name".to_string()),
                 CategoryKind::Other if !is_road(f) => (scorer.similarity(core, f.name().unwrap_or("")), "name".to_string()),
@@ -443,7 +509,7 @@ pub fn category_links(
             }
             let group = street_members(f, &open);
             taken.extend(group.iter().copied());
-            let mut reasons = vec![format!("{why} {:.0}%", if why == "same address" { 100.0 } else { (score - 0.3 * (-d / 80.0).exp()) / 0.7 * 100.0 })];
+            let mut reasons = vec![format!("{why} {:.0}%", if why.starts_with("same address") { 100.0 } else { (score - 0.3 * (-d / 80.0).exp()) / 0.7 * 100.0 })];
             reasons.push(format!("{} photo{} with coordinates, {d:.0} m from the object", pts.len(), if pts.len() == 1 { "" } else { "s" }));
             by_object.entry(f.osm).or_default().push(Entity {
                 qid: format!("Category:{title}"),
@@ -763,28 +829,48 @@ fn classes_from_parents(sparql: &Sparql, items: &mut [NewItem]) -> HashMap<Strin
             }
         }
     }
-    // Parents that say nothing: one level further up. "Bus stations in
-    // Salgótarján" and "Churches in Zagyvapálfalva" have no P4224, "Bus
-    // stations in Hungary" and "Churches in Hungary" have (10 December).
-    let bare: Vec<String> =
-        items.iter().filter(|n| n.classes.is_empty()).flat_map(|n| parents.get(&n.category).into_iter().flatten().cloned()).collect::<HashSet<_>>().into_iter().collect();
-    if bare.is_empty() {
-        return parents;
-    }
-    let grand = parents_of(sparql, &bare);
-    let contains = classes_of(sparql, grand.values().flatten());
-    for n in items.iter_mut().filter(|n| n.classes.is_empty()) {
-        for p in parents.get(&n.category).into_iter().flatten() {
-            for g in grand.get(p).into_iter().flatten() {
-                for c in contains.get(g).into_iter().flatten() {
-                    if !n.classes.contains(c) {
-                        n.classes.push(c.clone());
-                    }
-                }
-            }
+    // Parents that say nothing: further up. "Bus stations in Salgótarján" and
+    // "Churches in Zagyvapálfalva" have no P4224, "Bus stations in Hungary"
+    // and "Churches in Hungary" have (10 December). One level up any parent
+    // counts; beyond it only the same set of a larger place: "Cemeteries in
+    // Salgótarján", "… in Nógrád County", "… in Hungary" (cemetery).
+    let mut reach: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (i, n) in items.iter().enumerate() {
+        if n.classes.is_empty() {
+            reach.insert(i, parents.get(&n.category).into_iter().flatten().cloned().collect());
         }
     }
+    for level in 0..4 {
+        let ask: Vec<String> = reach.values().flatten().cloned().collect::<HashSet<_>>().into_iter().collect();
+        if ask.is_empty() {
+            break;
+        }
+        let up = parents_of(sparql, &ask);
+        let next = |c: &String| -> Vec<String> {
+            up.get(c).into_iter().flatten().filter(|p| level == 0 || same_set(c, p)).cloned().collect()
+        };
+        let all: Vec<String> = ask.iter().flat_map(&next).collect();
+        let contains = classes_of(sparql, all.iter());
+        for (i, cats) in reach.iter_mut() {
+            let found: Vec<String> = cats.iter().flat_map(&next).collect();
+            let n = &mut items[*i];
+            for c in found.iter().flat_map(|g| contains.get(g).into_iter().flatten()) {
+                if !n.classes.contains(c) {
+                    n.classes.push(c.clone());
+                }
+            }
+            *cats = if n.classes.is_empty() { found.into_iter().filter(|g| named_as_set(g)).collect() } else { HashSet::new() };
+        }
+        reach.retain(|_, c| !c.is_empty());
+    }
     parents
+}
+
+/// The same set of a larger place: "Cemeteries in Nógrád County" above
+/// "Cemeteries in Salgótarján" (the words before " in " or " of " agree).
+fn same_set(child: &str, parent: &str) -> bool {
+    let head = |t: &str| [" in ", " of "].iter().find_map(|sep| t.split_once(sep).map(|(h, _)| h.to_lowercase()));
+    named_as_set(child) && head(child).is_some_and(|h| head(parent) == Some(h))
 }
 
 /// The visible parent categories of these categories (titles without "Category:").
@@ -822,7 +908,9 @@ fn parents_of(sparql: &Sparql, titles: &[String]) -> HashMap<String, Vec<String>
     parents
 }
 
-/// What each category contains (P4224 of the item whose Commons category it is), humans left out.
+/// What each category contains (P4224 of the item whose Commons category it is), humans left out,
+/// and Wikimedia's own kinds (Q17442446): "Outdoor sculptures by country" contains Wikimedia categories,
+/// which is no class of a thing and stopped the walk further up (10 December).
 fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> HashMap<String, Vec<(String, String)>> {
     let all: HashSet<&String> = cats.collect();
     let mut contains: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -832,6 +920,7 @@ fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> Ha
     let values = all.iter().map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" ");
     let q = format!(
         "SELECT ?c ?class ?label WHERE {{ VALUES ?c {{ {values} }} ?cat wdt:P373 ?c ; wdt:P4224 ?class . \
+         FILTER NOT EXISTS {{ ?class wdt:P279* wd:Q17442446 }} \
          OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
     );
     let Ok(rows) = sparql.query_any(&q) else { return contains };
@@ -1115,6 +1204,12 @@ mod tests {
         assert!(named_as_set("Churches in Zagyvapálfalva"));
         assert!(!named_as_set("Párbeszéd Háza"));
         assert!(!named_as_set("Mary Magdalene Church in Sopronbánfalva"));
+        assert_eq!(same_street("zemlinszky rezso utca", "zemlinszky rezso ut"), 0.85);
+        assert_eq!(same_street("ogabona ter", "ogabona ter"), 1.0);
+        assert_eq!(same_street("petofi ter", "kossuth ter"), 0.0);
+        assert!(same_set("Cemeteries in Nógrád County", "Cemeteries in Hungary"));
+        assert!(!same_set("Cemeteries in Nógrád County", "Nógrád County"));
+        assert!(!same_set("Church of Saint Joseph in Pécs", "Church of Saint Joseph"));
         assert!(!is_set("Pan-European Picnic kopjafa memorial", "Sopron"));
     }
 

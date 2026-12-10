@@ -19,7 +19,11 @@ cargo test --release -p matcher-core
 cargo build --release -p matcher-cli
 npx tsc --noEmit
 npx tauri build --bundles app
+./target/release/bme check ~/Downloads/hungary-261208.osm.pbf   # before every commit: past fixes still hold
 ```
+
+`bme check` runs the test areas as the app does and checks `regressions.json`, the anomaly catalogue's concrete
+outcomes; a new catalogue row with an outcome on a test area gets its expectation there in the same commit.
 
 The version and the App Store build number are set in one place, the root `Cargo.toml` (`[workspace.package]
 version`, `[workspace.metadata.app] build`); raise the build for every upload. The crates, Tauri, the User-Agent
@@ -61,7 +65,7 @@ Sandbox denials while the installed app runs:
 Check changes on real data with the CLI, which runs the same core as the app:
 
 ```sh
-P=../basilical_osm_wikidata_matcher_data/hungary-latest.osm.pbf
+P=~/Downloads/hungary-261208.osm.pbf   # the current extract
 ./target/release/bme match $P r1491393 --json out.json   # also: --tags, export, features, streets, commons
 ```
 

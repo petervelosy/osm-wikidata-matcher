@@ -1647,6 +1647,12 @@ function accept(i: number) {
   if (!c) return;
   const tags: Record<string, string> = {};
   for (const [k, v] of Object.entries(tagChoices(it))) if (v.on) tags[k] = v.value;
+  // The office on the building now: it moves to operator:wikidata, the building's item takes wikidata.
+  if (c.moves) {
+    const ops = (tags["operator:wikidata"] ?? "").split(";").filter(Boolean);
+    if (!ops.includes(c.moves)) tags["operator:wikidata"] = [c.moves, ...ops].join(";");
+    tags["wikidata"] = it.item.qid;
+  }
   decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, c.members), tags, at: 0 });
 }
 

@@ -330,6 +330,7 @@ cargo build --release -p matcher-cli
 ./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --enrich      # missing tags on linked objects
 ./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --secondary   # sure tags from OSM names
 ./target/release/bme match hungary-latest.osm.pbf 1491393 --tags                 # list tags from OSM names
+./target/release/bme check hungary-latest.osm.pbf                                # past fixes still hold (regressions.json)
 ```
 
 Note that `export` takes the top suggestions without review; use it only to

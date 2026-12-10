@@ -245,6 +245,38 @@ fn merge(edits: &[Edit]) -> (BTreeMap<OsmRef, Want>, Vec<Skipped>) {
     (wanted, skipped)
 }
 
+/// The element's tags after the decision: what is missing is added, nothing
+/// is overwritten (returned: the values kept). An element now linked to
+/// another item is left alone (the error), except an item naming what the
+/// building houses (an office), which the mapper chose to move to
+/// operator:wikidata, empty or holding it already; the building's own item
+/// takes its place (Zemlinszky Rezső út 9, Peter, 10 December).
+fn new_tags(have: &Tags, w: &Want) -> std::result::Result<(Tags, Vec<String>), String> {
+    let other = have.get("wikidata").filter(|h| w.item.as_ref().is_some_and(|q| q != *h));
+    let moved = other.filter(|h| {
+        w.tags.get("operator:wikidata").is_some_and(|o| o.split(';').any(|x| x == h.as_str()))
+            && have.get("operator:wikidata").is_none_or(|o| o == *h)
+    });
+    if let (Some(h), None) = (other, moved) {
+        return Err(format!("now has wikidata={h}"));
+    }
+    let mut after = have.clone();
+    let mut kept = Vec::new();
+    for (k, v) in &w.tags {
+        match have.get(k) {
+            Some(_) if k == "wikidata" && moved.is_some() => {
+                after.insert(k.clone(), v.clone());
+            }
+            None => {
+                after.insert(k.clone(), v.clone());
+            }
+            Some(h) if h != v => kept.push(format!("kept existing {k}={h}")),
+            Some(_) => {}
+        }
+    }
+    Ok((after, kept))
+}
+
 /// Merges the decisions and reads the elements' current state on OSM.
 pub fn prepare(edits: &[Edit], progress: ProgressFn) -> Result<Plan> {
     let api = OsmApi::new()?;
@@ -269,25 +301,16 @@ pub fn prepare(edits: &[Edit], progress: ProgressFn) -> Result<Plan> {
             plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: "deleted on OSM since the extract".into() });
             continue;
         };
-        // Same item: only add what is missing (secondary tags on linked objects).
-        if let Some(have) = el.tags.get("wikidata").filter(|h| w.item.as_ref().is_some_and(|q| q != *h)) {
-            plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: format!("now has wikidata={have}") });
-            continue;
-        }
-        let mut after = el.tags.clone();
-        for (k, v) in &w.tags {
-            match el.tags.get(k) {
-                None => {
-                    after.insert(k.clone(), v.clone());
-                }
-                Some(have) if have != v => plan.kept.push(Skipped {
-                    qid: w.id.clone(),
-                    osm: *r,
-                    reason: format!("kept existing {k}={have}"),
-                }),
-                Some(_) => {}
+        let after = match new_tags(&el.tags, w) {
+            Ok((after, kept)) => {
+                plan.kept.extend(kept.into_iter().map(|reason| Skipped { qid: w.id.clone(), osm: *r, reason }));
+                after
             }
-        }
+            Err(reason) => {
+                plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason });
+                continue;
+            }
+        };
         if after == el.tags {
             plan.skipped.push(Skipped { qid: w.id.clone(), osm: *r, reason: "already has every tag".into() });
             continue;
@@ -601,6 +624,26 @@ mod tests {
             nodes: nodes.to_vec(),
             members: vec![],
         }
+    }
+
+    #[test]
+    fn housed_item_moves_to_operator() {
+        let t = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<crate::model::Tags>();
+        let want = |kv: &[(&str, &str)]| super::Want { id: "Q9".into(), sources: vec![], item: Some("Q9".into()), tags: t(kv) };
+        let office = t(&[("building", "yes"), ("wikidata", "Q1")]);
+        // Moved: the building's item in wikidata, the office in operator:wikidata.
+        let (after, _) = super::new_tags(&office, &want(&[("wikidata", "Q9"), ("operator:wikidata", "Q1")])).unwrap();
+        assert_eq!(after.get("wikidata").map(String::as_str), Some("Q9"));
+        assert_eq!(after.get("operator:wikidata").map(String::as_str), Some("Q1"));
+        // Not chosen: left alone.
+        assert!(super::new_tags(&office, &want(&[("wikidata", "Q9")])).is_err());
+        // Another operator already there: the office would be lost, left alone.
+        let run = t(&[("building", "yes"), ("wikidata", "Q1"), ("operator:wikidata", "Q2")]);
+        assert!(super::new_tags(&run, &want(&[("wikidata", "Q9"), ("operator:wikidata", "Q1")])).is_err());
+        // Nothing else is overwritten.
+        let (after, kept) = super::new_tags(&t(&[("wikipedia", "hu:A")]), &want(&[("wikidata", "Q9"), ("wikipedia", "hu:B")])).unwrap();
+        assert_eq!(after.get("wikipedia").map(String::as_str), Some("hu:A"));
+        assert_eq!(kept, vec!["kept existing wikipedia=hu:A".to_string()]);
     }
 
     fn plan() -> super::Plan {
