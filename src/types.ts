@@ -167,6 +167,8 @@ export interface NewItem {
   address: string | null;
   /** The OSM objects that get the item once it exists. */
   objects: OsmRef[];
+  /** Why its object was taken when no name agreed: by type, or its wikimedia_commons. */
+  typed?: string;
   /** [Q-id, label] for "instance of". */
   classes: [string, string][];
   /** Items that may be this already: the category is connected to one. */

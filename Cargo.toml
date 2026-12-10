@@ -2,6 +2,17 @@
 members = ["core", "cli", "src-tauri"]
 resolver = "2"
 
+# The app's version, the one place it is set: the crates, the Tauri app (no
+# version in tauri.conf.json), the User-Agent and the macOS and iOS bundles
+# (scripts/bundle-version.sh) all read it from here.
+[workspace.package]
+version = "1.0.0"
+
+# The App Store build number (CFBundleVersion), read by scripts/bundle-version.sh:
+# raise it for every upload to App Store Connect, on any platform.
+[workspace.metadata.app]
+build = 2
+
 [profile.release]
 codegen-units = 1
 lto = true

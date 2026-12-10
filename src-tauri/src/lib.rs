@@ -633,6 +633,19 @@ async fn image_categories(app: AppHandle, file: String) -> Result<Vec<String>, S
     .map_err(err)
 }
 
+/// A Commons category's page (HTML), asked when the mapper opens it.
+#[tauri::command]
+async fn category_description(app: AppHandle, category: String) -> Result<String, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::commons::category_description(&sparql, &category)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
 /// The Wikidata items Commons now knows for these categories: after the
 /// mapper created them on Wikidata.
 #[tauri::command]
@@ -721,6 +734,7 @@ pub fn run() {
             osm_logout,
             update_status,
             image_categories,
+            category_description,
             category_items,
             search_items,
             josm_open_file,

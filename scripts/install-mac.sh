@@ -12,6 +12,10 @@ OUT="target/release/bundle/macos"
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 npx tauri build --bundles app
+# Tauri takes the version from Cargo.toml but uses it as the build number too:
+# the build number comes from there as well, and the changed bundle is signed again.
+scripts/bundle-version.sh "$OUT/$APP/Contents/Info.plist"
+codesign --force --sign - "$OUT/$APP"
 
 # Quit the running copy, so the new one is what opens next.
 osascript -e 'quit app id "com.basilical.mapenricher"' 2>/dev/null || true
@@ -31,4 +35,4 @@ ditto "$OUT/$APP" "$DEST"
 rm -rf "$OUT/$APP" "$OUT/OSM Wikidata Matcher.app" "target/xcode/Build/Products/Release/OSM Wikidata Matcher.app"
 "$LSR" -f "$DEST"
 
-echo "Installed $DEST ($(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$DEST/Contents/Info.plist"))"
+echo "Installed $DEST ($(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$DEST/Contents/Info.plist"), build $(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$DEST/Contents/Info.plist"))"

@@ -1,6 +1,6 @@
 [package]
 name = "basilical-map-enricher"
-version = "1.0.0"
+version.workspace = true
 description = "Match OpenStreetMap objects with Wikidata items"
 authors = ["Peter Velosy"]
 edition = "2024"

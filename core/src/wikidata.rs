@@ -112,6 +112,15 @@ const ROOT_TAGS: &[(&str, &[&str])] = &[("rolling stock", &["historic=locomotive
 const PLACE_ROOTS: &[&str] =
     &["structure", "settlement", "archaeological site", "ruins", "protected area", "embassy", "consulate"];
 
+/// States of use (P5817) that say a thing ended: cancelled, decommissioned,
+/// out of service, abolished, disestablishment, permanently closed.
+const ENDED_STATE_A: &str = "Q30108381";
+const ENDED_STATE_B: &str = "Q11639308";
+const ENDED_STATE_C: &str = "Q56651571";
+const ENDED_STATE_D: &str = "Q125582222";
+const ENDED_STATE_E: &str = "Q12780996";
+const ENDED_STATE_F: &str = "Q104664889";
+
 /// Whether an item whose only point is its article's is a place: Some(true)
 /// for a place, None when it has no class to tell (unsure, Peter 22
 /// November), Some(false) for companies, events, people, networks. A class
@@ -381,6 +390,11 @@ pub struct WdItem {
     pub osm_ids: Vec<OsmRef>,
     pub heritage: bool,
     pub demolished: bool,
+    /// Its state of use (P5817) says it ended: cancelled, decommissioned, out
+    /// of service, abolished, disestablished, permanently closed. A line so is
+    /// gone; a station or a theatre so still stands.
+    #[serde(default)]
+    pub ended: bool,
     /// The year of P576 (dissolved, abolished or demolished), when given.
     pub dissolved_year: Option<i32>,
     /// For items without coordinates: the item in the area Wikidata ties
@@ -804,7 +818,7 @@ fn fetch_from(
             ep,
             &format!(
                 "SELECT ?item ?p ?v WHERE {{ VALUES ?item {{ {v} }} \
-                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 wdt:P6375 {CLAIM_PROPS} }} \
+                 VALUES ?p {{ wdt:P31 wdt:P373 wdt:P18 wdt:P402 wdt:P10689 wdt:P11693 wdt:P1435 wdt:P576 wdt:P5817 wdt:P6375 {CLAIM_PROPS} }} \
                  ?item ?p ?v }}"
             ),
         )?;
@@ -840,6 +854,14 @@ fn fetch_from(
                         it.address = Some(val.value.clone());
                     }
                 }
+                // State of use (P5817): Wikidata ends most lines so, without
+                // P576: 961 Hungarian bus routes "cancelled", 109 tram routes
+                // "decommissioned" (10-es busz, Salgótarján, 10 December).
+                "P5817" => match qid(val).as_deref() {
+                    Some("Q56556915") => it.demolished = true,
+                    Some(ENDED_STATE_A | ENDED_STATE_B | ENDED_STATE_C | ENDED_STATE_D | ENDED_STATE_E | ENDED_STATE_F) => it.ended = true,
+                    _ => {}
+                },
                 "P576" => {
                     it.demolished = true;
                     let y = year_of(&val.value);

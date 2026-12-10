@@ -1656,3 +1656,17 @@ body:not(.has-session) .filters {
   flex: 1;
   min-width: 0;
 }
+
+/* A Commons category's own page: its descriptions and boxes. */
+.commons-desc {
+  margin: 8px 0 12px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--line);
+  font-size: 13px;
+  line-height: 1.45;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.commons-desc p {
+  margin: 0 0 6px;
+}

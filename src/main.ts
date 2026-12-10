@@ -1213,9 +1213,15 @@ function renderCandidate(c: Candidate, i: number, it: MatchItem) {
 // Linking an item to an OSM object the matcher did not offer
 
 function pickObjectBox(it: MatchItem) {
-  const open = it.candidates.length === 0 ? "open" : "";
+  return objectEntryBox(it.candidates.length > 0);
+}
+
+/** Type and id of an OSM object the matcher did not offer: for an item, and
+ * for an item made from a Commons category. */
+function objectEntryBox(offered: boolean) {
+  const open = offered ? "" : "open";
   return `<details class="pick-object" ${open}>
-    <summary>${it.candidates.length ? "None of these? Enter the OSM object" : "It is on OSM: enter the object"}</summary>
+    <summary>${offered ? "None of these? Enter the OSM object" : "It is on OSM: enter the object"}</summary>
     <div class="pick-row">
       <select id="pick-type" aria-label="Object type">
         <option value="node">Node</option><option value="way">Way</option><option value="relation">Relation</option>
@@ -1247,6 +1253,31 @@ function distanceM(a: [number, number], b: [number, number]) {
 }
 
 function bindPickObject(el: HTMLElement, it: MatchItem) {
+  bindObjectEntry(
+    el,
+    (r) => {
+      const known = it.candidates.findIndex((c) => c.primary === r || c.members.includes(r));
+      if (known >= 0) pickCandidate(known);
+      return known >= 0;
+    },
+    (r, f) => {
+      const d = it.item.coords.length ? Math.min(...it.item.coords.map((c) => distanceM(c, f.center))) : null;
+      const reasons = ["entered by you"];
+      if (d != null) reasons.push(d < 1000 ? `${Math.round(d)} m from the item's point` : `${(d / 1000).toFixed(1)} km from the item's point`);
+      else reasons.push("the item has no coordinates to compare with");
+      if (f.tags.wikidata) reasons.push(`already has wikidata=${f.tags.wikidata}`);
+      it.candidates.push({ primary: r, members: [r], optional: [], score: 0, distance_m: d, name_score: 0, matched_name: null, type_score: 0, reasons, manual: true });
+      state.candidateIdx = it.candidates.length - 1;
+      renderDetail();
+      refreshSelection();
+      fitItem(it);
+    },
+  );
+}
+
+/** Reads the entered object from OSM: `known` handles one already offered
+ * (true when it did), `found` the object read. */
+function bindObjectEntry(el: HTMLElement, known: (r: OsmRef) => boolean, found: (r: OsmRef, f: Feature) => void) {
   const input = el.querySelector<HTMLInputElement>("#pick-id");
   const type = el.querySelector<HTMLSelectElement>("#pick-type");
   const go = el.querySelector<HTMLButtonElement>("#pick-go");
@@ -1254,22 +1285,12 @@ function bindPickObject(el: HTMLElement, it: MatchItem) {
   const show = async () => {
     const r = parseObjectRef(input.value, type.value);
     if (!r) return toast("Enter the object's number, or paste its openstreetmap.org link.", true);
-    const known = it.candidates.findIndex((c) => c.primary === r || c.members.includes(r));
-    if (known >= 0) return pickCandidate(known);
+    if (known(r)) return;
     const f = await busy("Reading the object from OSM", () => invoke<Feature | null>("osm_object", { osm: r }));
     if (f === undefined) return;
     if (!f) return toast(`${r} is not on OSM, or it was deleted.`, true);
     state.session!.features[r] = f;
-    const d = it.item.coords.length ? Math.min(...it.item.coords.map((c) => distanceM(c, f!.center))) : null;
-    const reasons = ["entered by you"];
-    if (d != null) reasons.push(d < 1000 ? `${Math.round(d)} m from the item's point` : `${(d / 1000).toFixed(1)} km from the item's point`);
-    else reasons.push("the item has no coordinates to compare with");
-    if (f.tags.wikidata) reasons.push(`already has wikidata=${f.tags.wikidata}`);
-    it.candidates.push({ primary: r, members: [r], optional: [], score: 0, distance_m: d, name_score: 0, matched_name: null, type_score: 0, reasons, manual: true });
-    state.candidateIdx = it.candidates.length - 1;
-    renderDetail();
-    refreshSelection();
-    fitItem(it);
+    found(r, f);
   };
   go.addEventListener("click", (e) => {
     e.preventDefault();
@@ -1295,6 +1316,74 @@ function fetchImageCats(w: { qid: string; image: string | null; commons_category
       if (cs.length && state.selected?.item.qid === w.qid) renderDetail();
     })
     .catch(() => imageCats.delete(w.qid));
+}
+
+/** Category -> its Commons page, cleaned to text and links; asked when opened. */
+const catDescs = new Map<string, string>();
+
+function fetchCategoryDescription(category: string) {
+  if (catDescs.has(category)) return;
+  catDescs.set(category, "");
+  invoke<string>("category_description", { category })
+    .then((html) => {
+      catDescs.set(category, cleanCommonsHtml(html));
+      if (state.newSelected?.category === category) {
+        if (state.mode === "newlink") renderNewLinkDetail();
+        else renderNewDetail();
+      }
+    })
+    .catch(() => catDescs.delete(category));
+}
+
+/** Text and links of a Commons page: the descriptions in each language and the
+ * boxes (monument ID and the like), without images, maps, the coordinates box
+ * (the map shows them) or anything that runs. Parsed inertly by DOMParser. */
+function cleanCommonsHtml(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc
+    .querySelectorAll("script,style,img,.mw-kartographer-maplink,.geo,.wikidatainfobox,.navbox,.mw-empty-elt")
+    .forEach((e) => e.remove());
+  const inline = (n: Node): string => {
+    if (n.nodeType === Node.TEXT_NODE) return esc(n.textContent ?? "");
+    if (!(n instanceof Element)) return "";
+    const inner = Array.from(n.childNodes).map(inline).join("");
+    if (n.tagName === "A") {
+      let href = n.getAttribute("href") ?? "";
+      if (href.startsWith("/wiki/")) href = "https://commons.wikimedia.org" + href;
+      else if (href.startsWith("//")) href = "https:" + href;
+      return /^https?:\/\//.test(href) ? `<a href="#" data-url="${esc(href)}">${inner}</a>` : inner;
+    }
+    if (n.tagName === "B" || n.tagName === "STRONG") return `<b>${inner}</b>`;
+    if (n.tagName === "BR") return " ";
+    return inner;
+  };
+  const blocks: string[] = [];
+  const root = doc.querySelector(".mw-parser-output") ?? doc.body;
+  const walk = (el: Element) => {
+    for (const c of Array.from(el.children)) {
+      if (c.tagName === "TABLE") {
+        // Coordinates are on the map; other boxes say what the thing is.
+        if (/Object location|Camera location/.test(c.textContent ?? "")) continue;
+        for (const tr of Array.from(c.querySelectorAll("tr"))) {
+          const cells = Array.from(tr.children).map((td) => inline(td).replace(/\s+/g, " ").trim()).filter(Boolean);
+          if (cells.length) blocks.push(cells.join(": "));
+        }
+      } else if (c.classList.contains("description") || ["P", "LI", "DD", "DT", "H2", "H3", "H4"].includes(c.tagName)) {
+        const t = inline(c).replace(/\s+/g, " ").trim();
+        if (t) blocks.push(t);
+      } else {
+        walk(c);
+      }
+    }
+  };
+  walk(root);
+  return blocks.map((b) => `<p>${b}</p>`).join("");
+}
+
+function commonsDescription(n: NewItem) {
+  fetchCategoryDescription(n.category);
+  const d = catDescs.get(n.category);
+  return d ? `<div class="commons-desc">${d}</div>` : "";
 }
 
 const DECIDED: Record<string, string> = {
@@ -2893,7 +2982,7 @@ function renderNewDetail() {
   const head = `<div class="item-head">
       <h2>${esc(n.label)}</h2>
       <div class="desc">A Commons category with no Wikidata item. ${n.photos} of its photos were taken here. ${link(candidateUrl(newKey(n)), "Open on Commons")}</div>
-    </div>`;
+    </div>${commonsDescription(n)}`;
   // Done: the item, and where its OSM link went.
   if (d) {
     el.innerHTML = `${
@@ -2987,7 +3076,7 @@ function renderNewDetail() {
       <h3>On OSM</h3>
       ${
         n.objects.length
-          ? `<ul class="members">${objects}</ul><div class="muted">Linked under Link OSM to Wikidata once the item exists.</div>`
+          ? `<ul class="members">${objects}</ul>${n.typed ? `<div class="muted">${esc(n.typed)}.</div>` : ""}<div class="muted">Linked under Link OSM to Wikidata once the item exists.</div>`
           : `<div class="muted">No OSM object matches it. Map it after creating the item: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}.</div>`
       }
       <div class="muted qs-note" id="qs-note"></div>
@@ -3040,6 +3129,9 @@ function renderNewDetail() {
 
 /** Task 3, for an item made or connected from a category: its OSM object
  * gets wikidata and wikimedia_commons. */
+/** Created item -> the object the mapper entered for it, with why. */
+const enteredNew = new Map<string, { osm: OsmRef; reasons: string[] }>();
+
 async function decideNewLink(kind: "accepted" | "rejected" | null) {
   const n = state.newSelected;
   const q = state.newLinkQ;
@@ -3075,24 +3167,46 @@ function renderNewLinkDetail() {
   if (!n || !q || !s) return;
   const d = state.decisions[q];
   const [lon, lat] = n.coord;
+  const entered = enteredNew.get(q);
   const objects = n.objects
     .slice(0, 20)
-    .map((m) => `<li>${link(osmUrl(m), m)} ${esc(featureName(s.features[m]) || typeSummary(s.features[m]))}</li>`)
+    .map(
+      (m) =>
+        `<li>${link(osmUrl(m), m)} ${esc(featureName(s.features[m]) || typeSummary(s.features[m]))}${
+          entered?.osm === m ? ` <span class="muted">· ${entered.reasons.map(esc).join(" · ")}</span>` : ""
+        }</li>`,
+    )
     .join("");
   el.innerHTML = `
     ${d ? `<div class="banner ${d.kind}">${DECIDED[d.kind] ?? ""}${d.kind === "exported" ? "" : ` · <a href="#" id="undo">Undo</a>`}</div>` : ""}
     <div class="item-head">
       <h2>${esc(newForm[n.category]?.labels.en || n.label)}</h2>
-      <div class="desc">${link(`https://www.wikidata.org/wiki/${q}`, q)}, made from the Commons category ${link(candidateUrl(newKey(n)), n.category)}.</div>
+      <div class="desc">${link(`https://www.wikidata.org/wiki/${q}`, q)}, ${n.existing.some((e) => e.qid === q) ? "connected to" : "made from"} the Commons category ${link(candidateUrl(newKey(n)), n.category)}.</div>
     </div>
+    ${commonsDescription(n)}
     <h3>${n.objects.length ? "OSM object" : "Not on OSM"}</h3>
     ${
       n.objects.length
-        ? `<ul class="members">${objects}</ul><div class="muted">Gets <code>wikidata=${esc(q)}</code> and <code>wikimedia_commons=${esc(newKey(n))}</code>.</div>`
-        : `<div class="muted">No OSM object matches it. Map it with <code>wikidata=${esc(q)}</code>: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}.</div>`
+        ? `<ul class="members">${objects}</ul>${n.typed && !entered ? `<div class="muted">${esc(n.typed)}.</div>` : ""}<div class="muted">Gets <code>wikidata=${esc(q)}</code> and <code>wikimedia_commons=${esc(newKey(n))}</code>.</div>`
+        : `<div class="muted">No OSM object matches it. Map it with <code>wikidata=${esc(q)}</code>: ${link(`https://www.openstreetmap.org/edit#map=19/${lat}/${lon}`, "edit OSM here")}, or enter the object if it is mapped already.</div>`
     }
+    ${d ? "" : objectEntryBox(n.objects.length > 0)}
     ${d ? actionBar(null) : actionBar(n.objects.length ? { label: "Link", enabled: true, reject: true } : null)}`;
   bindLinks(el);
+  if (!d)
+    bindObjectEntry(
+      el,
+      (r) => n.objects.includes(r),
+      (r, f) => {
+        const dist = distanceM(n.coord, f.center);
+        const reasons = ["entered by you", dist < 1000 ? `${Math.round(dist)} m from the photos` : `${(dist / 1000).toFixed(1)} km from the photos`];
+        if (f.tags.wikidata) reasons.push(`already has wikidata=${f.tags.wikidata}`);
+        enteredNew.set(q, { osm: r, reasons });
+        n.objects = [r];
+        renderNewLinkDetail();
+        refreshNewSelection();
+      },
+    );
   bindActionBar(el, () => decideNewLink("accepted"), () => decideNewLink("rejected"));
   el.querySelector("#undo")?.addEventListener("click", (e) => {
     e.preventDefault();

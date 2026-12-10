@@ -195,7 +195,7 @@ fn feature_names(f: &Feature) -> impl Iterator<Item = &str> {
 /// How well the item's class tags (P1282) fit the feature: 1 specific match,
 /// 0.8 a building built as one, 0.6 only a generic building match, 0.35
 /// nothing known, 0 a known mismatch.
-fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
+pub(crate) fn type_score(class_tags: &[String], f: &Feature) -> (f64, Option<String>) {
     if class_tags.is_empty() {
         return (0.35, None);
     }
@@ -785,6 +785,8 @@ pub fn build_session(
                 .cloned()
         });
         let kind = item_kind(item, &classes, &class_tags);
+        // A line whose state of use says it ended runs no more: no route in OSM.
+        let demolished = item.demolished || (item.ended && is_line(&class_tags));
         let under = |root: &str| classes.iter().any(|c| c.excluded.iter().any(|e| e == root));
         // Buildings and places: their remains count as the thing.
         let physical = kind != ItemKind::Company
@@ -793,7 +795,7 @@ pub fn build_session(
         // the order left: the place lives on as a suburb or a ruin. A
         // destroyed building does not, unless what is left is a ruin.
         let remains = kind != ItemKind::Company && ["structure", "archaeological site", "ruins"].iter().any(|r| under(r));
-        let lives_on = item.demolished && physical && !(under("destroyed building") && !under("ruins"));
+        let lives_on = demolished && physical && !(under("destroyed building") && !under("ruins"));
         let link_key = kind.link_key();
         let mut linked: Vec<OsmRef> = index.wikidata.get(&item.qid).cloned().unwrap_or_default();
         if kind == ItemKind::Company {
@@ -831,6 +833,9 @@ pub fn build_session(
             }
             for q in item.claims.get("P547").into_iter().flatten() {
                 v.extend(by_subject.get(q.as_str()).into_iter().flatten().copied());
+            }
+            if item.claims.contains_key("P138") {
+                v.extend((0..features.len()).filter(|&i| namesake_hit(item, &features[i], &wd.entity_labels).is_some()));
             }
             // Placed through a village, a suburb or a street: only what lies
             // there (Catholic church of village A, not of village B).
@@ -900,7 +905,7 @@ pub fn build_session(
                     type_score(&class_tags, f)
                 };
                 // A living quarter is no ruin; a deserted village may be one.
-                let (ts, tag_hit) = if (remains || (physical && item.demolished)) && ts < 1.0 {
+                let (ts, tag_hit) = if (remains || (physical && demolished)) && ts < 1.0 {
                     let r = ruins_score(&class_tags, f);
                     if r.0 > ts { r } else { (ts, tag_hit) }
                 } else {
@@ -920,6 +925,14 @@ pub fn build_session(
                 if subject_hit && best_name.0 < 0.85 {
                     best_name = (0.85, f.name().map(String::from));
                 }
+                // Named after (P138) the one the object's name names, when the
+                // type fits: "Preĝejo apostolo Sankta Andreo" (only an
+                // Esperanto label, no coordinates) is the "Szent András apostol
+                // templom" (Zagyvaróna, 10 December). Only without coordinates.
+                let namesake = if d.is_none() && ts >= 1.0 { namesake_hit(item, f, &wd.entity_labels) } else { None };
+                if namesake.is_some() && best_name.0 < 0.8 {
+                    best_name = (0.8, f.name().map(String::from));
+                }
                 // From over the boundary: only the same name on a fitting object
                 // (Szanda's item found Szanda's postal-code boundary from Bercel).
                 if item.outside && !(best_name.0 >= 0.9 && ts >= 1.0) {
@@ -935,7 +948,7 @@ pub fn build_session(
                     // No distance to lean on: the name or the address has to carry it.
                     None => best_name.0 >= 0.7 || (addr && ts >= 0.6),
                 };
-                if !(pointed || wiki || plausible || subject_hit) {
+                if !(pointed || wiki || plausible || subject_hit || namesake.is_some()) {
                     continue;
                 }
                 let mut score = match d_eff {
@@ -967,6 +980,9 @@ pub fn build_session(
                 }
                 if ref_hit {
                     reasons.push(format!("ref {} in the name", f.tags.get("ref").map(|s| s.as_str()).unwrap_or("")));
+                }
+                if let Some(n) = &namesake {
+                    reasons.push(format!("named after the same ({n})"));
                 }
                 if subject_hit {
                     reasons.push(format!("commemorates the same ({})", f.tags.get("subject:wikidata").map(|s| s.as_str()).unwrap_or("")));
@@ -1032,7 +1048,7 @@ pub fn build_session(
             ItemStatus::Linked
         } else if excluded_because.is_some() {
             ItemStatus::Excluded
-        } else if item.demolished && (!lives_on || cands.is_empty()) {
+        } else if demolished && (!lives_on || cands.is_empty()) {
             ItemStatus::Demolished
         } else if cands.is_empty() {
             ItemStatus::NoCandidate
@@ -1070,7 +1086,7 @@ pub fn build_session(
                 && best - second >= 0.12
                 && !item.found_by_name
                 && twins.is_empty()
-                && !item.demolished
+                && !demolished
                 && !item.place_unsure
             {
                 ItemStatus::Suggested
@@ -1186,6 +1202,22 @@ fn demote_shared_suggestions(items: &mut [MatchItem]) {
 }
 
 /// The item commemorates (P547) one of the object's subject:wikidata.
+/// The item's namesake (P138) named by the object: its name:etymology:wikidata,
+/// or its name holding the namesake's whole label in the area's language. A
+/// label of one word ("Mária", "Petőfi") names too many: two words at least.
+/// Returns the namesake's label.
+fn namesake_hit(item: &WdItem, f: &Feature, labels: &HashMap<String, String>) -> Option<String> {
+    let qs = item.claims.get("P138")?;
+    let etym: Vec<&str> = f.tags.get("name:etymology:wikidata").map(|v| v.split(';').map(str::trim).collect()).unwrap_or_default();
+    let name = format!(" {} ", crate::text::normalize(f.name()?));
+    qs.iter().find_map(|q| {
+        let label = labels.get(q)?;
+        let l = crate::text::normalize(label);
+        let hit = etym.contains(&q.as_str()) || (l.split(' ').count() >= 2 && name.contains(&format!(" {l} ")));
+        hit.then(|| label.clone())
+    })
+}
+
 fn same_subject(item: &WdItem, f: &Feature) -> bool {
     let Some(subjects) = f.tags.get("subject:wikidata") else { return false };
     let qs: Vec<&str> = subjects.split(';').map(str::trim).collect();
@@ -1348,6 +1380,22 @@ mod tests {
             street_ways: Vec::new(),
             routes: Vec::new(),
         }
+    }
+
+    /// Zagyvaróna, 10 December: Q85983082 is named after Andrew the Apostle.
+    #[test]
+    fn namesake_in_the_name() {
+        let mut it = WdItem { qid: "Q85983082".into(), ..Default::default() };
+        it.claims.insert("P138".into(), vec!["Q43399".into()]);
+        let labels: HashMap<String, String> =
+            [("Q43399".to_string(), "András apostol".to_string()), ("Q1".to_string(), "Mária".to_string())].into();
+        let church = feature(&[("name", "Szent András apostol templom")]);
+        assert_eq!(namesake_hit(&it, &church, &labels).as_deref(), Some("András apostol"));
+        assert!(namesake_hit(&it, &feature(&[("name", "Andrássy út")]), &labels).is_none());
+        assert!(namesake_hit(&it, &feature(&[("name", "Templom"), ("name:etymology:wikidata", "Q43399")]), &labels).is_some());
+        // One word names too many things.
+        it.claims.insert("P138".into(), vec!["Q1".into()]);
+        assert!(namesake_hit(&it, &feature(&[("name", "Mária templom")]), &labels).is_none());
     }
 
     #[test]

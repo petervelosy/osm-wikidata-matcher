@@ -14,7 +14,7 @@ use crate::text::{normalize, NameScorer};
 use crate::wikidata::Sparql;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const API: &str = "https://commons.wikimedia.org/w/api.php";
 
@@ -33,6 +33,25 @@ pub fn image_categories(sparql: &Sparql, file: &str) -> Result<Vec<String>> {
         .filter_map(|c| c["title"].as_str())
         .map(|t| t.trim_start_matches("Category:").to_string())
         .collect())
+}
+
+/// The category page as Commons shows it (HTML): its descriptions in each
+/// language, often with the building date, the architect, the monument ID.
+/// Asked when the mapper opens the category; the UI keeps text and links only.
+pub fn category_description(sparql: &Sparql, category: &str) -> Result<String> {
+    let page = format!("Category:{}", category.trim_start_matches("Category:"));
+    let r = sparql.mediawiki(
+        API,
+        &[
+            ("action", "parse"),
+            ("page", page.as_str()),
+            ("prop", "text"),
+            ("disableeditsection", "1"),
+            ("disablelimitreport", "1"),
+            ("uselang", "en"),
+        ],
+    )?;
+    Ok(r["parse"]["text"].as_str().unwrap_or("").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -121,7 +140,9 @@ struct FilePoint {
 
 /// The coordinates of a category's files (the first 50), None if Commons
 /// did not answer.
-fn file_points(sparql: &Sparql, title: &str) -> Option<Vec<FilePoint>> {
+/// The category's files with coordinates, and the names of its first 50 files
+/// (with or without coordinates), from the same request.
+fn file_points(sparql: &Sparql, title: &str) -> Option<(Vec<FilePoint>, Vec<String>)> {
     let r = sparql
         .mediawiki_kept(
             KEEP,
@@ -138,17 +159,18 @@ fn file_points(sparql: &Sparql, title: &str) -> Option<Vec<FilePoint>> {
             ],
         )
         .ok()?;
-    Some(
-        r["query"]["pages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|p| p["coordinates"].as_array().into_iter().flatten())
-            .filter_map(|c| {
-                Some(FilePoint { at: [c["lon"].as_f64()?, c["lat"].as_f64()?], camera: c["primary"].as_bool().unwrap_or(false) })
-            })
-            .collect(),
-    )
+    let pages = r["query"]["pages"].as_array().cloned().unwrap_or_default();
+    let names = pages
+        .iter()
+        .filter_map(|p| p["title"].as_str())
+        .map(|t| t.trim_start_matches("File:").replace('_', " "))
+        .collect();
+    let points = pages
+        .iter()
+        .flat_map(|p| p["coordinates"].as_array().into_iter().flatten())
+        .filter_map(|c| Some(FilePoint { at: [c["lon"].as_f64()?, c["lat"].as_f64()?], camera: c["primary"].as_bool().unwrap_or(false) }))
+        .collect();
+    Some((points, names))
 }
 
 /// A set, not a thing: Commons names sets "<plural> in <place>" in every
@@ -159,6 +181,11 @@ fn is_set(title: &str, root: &str) -> bool {
     // "Interior of …", "Pulpit of the Lutheran church in Sopron".
     let head = title.split_whitespace().next().unwrap_or("").to_lowercase();
     if PART_HEADS.contains(&head.as_str()) {
+        return true;
+    }
+    // Or after the thing: "Mary Magdalene Church in Sopronbánfalva-frescos".
+    let tail = title.rsplit(|c: char| c == ' ' || c == '-').next().unwrap_or("").to_lowercase();
+    if PART_HEADS.contains(&tail.as_str()) {
         return true;
     }
     let root = root.split(" (").next().unwrap_or(root);
@@ -174,6 +201,14 @@ fn is_set(title: &str, root: &str) -> bool {
             .strip_suffix(&format!("{sep}{}", root.trim()))
             .and_then(|head| head.split_whitespace().last())
             .is_some_and(|w| w.ends_with('s') && w.chars().count() > 3)
+    })
+}
+
+/// Named as a set of any place: "Churches in Zagyvapálfalva" under Salgótarján,
+/// which `is_set` (the area's own name only) lets through.
+fn named_as_set(title: &str) -> bool {
+    [" in ", " of "].iter().any(|sep| {
+        title.split(sep).next().filter(|h| h.len() < title.len()).and_then(|h| h.split_whitespace().last()).is_some_and(|w| w.ends_with('s') && w.chars().count() > 3)
     })
 }
 
@@ -291,12 +326,19 @@ pub fn category_links(
     let mut loose: HashSet<(OsmRef, String)> = HashSet::new();
     let mut by_object: BTreeMap<OsmRef, Vec<Entity>> = BTreeMap::new();
     let mut members: HashMap<OsmRef, Vec<OsmRef>> = HashMap::new();
+    // Objects naming a category already, without an item: by category title.
+    let mut tagged: HashMap<&str, Vec<OsmRef>> = HashMap::new();
+    for f in features.iter().filter(|f| !f.tags.contains_key("wikidata")) {
+        if let Some(c) = f.tags.get("wikimedia_commons").and_then(|v| v.strip_prefix("Category:")) {
+            tagged.entry(c.trim()).or_default().push(f.osm);
+        }
+    }
     // Objects with an item: a category without one beside them is a part.
     let known: Vec<&Feature> = features.iter().filter(|f| f.tags.contains_key("wikidata")).collect();
     let mut new_items: Vec<NewItem> = Vec::new();
     for (i, (title, core)) in wanted.iter().enumerate() {
         report(progress, &format!("Placing {} Commons categories by their photos", wanted.len()), Some(i as f32 / wanted.len() as f32));
-        let Some(files) = file_points(sparql, title) else { continue };
+        let Some((files, file_names)) = file_points(sparql, title) else { continue };
         // Both kinds place the category and find its object: a camera stands
         // a few dozen metres off. Only object locations say where it is.
         let pts: Vec<Coord> = files.iter().map(|p| p.at).collect();
@@ -341,6 +383,8 @@ pub fn category_links(
             .into(),
             objects: vec![],
             existing: vec![],
+            files: file_names.clone(),
+            typed: None,
             // What the title says it is: a house is a building.
             classes: match &kind {
                 CategoryKind::Address(..) => vec![("Q41176".into(), "building".into())],
@@ -348,6 +392,17 @@ pub fn category_links(
                 CategoryKind::Other => vec![],
             },
         });
+        // An object that already names this category is its object: it gets
+        // the item once made (Fegyvert fogó munkás, n1856993409, 10 December).
+        if let Some(n) = new_item.as_mut() {
+            let named: Vec<OsmRef> = tagged.get(title.as_str()).cloned().unwrap_or_default();
+            if !named.is_empty() {
+                n.objects = named;
+                n.typed = Some("It already has wikimedia_commons naming this category".into());
+                new_items.extend(new_item);
+                continue;
+            }
+        }
         let mut found: Vec<(f64, f64, &Feature, String)> = Vec::new();
         for f in &open {
             let d = haversine_m(mid, f.center);
@@ -409,14 +464,32 @@ pub fn category_links(
         new_items.extend(new_item);
     }
     report(progress, "Finding classes for new items", None);
-    classes_from_parents(sparql, &mut new_items);
+    let parents = classes_from_parents(sparql, &mut new_items);
     report(progress, "Looking for Wikidata items of Commons categories", None);
     // PetScan's answer is a day old at most; items made since have the link.
     let titles: Vec<String> = new_items.iter().map(|n| n.category.clone()).collect();
-    if let Ok(have) = category_items(sparql, &titles) {
-        new_items.retain(|n| created.contains(&n.category) || !have.contains_key(&n.category));
-    }
+    let have = category_items(sparql, &titles).unwrap_or_default();
+    new_items.retain(|n| created.contains(&n.category) || !have.contains_key(&n.category));
     existing_items(sparql, items, lang, &scorer, &area_words, &mut new_items);
+    for (i, osm, d, class) in by_type(sparql, &open, &mut new_items, &have, &parents) {
+        let n = &mut new_items[i];
+        n.objects.push(osm);
+        let why = if class.contains(':') { class.clone() } else { format!("the only {class} at its photos, {d:.0} m from them") };
+        n.typed = Some(format!("Found by type, the names differ: {why}"));
+        loose.insert((osm, n.category.clone()));
+        by_object.entry(osm).or_default().push(Entity {
+            qid: format!("Category:{}", n.category),
+            label: n.category.clone(),
+            description: Some("Commons category without a Wikidata item".into()),
+            sitelinks: n.photos,
+            born: None,
+            died: None,
+            human: false,
+            score: 0.7,
+            reasons: vec![why, "the names differ".into()],
+        });
+        members.entry(osm).or_insert_with(|| vec![osm]);
+    }
     let links = by_object
         .into_iter()
         .map(|(osm, mut cands)| {
@@ -480,12 +553,21 @@ pub struct NewItem {
     /// Wikidata items that may be this already, best first: the category is
     /// then connected to one instead of making another.
     pub existing: Vec<crate::secondary::Entity>,
+    /// Why its object was taken when no name agreed: by type, or its wikimedia_commons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    /// Names of its first 50 files: an item whose image (P18) is one of them
+    /// is offered as its item.
+    #[serde(skip)]
+    pub files: Vec<String>,
 }
 
 /// Items that may already be a category's thing: those whose Commons category
 /// (P373) is the title, which Commons does not count as a link; and items here
-/// with the same street address or a like name near the photos. Items with
-/// another Commons category have their own: this one is a part or a view.
+/// with the same street address or a like name near the photos; and items
+/// whose image (P18) is in the category, with or without coordinates, in any
+/// language. Items with another Commons category have their own: this one is
+/// a part or a view.
 fn existing_items(
     sparql: &Sparql,
     items: &[crate::wikidata::WdItem],
@@ -517,7 +599,39 @@ fn existing_items(
             by_p373.entry(c.value.clone()).or_default().push((qid, label, r.get("desc").map(|d| d.value.clone())));
         }
     }
-    for n in new_items.iter_mut() {
+    // An item's image in a category: the category may be its thing. Not when
+    // several items' images share the category (a set: "Volvo 7700 in Pécs"
+    // holds eight bus lines' pictures), when the image is in several of these
+    // categories and the title does not name the item (Lábasház's picture is
+    // also in "Maria well, Sopron"), or when the item lies over 250 m from
+    // the photos (Péter-hegy's picture in a bridge's category).
+    let image_of = |n: &NewItem, it: &crate::wikidata::WdItem| {
+        it.image.as_ref().is_some_and(|i| n.files.iter().any(|f| f == i))
+            && it.commons_category.as_ref().is_none_or(|c| *c == n.category)
+    };
+    let mut by_image: HashMap<usize, Vec<&str>> = HashMap::new();
+    let mut image_in: HashMap<&str, usize> = HashMap::new();
+    for (i, n) in new_items.iter().enumerate() {
+        for it in items.iter().filter(|it| image_of(n, it)) {
+            by_image.entry(i).or_default().push(it.qid.as_str());
+            *image_in.entry(it.qid.as_str()).or_default() += 1;
+        }
+    }
+    let image_items: HashMap<usize, String> = by_image
+        .into_iter()
+        .filter(|(_, qs)| qs.len() == 1)
+        .filter_map(|(i, qs)| {
+            let it = items.iter().find(|it| it.qid == qs[0])?;
+            let n = &new_items[i];
+            let named = it.names.iter().any(|m| {
+                let m = normalize(m);
+                !m.is_empty() && format!(" {} ", normalize(&n.category)).contains(&format!(" {m} "))
+            });
+            let near = it.coords.iter().map(|c| haversine_m(*c, n.coord)).min_by(f64::total_cmp).is_none_or(|d| d <= 250.0);
+            (near && (image_in[qs[0]] == 1 || named)).then(|| (i, qs[0].to_string()))
+        })
+        .collect();
+    for (i, n) in new_items.iter_mut().enumerate() {
         let mut found: Vec<crate::secondary::Entity> = Vec::new();
         let entity = |qid: &str, label: &str, description: Option<String>, score: f64, reasons: Vec<String>| crate::secondary::Entity {
             qid: qid.to_string(),
@@ -535,6 +649,18 @@ fn existing_items(
         }
         for it in items {
             if found.iter().any(|e| e.qid == it.qid) || it.commons_category.as_ref().is_some_and(|c| *c != n.category) {
+                continue;
+            }
+            if let Some(image) = it.image.as_ref().filter(|_| image_items.get(&i) == Some(&it.qid)) {
+                // A file named as the category is its picture, not a detail's.
+                let stem = image.rsplit_once('.').map(|(s, _)| s).unwrap_or(image);
+                let same_name = normalize(stem) == normalize(&n.category);
+                let label = it.label.clone().or_else(|| it.names.first().cloned()).unwrap_or_else(|| it.qid.clone());
+                let mut reasons = vec!["its image (P18) is in this category".to_string()];
+                if same_name {
+                    reasons.push("the file is named as the category".into());
+                }
+                found.push(entity(&it.qid, &label, it.description.clone(), if same_name { 0.95 } else { 0.85 }, reasons));
                 continue;
             }
             let Some(d) = it.coords.iter().map(|c| haversine_m(*c, n.coord)).min_by(f64::total_cmp) else { continue };
@@ -624,10 +750,48 @@ fn address_of(title: &str, area_words: &[String]) -> String {
 
 /// The parent categories' "category contains" (P4224): "Houses in
 /// Szombathely" holds houses. One Commons request per 50 categories, one query.
-fn classes_from_parents(sparql: &Sparql, items: &mut [NewItem]) {
+fn classes_from_parents(sparql: &Sparql, items: &mut [NewItem]) -> HashMap<String, Vec<String>> {
+    let titles: Vec<String> = items.iter().map(|n| n.category.clone()).collect();
+    let parents = parents_of(sparql, &titles);
+    let contains = classes_of(sparql, parents.values().flatten());
+    for n in items.iter_mut() {
+        for p in parents.get(&n.category).into_iter().flatten() {
+            for c in contains.get(p).into_iter().flatten() {
+                if !n.classes.contains(c) {
+                    n.classes.push(c.clone());
+                }
+            }
+        }
+    }
+    // Parents that say nothing: one level further up. "Bus stations in
+    // Salgótarján" and "Churches in Zagyvapálfalva" have no P4224, "Bus
+    // stations in Hungary" and "Churches in Hungary" have (10 December).
+    let bare: Vec<String> =
+        items.iter().filter(|n| n.classes.is_empty()).flat_map(|n| parents.get(&n.category).into_iter().flatten().cloned()).collect::<HashSet<_>>().into_iter().collect();
+    if bare.is_empty() {
+        return parents;
+    }
+    let grand = parents_of(sparql, &bare);
+    let contains = classes_of(sparql, grand.values().flatten());
+    for n in items.iter_mut().filter(|n| n.classes.is_empty()) {
+        for p in parents.get(&n.category).into_iter().flatten() {
+            for g in grand.get(p).into_iter().flatten() {
+                for c in contains.get(g).into_iter().flatten() {
+                    if !n.classes.contains(c) {
+                        n.classes.push(c.clone());
+                    }
+                }
+            }
+        }
+    }
+    parents
+}
+
+/// The visible parent categories of these categories (titles without "Category:").
+fn parents_of(sparql: &Sparql, titles: &[String]) -> HashMap<String, Vec<String>> {
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-    for chunk in items.chunks(50) {
-        let titles = chunk.iter().map(|n| format!("Category:{}", n.category)).collect::<Vec<_>>().join("|");
+    for chunk in titles.chunks(50) {
+        let titles = chunk.iter().map(|c| format!("Category:{c}")).collect::<Vec<_>>().join("|");
         let mut cont: Option<String> = None;
         loop {
             let mut params = vec![
@@ -655,17 +819,22 @@ fn classes_from_parents(sparql: &Sparql, items: &mut [NewItem]) {
             }
         }
     }
-    let all: HashSet<&String> = parents.values().flatten().collect();
+    parents
+}
+
+/// What each category contains (P4224 of the item whose Commons category it is), humans left out.
+fn classes_of<'a>(sparql: &Sparql, cats: impl Iterator<Item = &'a String>) -> HashMap<String, Vec<(String, String)>> {
+    let all: HashSet<&String> = cats.collect();
+    let mut contains: HashMap<String, Vec<(String, String)>> = HashMap::new();
     if all.is_empty() {
-        return;
+        return contains;
     }
     let values = all.iter().map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" ");
     let q = format!(
         "SELECT ?c ?class ?label WHERE {{ VALUES ?c {{ {values} }} ?cat wdt:P373 ?c ; wdt:P4224 ?class . \
          OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
     );
-    let Ok(rows) = sparql.query_any(&q) else { return };
-    let mut contains: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let Ok(rows) = sparql.query_any(&q) else { return contains };
     for r in &rows {
         let (Some(c), Some(class)) = (r.get("c"), r.get("class")) else { continue };
         let q = class.value.rsplit('/').next().unwrap_or("").to_string();
@@ -679,15 +848,145 @@ fn classes_from_parents(sparql: &Sparql, items: &mut [NewItem]) {
             v.push((q, label));
         }
     }
-    for n in items.iter_mut() {
-        for p in parents.get(&n.category).into_iter().flatten() {
-            for c in contains.get(p).into_iter().flatten() {
-                if !n.classes.contains(c) {
-                    n.classes.push(c.clone());
+    contains
+}
+
+/// Where the photos must lie for an object found by type alone: on it, or this close.
+const TYPE_RADIUS_M: f64 = 60.0;
+/// The same for an object mapped as a point.
+const TYPE_POINT_RADIUS_M: f64 = 30.0;
+
+/// A category whose name shares no word with any object nearby, found by
+/// what it is. An English title and a Hungarian name have no word in common:
+/// "Church of the Nativity of the Virgin Mary in Salgótarján" is the
+/// Kisboldogasszony-templom (10 December). Its parents say it is a church
+/// (P4224 of "Roman Catholic churches in Salgótarján"), and the one church
+/// at its photos' object locations is the one. Only a class with its own OSM
+/// tag counts (building=yes does not), only one such object, and never sure.
+/// Returns (item index, object, metres, class name).
+fn by_type(
+    sparql: &Sparql,
+    open: &[&Feature],
+    items: &mut [NewItem],
+    linked: &BTreeMap<String, String>,
+    parents: &HashMap<String, Vec<String>>,
+) -> Vec<(usize, OsmRef, f64, String)> {
+    // A category linked to an item (made or connected here) is what the item
+    // is: its parents often say nothing ("Churches in Zagyvapálfalva" has no
+    // P4224, only "Churches in Hungary" two levels up), its item says church.
+    let qids: Vec<&String> = items.iter().filter(|n| n.objects.is_empty()).filter_map(|n| linked.get(&n.category)).collect();
+    if !qids.is_empty() {
+        let values = qids.iter().map(|q| format!("wd:{q}")).collect::<Vec<_>>().join(" ");
+        let q = format!(
+            "SELECT ?i ?class ?label WHERE {{ VALUES ?i {{ {values} }} ?i wdt:P31 ?class . \
+             OPTIONAL {{ ?class rdfs:label ?label FILTER(LANG(?label) = \"en\") }} }}"
+        );
+        if let Ok(rows) = sparql.query_any(&q) {
+            let id = |v: &str| v.rsplit('/').next().unwrap_or("").to_string();
+            for r in &rows {
+                let (Some(i), Some(c)) = (r.get("i"), r.get("class")) else { continue };
+                let (i, c) = (id(&i.value), id(&c.value));
+                let label = r.get("label").map(|l| l.value.clone()).unwrap_or_else(|| c.clone());
+                for n in items.iter_mut().filter(|n| linked.get(&n.category) == Some(&i)) {
+                    if !n.classes.iter().any(|(q, _)| *q == c) {
+                        n.classes.push((c.clone(), label.clone()));
+                    }
                 }
             }
         }
     }
+    let class_ids: BTreeSet<&str> =
+        items.iter().filter(|n| n.objects.is_empty() && n.kind == "other").flat_map(|n| n.classes.iter().map(|(q, _)| q.as_str())).collect();
+    if class_ids.is_empty() {
+        return vec![];
+    }
+    let values = class_ids.iter().map(|q| format!("wd:{q}")).collect::<Vec<_>>().join(" ");
+    let Ok(rows) = sparql.query_any(&format!("SELECT DISTINCT ?c ?tag WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* ?s . ?s wdt:P1282 ?tag }}")) else {
+        return vec![];
+    };
+    // Classes that are buildings or other structures: for those, the building
+    // the photos point at is the thing, whatever OSM calls it.
+    let built: HashSet<String> = sparql
+        .query_any(&format!("SELECT DISTINCT ?c WHERE {{ VALUES ?c {{ {values} }} ?c wdt:P279* wd:Q811979 }}"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r.get("c"))
+        .map(|c| c.value.rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+    for r in &rows {
+        let (Some(c), Some(t)) = (r.get("c"), r.get("tag")) else { continue };
+        let c = c.value.rsplit('/').next().unwrap_or("").to_string();
+        let t = t.value.trim_start_matches("Tag:").trim_start_matches("Key:").to_string();
+        let v = tags.entry(c).or_default();
+        if !v.contains(&t) {
+            v.push(t);
+        }
+    }
+    // A category under a thing's own category is a part of it, or stands in
+    // it: its photos lie on that building, which is not it. "Relief of Béla
+    // Bangha in Budapest" is under "Párbeszéd Háza", "Bust of Ágost
+    // Schöpf-Merei" under the clinic, "Kétfigurás dombormű" under "Holy Spirit
+    // Church (Sopron)" (10 December). A thing's category: another category of
+    // this area that is no street, or one whose item is a built structure.
+    let ours: HashSet<&str> = items.iter().filter(|n| n.kind != "street" && !named_as_set(&n.category)).map(|n| n.category.as_str()).collect();
+    let wanted: HashSet<&String> = items.iter().filter(|n| n.objects.is_empty() && n.kind == "other").flat_map(|n| parents.get(&n.category).into_iter().flatten()).collect();
+    let mut buildings: HashSet<String> = HashSet::new();
+    if !wanted.is_empty() {
+        let values = wanted.iter().map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" ");
+        let q = format!(
+            "SELECT DISTINCT ?c WHERE {{ VALUES ?c {{ {values} }} ?i wdt:P373 ?c ; wdt:P31 ?k . ?k wdt:P279* wd:Q811979 . \
+             FILTER NOT EXISTS {{ ?k wdt:P279* wd:Q34442 }} }}"
+        );
+        buildings = sparql.query_any(&q).unwrap_or_default().iter().filter_map(|r| r.get("c")).map(|c| c.value.clone()).collect();
+    }
+    let mut out = Vec::new();
+    for (i, n) in items.iter().enumerate() {
+        if !n.objects.is_empty() || n.kind != "other" {
+            continue;
+        }
+        if parents.get(&n.category).into_iter().flatten().any(|p| ours.contains(p.as_str()) || buildings.contains(p)) {
+            continue;
+        }
+        let class_tags: Vec<String> = n.classes.iter().flat_map(|(q, _)| tags.get(q).into_iter().flatten().cloned()).collect();
+        let at = n.object_coord.unwrap_or(n.coord);
+        if class_tags.is_empty() {
+            // A building with no OSM tag of its own ("built structure"): the one
+            // building whose outline holds the photos' object locations, when
+            // at least three agree. "County Hall (Salgótarján)" is the
+            // Megyeháza, building=yes (10 December).
+            let Some(obj) = n.object_coord.filter(|_| n.object_points >= 3) else { continue };
+            let Some((_, label)) = n.classes.iter().find(|(q, _)| built.contains(q)) else { continue };
+            let inside: Vec<&&Feature> = open
+                .iter()
+                .filter(|f| f.tags.contains_key("building") && matches!(f.geom, Geometry::Polygon(_)))
+                .filter(|f| crate::geom::distance_m(&f.geom, obj) == 0.0)
+                .collect();
+            if let [f] = inside.as_slice() {
+                out.push((i, f.osm, 0.0, format!("{label}: the building its photos' object locations lie in")));
+            }
+            continue;
+        }
+        let mut hits: Vec<(&Feature, f64)> = open
+            .iter()
+            .filter(|f| !is_road(f) && crate::matching::type_score(&class_tags, f).0 >= 1.0)
+            .map(|f| (*f, crate::geom::distance_m(&f.geom, at)))
+            // A point stands for a small thing: "the only memorial 54 m off"
+            // was another statue (Radnóti Miklós for the Felszabadulási emlékmű).
+            .filter(|(f, d)| *d <= if matches!(f.geom, Geometry::Polygon(_)) { TYPE_RADIUS_M } else { TYPE_POINT_RADIUS_M })
+            .collect();
+        // A node inside the outline of the same thing (the church as a point
+        // and as a building) is one thing: the outline is kept.
+        let outlines: Vec<&Feature> = hits.iter().filter(|(f, _)| matches!(f.geom, Geometry::Polygon(_))).map(|(f, _)| *f).collect();
+        hits.retain(|(f, _)| {
+            matches!(f.geom, Geometry::Polygon(_)) || !outlines.iter().any(|o| crate::geom::distance_m(&o.geom, f.center) == 0.0)
+        });
+        if let [(f, d)] = hits.as_slice() {
+            let class = n.classes.iter().find(|(q, _)| tags.contains_key(q)).map(|(_, l)| l.clone()).unwrap_or_default();
+            out.push((i, f.osm, *d, class));
+        }
+    }
+    out
 }
 
 /// The Wikidata items that link these categories (titles without
@@ -811,6 +1110,11 @@ mod tests {
         assert!(is_set("1974 in Sopron", "Sopron"));
         assert!(is_set("Pulpit of the Lutheran church in Sopron", "Sopron"));
         assert!(is_set("Interior of Saint Jude Thaddeus church in Sopron", "Sopron"));
+        assert!(is_set("Mary Magdalene Church in Sopronbánfalva-frescos", "Sopron"));
+        assert!(!is_set("Saint Margaret of Hungary church (Sopron)", "Sopron"));
+        assert!(named_as_set("Churches in Zagyvapálfalva"));
+        assert!(!named_as_set("Párbeszéd Háza"));
+        assert!(!named_as_set("Mary Magdalene Church in Sopronbánfalva"));
         assert!(!is_set("Pan-European Picnic kopjafa memorial", "Sopron"));
     }
 

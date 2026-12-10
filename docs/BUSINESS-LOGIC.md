@@ -95,6 +95,16 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
 - **"Occurrence"** is excluded only when the class has no OSM tags (P1282): Wikidata files bus routes under it.
 - **"Organization"** is excluded only for items found by name: a company of that name is the brand of the branch
   here, not the branch.
+- **Ended lines (P5817):** a line whose state of use is cancelled, decommissioned, out of service, abolished,
+  disestablished or permanently closed is dissolved like one with P576: shown under *Other*, never suggested.
+  Wikidata ends most lines so and not with P576: in Hungary 961 bus routes are "cancelled", 109 tram routes
+  and 29 bus routes "decommissioned". 10-es busz (Q1484187, "megszűnt salgótarjáni autóbuszvonal") was shown to be
+  mapped (Peter, 10 December), and "103-as busz (1972–1976)" was suggested for today's route 103. Lines only: a
+  decommissioned railway stop or a closed theatre still stands and is still mapped. "Demolished or destroyed"
+  (Q56556915) counts as P576 for anything. Measured: Budapest VI 513 lines set aside, XI 512, Pécs 58, Sopron 40,
+  Salgótarján 28, Veszprém 21; of those with a route of the same number in OSM, most are an older line under a
+  reused number. Some may still run where Wikidata is out of date (Sopron's Volánbusz 7, 12A, 16, 17, 20, 21A):
+  they stay visible under *Other* with their candidate.
 - **Dissolved or demolished (P576):** shown under *Other*, unless the place lives on in what OSM maps today.
   P576 on a village is the year it joined the town; on a monastery, the year the order left. The village is now a
   suburb (`place=quarter`), the monastery a ruin. So an item under settlement (Q486972), architectural structure
@@ -154,6 +164,13 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
   the 1956 volley) share no name a matcher would trust. Two things commemorating the same event in the same
   place are rarely different, so the match may be suggested (Peter, 10 December). Only P547: "depicts" (P180)
   and "main subject" (P921) are what a statue shows, and many statues of one saint stand in one town.
+- **Same namesake:** an item without coordinates named after (P138) someone whose whole label in the area's
+  language is in the object's name, or who is the object's `name:etymology:wikidata`, counts as a 0.8 name when
+  the type fits specifically (1.0), and such objects join its pool. Preĝejo apostolo Sankta Andreo (Q85983082, only
+  an Esperanto label, no coordinates, P138 Andrew the Apostle, "András apostol") is the "Szent András apostol
+  templom" (w372968876, Zagyvaróna; Peter, 10 December): suggested at 0.73. A label of one word ("Mária",
+  "Petőfi") names too many things and does not count; two churches of one saint in the area are rivals, so
+  neither is suggested. Measured on the eleven test areas: this one match, no other.
 - **Score:** with a distance `0.55 name + 0.25 type + 0.20 exp(-d/80 m)`; without, `0.6 name + 0.25 type
   + 0.15 address`. Wikidata pointing at the object scores 1; the same Wikipedia article adds 0.4.
 - **Suggested** when the best is ≥ 0.7 and leads the second by ≥ 0.12, the item was not found by name only, and
@@ -166,6 +183,8 @@ admin_level 10, carries it as its `name` (r3229918); now both appear, the distri
   from the OSM API (`live::object`, with its shape; a route_master's from its routes) and adds it as a candidate
   marked "entered", with its distance from the item's point and any wikidata it already has. It is shown on the
   map and in the list before anything is linked; Link then works as for any candidate (Peter, 10 December).
+  An item made here from a Commons category has the same box under its OSM link: the entered object replaces
+  the matched ones, with its distance from the category's photos (Q142448337 showed only "Not on OSM").
 - **Shared suggestions:** when one object is the clear pick for several items (two statues of the same saint),
   only the far better item stays suggested (`demote_shared_suggestions`).
 
@@ -443,6 +462,39 @@ placed by their files (`commons::category_links`):
   Museum Wien (Grand staircase)", "Griechenkirche … – Interior" was sure). PetScan is a third-party service: if it or
   Commons fails, the analysis goes on without these rows.
 
+- **Already named by its object:** an object without `wikidata` whose `wikimedia_commons` is this category is its
+  object, and gets the item once it is made. Those objects were left out as already having a category, so
+  Fegyvert fogó munkás (Tar István) showed "Not on OSM" though n1856993409 names it (Peter, 10 December).
+  Measured: 2 in Veszprém, 1 in Salgótarján, 4 in Sopron, 7 in Pécs, 13 in Budapest VI, 40 in VIII, 20 in XI.
+- **By type, when no name agrees:** a category whose name finds nothing takes the one object of its class at
+  its photos, with no `wikidata` or `wikimedia_commons`, of a type with its own OSM tag (`building=church`,
+  `amenity=courthouse`; `building=yes` does not count): an outline holding the photos' object locations or within
+  60 m of them, or a point within 30 m (60 m took the Radnóti Miklós statue, 54 m off, for the Felszabadulási
+  emlékmű). A node inside the outline of a thing of that type is the same thing; two such objects, and none is
+  taken. An English title and a Hungarian name share no word: "Church of the Nativity of the Virgin Mary in
+  Salgótarján" is the Kisboldogasszony-templom, "Sacred Heart Church in Zagyvapálfalva" the Jézus Szíve
+  templom, so their connected items showed "Not on OSM" (Peter, 10 December).
+  - *The class* comes from the parent categories (P4224); when they name none, from the grandparents ("Churches
+    in Zagyvapálfalva" has none, "Churches in Hungary" has); for a category linked to an item, also from the
+    item's P31.
+  - *A building with no tag of its own* (class under built structure, Q811979, whose classes have no P1282):
+    the one building whose outline holds the photos' object locations, when at least three agree. County Hall
+    (Salgótarján) is the Megyeháza, `building=yes`, w413076664; Franciscan Monastery (Salgótarján) w547265065.
+  - *Not for parts:* a category under a thing's own category stands on or in it, and its photos lie on that
+    building: "Relief of Béla Bangha in Budapest" under "Párbeszéd Háza", "Bust of Ágost Schöpf-Merei" under the
+    clinic, "Kétfigurás dombormű" under "Holy Spirit Church (Sopron)" all took the building. A thing's category
+    is another non-street category of this area not named as a set ("Churches in Zagyvapálfalva" is a set), or
+    one whose item is a built structure that is no road. A part word after the name counts like one before it:
+    "Mary Magdalene Church in Sopronbánfalva-frescos" is a part.
+  - Never sure, and the reason names the class and the distance. Measured on the test areas after the guards:
+    38 found; the ones checked are right (the six Salgótarján churches and buildings above, the Jesuit church
+    in Veszprém, the courthouse and the bus station in Pécs, the Semmelweis clinics, BUTE R building, the
+    Leányka utca flyover).
+- **Its page shown:** opening a category shows its Commons page under the title (`commons::category_description`,
+  one cached request, asked only then): the descriptions in every language, which often give the building date,
+  the architect and the monument ID, and boxes such as the monument identifier. Only text and links are kept, no
+  images, maps or the coordinates box (the map shows them).
+
 ### 4.7 Creating Wikidata items for Commons categories
 
 The app's work is four tasks, in this order (§ 4.9): create Wikidata items from Commons, link Commons categories to
@@ -531,6 +583,15 @@ duplicate, so these categories are a task of their own, *Link Commons categories
   name at least 75 % alike, without the area's words ("Szombathely Bus Station" is no "szombathelyi gettó"). A house
   matches only by address, never by its street's name. Items with another Commons category have their own: this
   one is a part or a view of them, and they are left out.
+- **Its image is in the category:** an item of the area whose image (P18) is one of the category's first 50 files
+  (read in the same request that places the category), with or without coordinates and in any language: score 0.85,
+  0.95 when the file is named as the category. Items made from Esperanto Wikipedia have only an Esperanto label and
+  no coordinates, so neither the name nor the distance could find them (Q117197138, Q118411874 in Salgótarján).
+  Left out: a category holding several items' images (a set: "Volvo 7700 in Pécs" holds eight bus lines' pictures);
+  an image in several of these categories, unless the title names the item (Lábasház's picture is also in "Maria
+  well, Sopron"); an item with coordinates over 250 m from the photos. On the 11 test areas it offers 35, 27 right;
+  the wrong ones are things housed in or standing on the category's place (three Pécs museums in house categories,
+  a cinema in "Golgota Street", Ludovika tér in its memorial's category), which the mapper turns down.
 - **Connect on Wikidata** puts the category on the item in one edit (`wikimedia::connect_category`): the Commons
   sitelink, and P373 unless the item has that value already.
   *None of these* sends the category to task 1.
@@ -699,3 +760,13 @@ tabs side by side did not fit a phone.
 | 72 | Országzászló Emlékhely stayed unsure with its memorial area at 0.99 (10 December) | the flagpole node "Országzászló" inside the area scored 0.88, a lead of 0.11 | a less fully named rival inside the best candidate's outline does not count as the second (§ 2.4) | |
 | 73 | No way to link an item to an object the matcher did not offer (Peter, 10 December) | candidates come only from the matcher | the mapper enters node/way/relation and id, sees name, place and distance, then links (§ 2.4) | |
 | 74 | December 8. emlékmű (Q142434719) never got its node n1843539390 "1956.December 8-i sortűz emlékhelye" (10 December) | the item has no coordinates, so a candidate needs a 0.7 name; the names are too unlike | an object whose `subject:wikidata` is among the item's P547 is taken in and counts as a 0.85 name (§ 2.4); the item needs P547 = Q27502491 on Wikidata | |
+| 75 | Category:Church of the Nativity of the Virgin Mary in Salgótarján and Category:Lutheran Church in Zagyvapálfalva were not offered to Q117197138 and Q118411874 (Peter, 10 December) | the items have no coordinates and only an Esperanto label, so neither the 250 m nor the name rule could reach them; their images sit in the categories | an item whose image (P18) is in the category is offered (0.85; 0.95 when the file has the category's name), unless the category holds several items' images, the image is in several categories not naming the item, or the item lies over 250 m away (§ 4.8) |
+| 76 | An opened Commons category showed only its title and photo count, though its page often gives the building date, the architect, the monument ID (Peter, 10 December) | the app read only the category's photos | its Commons page is shown as text and links when it is opened (§ 4.6) |
+| 77 | Városköszöntő térplasztika (Q142448337), made in the app from its Commons category, showed "Not on OSM" with no way to give its object (Peter, 10 December) | the object box was only in the item view; a created item's link shows only the objects matched to its category during the analysis | the created item's OSM link has the same box (§ 2.4) |
+| 78 | Q117197138, Q118411874 and Q118411872, connected to their Commons categories, showed "Not on OSM" though their churches are mapped (Peter, 10 December) | a category matched objects only by name, and the English titles share no word with the Hungarian names (Kisboldogasszony-templom, Evangélikus templom, Jézus Szíve templom) | the one object of the category's class at its photos is taken, unsure; the class also comes from the linked item's P31 (§ 4.6); the view says "connected to" for a category connected to an existing item, not "made from" |
+| 79 | 10-es busz (Q1484187), a former Salgótarján bus line, was shown as an item to map (Peter, 10 December) | Wikidata ends it with state of use (P5817) "decommissioned", not with P576 | a line whose state of use says it ended is dissolved: under *Other*, never suggested (§ 2.2) |
+| 80 | Q85983082 (Szent András apostol, Zagyvaróna) found no object; it is w372968876 (Peter, 10 December) | no coordinates and only an Esperanto label, so no name word in common | an object whose name holds the item's namesake (P138) is a candidate when the type fits (§ 2.4) |
+| 81 | Category:County Hall (Salgótarján) found no object; it is w413076664 "Megyeháza" (Peter, 10 December) | "County Hall" and "Megyeháza" share no word; its class, built structure, has no OSM tag, and the building is `building=yes` | the one building whose outline holds three or more of its photos' object locations is taken, for a built structure (§ 4.6) |
+| 82 | The type rule's first run took the building for a relief, a bust and frescos on it, and the Radnóti statue for the Felszabadulási emlékmű (10 December) | a part's photos lie on its building; 60 m reaches the next statue | categories under a thing's own category are left out, a trailing part word makes a part, and a point must lie within 30 m (§ 4.6) |
+| 83 | Category:Fegyvert fogó munkás (Tar István) showed "Not on OSM", though n1856993409 has `wikimedia_commons` naming it (Peter, 10 December) | objects with `wikimedia_commons` were left out of the search, the one naming it too | an object naming the category is its object (§ 4.6); about 90 such in the test areas |
+| 84 | Category:Local bus station, Salgótarján is still not found; it is n1843906473 "Helyi autóbusz-állomás" (Peter, 10 December) | its parents ("Bus stations in Salgótarján", "Rákóczi út") and grandparents name no class on Wikidata, so neither the type rule nor the building rule applies | open: add P4224 = bus station (Q494829) to Q27763740 (Category:Bus stations in Hungary), or enter the object by hand |

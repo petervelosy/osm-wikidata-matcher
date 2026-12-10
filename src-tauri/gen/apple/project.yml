@@ -57,8 +57,9 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 1.0.0
-        CFBundleVersion: "2"
+        # Set from the root Cargo.toml by scripts/bundle-version.sh.
+        CFBundleShortVersionString: "0"
+        CFBundleVersion: "0"
         ITSAppUsesNonExemptEncryption: false
         CFBundleDisplayName: Map Enricher
     entitlements:
@@ -70,6 +71,7 @@ targets:
     settings:
       base:
         ENABLE_BITCODE: false
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         ARCHS: [arm64]
         VALID_ARCHS: arm64 
         LIBRARY_SEARCH_PATHS[arch=x86_64]: $(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)
@@ -94,3 +96,9 @@ targets:
         outputFiles:
           - $(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a
           - $(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a
+    postBuildScripts:
+      # Version and build number from the root Cargo.toml, into the built
+      # Info.plist; Xcode signs after this.
+      - script: ../../../scripts/bundle-version.sh
+        name: Version from Cargo.toml
+        basedOnDependencyAnalysis: false

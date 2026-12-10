@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Basilical Map Enricher",
-  "version": "1.0.0",
   "identifier": "com.basilical.mapenricher",
   "build": {
     "beforeDevCommand": "npm run dev",

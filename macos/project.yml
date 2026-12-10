@@ -10,8 +10,6 @@ options:
 settings:
   base:
     DEVELOPMENT_TEAM: 57NQ47JRP2
-    MARKETING_VERSION: 1.0.0
-    CURRENT_PROJECT_VERSION: 2
 targets:
   BasilicalMapEnricher:
     type: application
@@ -28,6 +26,12 @@ targets:
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)
           - $(DWARF_DSYM_FOLDER_PATH)/$(DWARF_DSYM_FILE_NAME)
+    postBuildScripts:
+      # Version and build number from the root Cargo.toml, into the built
+      # Info.plist; Xcode signs after this.
+      - name: Version from Cargo.toml
+        script: ../scripts/bundle-version.sh
+        basedOnDependencyAnalysis: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.basilical.mapenricher

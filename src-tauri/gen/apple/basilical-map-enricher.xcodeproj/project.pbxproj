@@ -154,14 +154,14 @@
 			path = Externals;
 			sourceTree = "<group>";
 		};
-		"TEMP_105314E8-2520-4C29-A3EC-90AE6E52EB54" /* x86_64 */ = {
+		"TEMP_1AD0287E-04DE-4895-AE87-1C5F5EE67A2F" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
 			sourceTree = "<group>";
 		};
-		"TEMP_811B7907-5CEB-49C9-9574-6FA831B1F323" /* arm64 */ = {
+		"TEMP_3E5E3233-DF4F-4116-A236-BFF5DB06CB82" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -179,6 +179,7 @@
 				642A15521129AAC125EE1A48 /* Sources */,
 				7D23B0FF222C3EFD1A77848D /* Resources */,
 				EF18161E75AD79ECB8CFE39F /* Frameworks */,
+				9810A5D9D3EA7F6422B52581 /* Version from Cargo.toml */,
 			);
 			buildRules = (
 			);
@@ -234,6 +235,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		9810A5D9D3EA7F6422B52581 /* Version from Cargo.toml */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Version from Cargo.toml";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "../../../scripts/bundle-version.sh";
+		};
 		9F2123D5D436513E69B93B25 /* Build Rust Code */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -400,6 +420,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				DEVELOPMENT_TEAM = 57NQ47JRP2;
 				ENABLE_BITCODE = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -432,6 +453,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				DEVELOPMENT_TEAM = 57NQ47JRP2;
 				ENABLE_BITCODE = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",

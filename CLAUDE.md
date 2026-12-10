@@ -21,6 +21,11 @@ npx tsc --noEmit
 npx tauri build --bundles app
 ```
 
+The version and the App Store build number are set in one place, the root `Cargo.toml` (`[workspace.package]
+version`, `[workspace.metadata.app] build`); raise the build for every upload. The crates, Tauri, the User-Agent
+and, through `scripts/bundle-version.sh`, the macOS and iOS bundles read them from there: never put a version in
+`tauri.conf.json`, `package.json`, the Info.plists or `project.yml`.
+
 Install on this Mac only with `scripts/install-mac.sh`: it builds, replaces `/Applications/Basilical Map Enricher.app`,
 removes the build output and unregisters every other copy (old builds, the old name "OSM Wikidata Matcher"), so
 Spotlight and Launchpad offer one app, the latest.
