@@ -18,6 +18,7 @@
         <button id="menu-btn" class="btn" aria-label="More" title="More">⋯</button>
         <div id="menu" class="menu" hidden>
           <button id="status-btn" disabled title="Reads everyone's OSM edits since the extract was made, so objects linked since then show as done.">Check OSM for new edits</button>
+          <button id="openai-btn" title="The key for reading facts for Wikidata from articles">OpenAI key…</button>
           <button id="rules-btn">Rules</button>
           <button id="about-btn">About</button>
         </div>
@@ -39,6 +40,7 @@
           </div>
           <label id="radius-row" class="muted" hidden>within
             <input id="radius-input" type="number" min="50" max="10000" step="50" value="1000" /> m of the route</label>
+          <span id="area-note" class="muted step-hint" hidden></span>
         </div>
         <div class="step-row">
           <span class="step">3</span>
@@ -83,6 +85,7 @@
                 <option value="name">Full name in the name</option>
                 <option value="surname">Surname only</option>
               <option value="commons">Commons category placed by its photos</option>
+              <option value="design">House or vehicle type</option>
               </select>
             </div>
           </details>

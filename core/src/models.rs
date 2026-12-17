@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const KEY: &str = "model:wikidata";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Vehicle {
+pub(crate) enum Vehicle {
     Aircraft,
     Rail,
     Military,
@@ -24,7 +24,7 @@ enum Vehicle {
 
 /// The kind of vehicle an object on display is, from `historic=*` or
 /// `memorial=*`.
-fn vehicle(f: &Feature) -> Option<Vehicle> {
+pub(crate) fn vehicle(f: &Feature) -> Option<Vehicle> {
     ["historic", "memorial"].iter().filter_map(|k| f.tags.get(*k)).find_map(|v| match v.as_str() {
         "aircraft" => Some(Vehicle::Aircraft),
         "locomotive" | "railway_car" | "wagon" | "tram" => Some(Vehicle::Rail),

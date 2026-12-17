@@ -4,6 +4,8 @@
 //!   bme status <file.pbf>
 //!   bme features <file.pbf> <relation id> key=value
 //!   bme commons <file name>
+//!   bme finds <file.pbf> <relation id> [--lang hu] [--read "Title"]   (the area's articles; with OPENAI_API_KEY, what one names)
+//!   bme facts <Q-id> [--lang hu] [--model gpt-5-mini]   (OPENAI_API_KEY; without it only the texts read)
 //!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json] [--radius 1000]
 //!   (a route relation instead of a boundary: the strip --radius metres either side)
 //!   bme export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
@@ -75,9 +77,27 @@ fn main() -> Result<()> {
                     b.wikidata.as_deref().unwrap_or("-")
                 );
             }
+            // Places mapped only as a node, with the boundary analysed for them.
+            for p in &ix.places {
+                let Some(f) = &filter else { continue };
+                if !std::iter::once(&p.name).chain(&p.other_names).any(|n| matcher_core::text::normalize(n).contains(f.as_str())) {
+                    continue;
+                }
+                let around = matcher_core::pbf::boundaries_around(pbf, p.coord, &progress)?;
+                let name = |id: i64| ix.boundaries.iter().find(|b| b.id == id).map(|b| b.name.as_str()).unwrap_or("?");
+                println!(
+                    "n{}\t{}\tplace={}\t{}\tin {}",
+                    p.id,
+                    p.name,
+                    p.place,
+                    p.wikidata.as_deref().unwrap_or("-"),
+                    around.iter().map(|(id, l)| format!("r{id} {} (admin_level {l})", name(*id))).collect::<Vec<_>>().join(", ")
+                );
+            }
             eprintln!(
-                "{} boundaries, {} wikidata tags in file, extract {}",
+                "{} boundaries, {} places without one, {} wikidata tags in file, extract {}",
                 ix.boundaries.len(),
+                ix.places.len(),
                 ix.wikidata.len(),
                 ix.timestamp.as_deref().unwrap_or("?")
             );
@@ -120,6 +140,115 @@ fn main() -> Result<()> {
             let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
             for c in matcher_core::commons::image_categories(&sparql, file)? {
                 println!("Category:{c}");
+            }
+        }
+        "finds" => {
+            // bme finds <pbf> <relation> [--lang hu] [--read "Title"] [--recheck finds.json [--json out]] : task 3's articles, what one of them names, or the app's finds checked again
+            let pbf = Path::new(args.get(1).context("missing pbf path")?);
+            let rel: i64 = args.get(2).context("missing relation id")?.trim_start_matches('r').parse()?;
+            let lang = flag(&args, "--lang").unwrap_or_else(|| "hu".into());
+            let area = matcher_core::pbf::load_area(pbf, rel, radius(&args)?, &progress)?;
+            let area_q = area.tags.get("wikidata").cloned().context("the area has no wikidata tag")?;
+            let named: Vec<_> =
+                matcher_core::pbf::extract_features(pbf, &area, &progress)?.into_iter().filter(|f| f.tags.contains_key("name")).collect();
+            let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
+            if let Some(file) = flag(&args, "--recheck") {
+                // The finds the app read before, checked again (no model is asked).
+                let mut kept: matcher_core::finds::Finds = serde_json::from_slice(&std::fs::read(&file)?)?;
+                kept.version = 0;
+                let known = matcher_core::finds::Known { area_q: Some(area_q.clone()), area_name: area.name.clone(), lang: lang.clone(), ..Default::default() };
+                let f = matcher_core::finds::recheck(&sparql, kept, &known, &named, &|m| eprintln!("{m}"));
+                for x in &f.finds {
+                    let item = x.item.as_ref().map(|c| format!("{} {}", c.qid, c.label)).unwrap_or_default();
+                    let items: Vec<String> = x.items.iter().map(|c| format!("{} {}", c.qid, c.label)).collect();
+                    let objs: Vec<String> = x.objects.iter().map(|o| format!("{} {}", o.osm, o.tags.get("name").map(String::as_str).unwrap_or(""))).collect();
+                    let also = if x.names.is_empty() { String::new() } else { format!(" (also {})", x.names.join(", ")) };
+                    println!("{}\t{}{}\t{}\titem: {}\tmaybe: {}\tosm: {}", x.status, x.name, also, x.sort, item, items.join(", "), objs.join(", "));
+                }
+                if let Some(out) = flag(&args, "--json") {
+                    std::fs::write(out, serde_json::to_vec(&f)?)?;
+                }
+                return Ok(());
+            }
+            for a in matcher_core::finds::area_articles(&sparql, &area_q, &lang, &named)? {
+                println!("{}\t{}\t{}", a.lang, a.title, a.why);
+            }
+            let Some(title) = flag(&args, "--read") else { return Ok(()) };
+            let key = std::env::var("OPENAI_API_KEY").context("reading needs OPENAI_API_KEY")?;
+            let model = flag(&args, "--model").unwrap_or_else(|| matcher_core::facts::DEFAULT_MODEL.into());
+            let known = matcher_core::finds::Known { area_q: Some(area_q.clone()), area_name: title.clone(), lang: lang.clone(), ..Default::default() };
+            let a = matcher_core::finds::ArticleRef { lang: lang.clone(), title, why: String::new() };
+            let f = matcher_core::finds::read(&sparql, &key, &model, &[a], &known, &named, Default::default(), &|m| eprintln!("{m}"))?;
+            for x in &f.finds {
+                let items: Vec<String> = x.items.iter().map(|c| format!("{} {}", c.qid, c.label)).collect();
+                let class = x.classes.first().map(|c| format!("{} {}", c.qid, c.label)).unwrap_or_default();
+                println!("{}\t{} -> {}\t{}\titems: {}\tfacts: {}\t{}", x.name, x.kind_en, class, x.address.as_deref().unwrap_or(""), items.join(", "), x.facts.len(), x.quote);
+            }
+            for d in &f.dropped {
+                println!("LEFT OUT\t{}\t{}", d.value, d.why);
+            }
+        }
+        "facts" => {
+            // bme facts <Q-id> [--lang hu] : what the app's "Facts for Wikidata" reads and proposes
+            let qid = args.get(1).context("missing Q-id")?.clone();
+            let lang = flag(&args, "--lang").unwrap_or_else(|| "hu".into());
+            let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir()))?;
+            let r = sparql.mediawiki(
+                "https://www.wikidata.org/w/api.php",
+                &[("action", "wbgetentities"), ("ids", qid.as_str()), ("props", "labels|descriptions|sitelinks|claims")],
+            )?;
+            let e = &r["entities"][qid.as_str()];
+            let pick = |k: &str| e[k][lang.as_str()]["value"].as_str().or(e[k]["en"]["value"].as_str()).map(String::from);
+            let sitelinks = e["sitelinks"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(site, v)| {
+                    let l = site.strip_suffix("wiki").filter(|l| !l.contains("commons") && !l.contains("species"))?;
+                    Some((l.replace('_', "-"), v["title"].as_str()?.to_string()))
+                })
+                .collect();
+            let claim = |p: &str| e["claims"][p][0]["mainsnak"]["datavalue"]["value"].as_str().map(String::from);
+            let req = matcher_core::facts::Request {
+                qid: qid.clone(),
+                label: pick("labels").unwrap_or_else(|| qid.clone()),
+                description: pick("descriptions"),
+                classes: Vec::new(),
+                sitelinks,
+                langs: vec![lang.clone(), "en".into()],
+                commons_category: claim("P373"),
+                image: claim("P18"),
+            };
+            // What the item has now, as the app shows it before reading.
+            let now = matcher_core::facts::item_now(&sparql, &qid, &lang)?;
+            eprintln!("now: {} statements", now.statements);
+            for c in &now.current {
+                eprintln!("now\t{} {}\t{}", c.property, c.label, c.values.join("; "));
+            }
+            let sources = matcher_core::facts::sources(&sparql, &req)?;
+            for (i, s) in sources.iter().enumerate() {
+                eprintln!("text {i}: {} {} ({} characters, {} links) {}", s.site, s.title, s.text.len(), s.links.len(), s.url);
+            }
+            let Ok(key) = std::env::var("OPENAI_API_KEY") else {
+                eprintln!("No OPENAI_API_KEY: only the texts were read.");
+                return Ok(());
+            };
+            let model = flag(&args, "--model").unwrap_or_else(|| matcher_core::facts::DEFAULT_MODEL.into());
+            let (raws, model) = matcher_core::facts::ask(&key, &model, &req, &sources)?;
+            let (facts, dropped) = matcher_core::facts::check(&sparql, &req, &sources, &raws)?;
+            eprintln!("{model}: {} facts, {} left out", facts.len(), dropped.len());
+            for f in &facts {
+                let value = match f.candidates.first() {
+                    Some(c) if f.kind == matcher_core::facts::Kind::Item => {
+                        format!("{} -> {} {}{}", f.value, c.qid, c.label, if c.linked { " (linked)" } else { "" })
+                    }
+                    _ => f.display.clone(),
+                };
+                let quals: Vec<&str> = f.qualifiers.iter().map(|q| q.display.as_str()).collect();
+                println!("{}\t{}\t{}\t{}\t{}", f.property, f.label, value, quals.join(", "), f.quote);
+            }
+            for d in &dropped {
+                println!("LEFT OUT\t{}\t{}\t{}", d.property, d.value, d.why);
             }
         }
         "articles" => {

@@ -1,6 +1,9 @@
 pub mod commons;
+pub mod designs;
 pub mod oauth;
 pub mod export;
+pub mod facts;
+pub mod finds;
 pub mod geom;
 pub mod live;
 pub mod matching;
@@ -21,7 +24,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 /// Reads the file index from the cache, or builds and caches it.
 pub fn load_index(pbf: &Path, cache_dir: &Path, progress: ProgressFn) -> Result<pbf::FileIndex> {
@@ -159,7 +162,12 @@ pub fn analyze(
     report(progress, "Matching", None);
     let mut tag_suggestions = secondary::find(&features, &area, &sparql, &langs, progress)?;
     report(progress, "Looking up vehicle models", None);
-    tag_suggestions.extend(models::find(&features, &sparql, &langs)?);
+    let models = models::find(&features, &sparql, &langs)?;
+    // House and vehicle types: links for those with an item, the others to create.
+    report(progress, "Looking up house and vehicle types", None);
+    let (type_links, type_items) = designs::find(&features, &sparql, &models, &lang);
+    tag_suggestions.extend(models);
+    tag_suggestions.extend(type_links);
     // Commons is a third-party service here; the analysis goes on without it.
     // Buildings whose item is what they house (an office): open to the building's own item and category.
     let housed = commons::housed_buildings(&sparql, &features);
@@ -168,11 +176,18 @@ pub fn analyze(
         Default::default()
     });
     tag_suggestions.extend(commons.links);
-    let keep = tag_suggestions.iter().flat_map(|t| t.members.iter().copied()).collect();
+    let keep = tag_suggestions
+        .iter()
+        .flat_map(|t| t.members.iter().copied())
+        .chain(type_items.iter().flat_map(|t| t.objects.iter().copied()))
+        .collect();
+    let named: Vec<model::Feature> = features.iter().filter(|f| f.tags.contains_key("name")).cloned().collect();
     let settings = matching::Settings { primary_lang: lang, housed, ..Default::default() };
     let mut session = matching::build_session(area, features, &wd, index, &settings, &keep);
     session.tag_suggestions = tag_suggestions;
     session.new_items = commons.new_items;
+    session.type_items = type_items;
+    session.named = named;
     Ok(session)
 }
 

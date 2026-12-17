@@ -8,12 +8,15 @@
 //! - `row`: the catalogue row; `area`: the relation (`r1372090`); `note`: what it guards.
 //! - `item` with `object` (one id or a list): the item is linked to one of them, or one of them is its best
 //!   candidate; with `"suggested": true` it must also be suggested. `status` alone: its status
-//!   (`Demolished`, `Ambiguous`, …). `not_object`: never its best candidate.
+//!   (`Demolished`, `Ambiguous`, …). `not_object`: never its best candidate. `twin`: flagged as a likely
+//!   duplicate of that item (passes once the items are merged and it is gone).
 //! - `category` with `object`: the category's objects hold one of them, or one of them now carries the
-//!   category or its item (done since). `not_object`: the category's objects do not hold it (also passes when
+//!   category or its item (done since); a category made into an item since is checked as that item.
+//!   `not_object`: the category's objects do not hold it (also passes when
 //!   the category is gone). `existing`: the item offered for it. `created`: analysed as a category the
 //!   mapper made into an item, as the app does.
-//! - `find_area` with `area`: the area search finds that relation by this name.
+//! - `find_area` with `area`: the area search finds that relation by this name, or a place mapped only as a
+//!   node by this name whose smallest administrative boundary around it is that relation.
 //! - `open`: a known failure, not fixed yet: reported, not counted; says FIXED when it starts to pass.
 
 use anyhow::{Context, Result};
@@ -37,8 +40,16 @@ fn strs(v: &Value) -> Vec<String> {
 
 fn item_check(s: &Session, c: &Value, q: &str) -> Outcome {
     let Some(it) = s.items.iter().find(|i| i.item.qid == q) else {
+        if c["twin"].is_string() {
+            return Outcome::Pass(format!("{q} is gone: merged since"));
+        }
         return Outcome::Fail(format!("{q} is not among the area's items"));
     };
+    if let Some(t) = c["twin"].as_str() {
+        if !it.twins.iter().any(|w| w.qid == t) {
+            return Outcome::Fail(format!("not flagged as a duplicate of {t} (twins {:?})", it.twins.iter().map(|w| &w.qid).collect::<Vec<_>>()));
+        }
+    }
     let status = format!("{:?}", it.status);
     let best = it.candidates.first().map(|c| c.primary.to_string());
     let linked: Vec<String> = it.linked.iter().map(|r| r.to_string()).collect();
@@ -95,12 +106,26 @@ fn category_check(s: &Session, c: &Value, title: &str) -> Outcome {
             return Outcome::Pass(format!("{r} carries it now"));
         }
         let Some(_) = n else {
-            return Outcome::Fail("the category is not among the area's categories".into());
+            // Made into an item since: the item takes the category's place in matching.
+            return match matcher_core::wikimedia::item_of_category(title) {
+                Some(q) => match item_check(s, &serde_json::json!({ "object": want }), &q) {
+                    Outcome::Pass(m) => Outcome::Pass(format!("its item {q} now: {m}")),
+                    Outcome::Fail(m) => Outcome::Fail(format!("its item {q} now: {m}")),
+                },
+                None => Outcome::Fail("the category is not among the area's categories".into()),
+            };
         };
         return Outcome::Fail(format!("expected {}, its objects: {:?}", want.join(" or "), objects));
     }
     if let Some(q) = c["existing"].as_str() {
-        let Some(n) = n else { return Outcome::Fail("the category is not among the area's categories".into()) };
+        let Some(n) = n else {
+            // Connected since: to the item expected, or not.
+            return match matcher_core::wikimedia::item_of_category(title) {
+                Some(have) if have == q => Outcome::Pass(format!("connected to {q} now")),
+                Some(have) => Outcome::Fail(format!("connected to {have}, not {q}")),
+                None => Outcome::Fail("the category is not among the area's categories".into()),
+            };
+        };
         let offered: Vec<&str> = n.existing.iter().map(|e| e.qid.as_str()).collect();
         if !offered.contains(&q) {
             return Outcome::Fail(format!("{q} not offered (offered: {offered:?})"));
@@ -154,7 +179,22 @@ pub fn run(pbf: &Path, file: &Path, cache: &Path, progress: matcher_core::model:
                 let hit = ix.boundaries.iter().any(|b| {
                     b.id == rel && std::iter::once(&b.name).chain(&b.other_names).any(|x| matcher_core::text::normalize(x) == key)
                 });
-                if hit { Outcome::Pass(format!("finds r{rel}")) } else { Outcome::Fail(format!("does not find r{rel}")) }
+                // Or a place mapped only as a node, analysed as the boundary around it.
+                let place = || -> Result<Option<String>> {
+                    for p in ix.places.iter().filter(|p| std::iter::once(&p.name).chain(&p.other_names).any(|x| matcher_core::text::normalize(x) == key)) {
+                        if matcher_core::pbf::boundaries_around(pbf, p.coord, progress)?.first().is_some_and(|b| b.0 == rel) {
+                            return Ok(Some(format!("finds n{} in r{rel}", p.id)));
+                        }
+                    }
+                    Ok(None)
+                };
+                if hit {
+                    Outcome::Pass(format!("finds r{rel}"))
+                } else if let Some(found) = place()? {
+                    Outcome::Pass(found)
+                } else {
+                    Outcome::Fail(format!("does not find r{rel}"))
+                }
             } else if let Some(q) = c["item"].as_str() {
                 what = q.to_string();
                 item_check(session.as_ref().unwrap(), c, q)

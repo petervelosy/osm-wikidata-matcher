@@ -23,9 +23,21 @@ export interface BoundaryInfo {
   route: string | null;
 }
 
+/** A settlement or district mapped only as a node (Keflavík). */
+export interface PlaceInfo {
+  id: number;
+  name: string;
+  place: string;
+  wikidata: string | null;
+  other_names?: string[];
+  coord: Coord;
+}
+
 export interface OpenedFile {
   path: string;
   boundaries: BoundaryInfo[];
+  /** Settlements and districts with no boundary of their own. */
+  places?: PlaceInfo[];
   timestamp: string | null;
   status_timestamp: string | null;
   linked_items: number;
@@ -122,7 +134,7 @@ export interface MatchItem {
   /** "company": linked through operator:wikidata, not wikidata. */
   kind: "thing" | "organisation" | "company";
   /** Same-named objects nearby carrying another item: likely a duplicate on Wikidata. */
-  twins: { osm: OsmRef; qid: string }[];
+  twins: { osm: OsmRef; qid: string; category?: string | null }[];
 }
 
 export interface Area {
@@ -150,6 +162,19 @@ export interface Session {
   tag_suggestions: TagSuggestion[];
   /** Commons categories that could be Wikidata items. */
   new_items: NewItem[];
+  /** House and vehicle types without an item (§ 4.12). */
+  type_items?: TypeItem[];
+}
+
+/** A building:design or vehicle model value with no Wikidata item (core/src/designs.rs). */
+export interface TypeItem {
+  key: string;
+  link_key: string;
+  value: string;
+  objects: OsmRef[];
+  class: [string, string];
+  parent: [string, string] | null;
+  tag: string | null;
 }
 
 /** A Commons category of a thing in the area with no Wikidata item. Only Commons data: OSM data may not go into Wikidata. */
@@ -177,7 +202,7 @@ export interface NewItem {
   existing: Entity[];
 }
 
-export type TagSource = "existing" | "street" | "etymology_tag" | "name" | "surname" | "text_tag" | "commons";
+export type TagSource = "existing" | "street" | "etymology_tag" | "name" | "surname" | "text_tag" | "commons" | "design";
 
 export interface Entity {
   qid: string;
@@ -279,4 +304,104 @@ export interface StatusReport {
   data_timestamp: string | null;
   api_checked: number;
   changed_elements: number;
+}
+
+/** Facts read from an item's articles (core/src/facts.rs, § 4.10). */
+export interface FactSource {
+  site: string;
+  project: string;
+  lang: string;
+  title: string;
+  revid: number;
+  url: string;
+}
+
+export interface FactCand {
+  qid: string;
+  label: string;
+  description: string;
+  linked: boolean;
+}
+
+export interface Fact {
+  property: string;
+  label: string;
+  kind: "item" | "time" | "quantity" | "text";
+  value: string;
+  datavalue: unknown;
+  display: string;
+  key: string | null;
+  candidates: FactCand[];
+  qualifiers: { property: string; datavalue: unknown; display: string }[];
+  source: number;
+  quote: string;
+  existing: string[];
+  existing_display: string[];
+  single: boolean;
+}
+
+/** What an item has on Wikidata now (facts::ItemNow). */
+export interface ItemNow {
+  statements: number;
+  current: { property: string; label: string; values: string[] }[];
+}
+
+/** A text the model would read (facts::SourceText). */
+export interface SourceText {
+  site: string;
+  lang: string;
+  title: string;
+  url: string;
+  text: string;
+}
+
+export interface FoundFacts {
+  sources: FactSource[];
+  facts: Fact[];
+  dropped: { property: string; value: string; why: string }[];
+  model: string;
+}
+
+/** Mappable things found in an area's articles (core/src/finds.rs, § 4.11). */
+export interface ArticleRef {
+  lang: string;
+  title: string;
+  why: string;
+}
+
+export interface Find {
+  key: string;
+  name: string;
+  name_en: string | null;
+  /** Other names it was found under (another article, another language). */
+  names: string[];
+  kind: string;
+  kind_en: string;
+  /** What sort of thing it is (finds::SORTS): church, station, spring… */
+  sort: string;
+  address: string | null;
+  lang: string;
+  source: number;
+  quote: string;
+  classes: FactCand[];
+  facts: Fact[];
+  /** Its item, when its name, class and place say so. */
+  item: FactCand | null;
+  /** Items it may be, for the mapper to decide. */
+  items: FactCand[];
+  category: string | null;
+  /** OSM objects of its sort named like it, those carrying its item first. */
+  objects: Feature[];
+  /** mapped | unlinked | on_wikidata | check | new (finds::status). */
+  status: string;
+}
+
+export interface Finds {
+  read: ArticleRef[];
+  sources: FactSource[];
+  finds: Find[];
+  dropped: { property: string; value: string; why: string }[];
+  model: string;
+  /** finds::VERSION of the checks they went through. */
+  version?: number;
 }

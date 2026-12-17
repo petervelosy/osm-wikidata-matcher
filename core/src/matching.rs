@@ -101,6 +101,10 @@ pub struct MatchItem {
 pub struct Twin {
     pub osm: OsmRef,
     pub qid: String,
+    /// The Commons category both items name, when that and not the name
+    /// gave them away.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +125,13 @@ pub struct Session {
     /// Commons categories that could be Wikidata items.
     #[serde(default)]
     pub new_items: Vec<crate::commons::NewItem>,
+    /// The area's named OSM objects, for things found in its articles
+    /// (finds, § 4.11); kept by the app, not sent to the page.
+    #[serde(skip)]
+    pub named: Vec<Feature>,
+    /// House and vehicle types without an item (§ 4.12).
+    #[serde(default)]
+    pub type_items: Vec<crate::designs::TypeItem>,
 }
 
 pub struct Settings {
@@ -283,6 +294,14 @@ fn is_big(class_tags: &[String]) -> bool {
             || t == "leisure=park"
             || t == "leisure=nature_reserve"
     })
+}
+
+/// A Commons category as compared: underscores as spaces, the first letter
+/// in any case.
+fn same_category(c: &str) -> String {
+    let c = c.trim().trim_start_matches("Category:").replace('_', " ");
+    let mut cs = c.chars();
+    cs.next().map(|f| f.to_uppercase().chain(cs).collect()).unwrap_or_default()
 }
 
 fn wikipedia_matches(f: &Feature, item: &WdItem) -> bool {
@@ -738,8 +757,9 @@ pub fn build_session(
             }
         }
     }
-    // Streets mapped as a street relation are tagged on the relation only.
-    let street_of = crate::model::street_relations(&features);
+    // Streets mapped as a street relation, and waterways as a waterway
+    // relation, are tagged on the relation only.
+    let street_of = crate::model::whole_relations(&features);
     // Item -> objects naming it as their operator.
     let mut operators: HashMap<&str, Vec<OsmRef>> = HashMap::new();
     for f in &features {
@@ -759,6 +779,12 @@ pub fn build_session(
     );
 
     let names = NameIndex::new(&features);
+    // Item -> its Commons category, for duplicates that share one.
+    let category_of: HashMap<&str, String> = wd
+        .items
+        .iter()
+        .filter_map(|i| i.commons_category.as_deref().map(|c| (i.qid.as_str(), same_category(c))))
+        .collect();
     let addresses = AddressIndex::new(&features);
     // subject:wikidata -> features, for memorials found by what they commemorate.
     let mut by_subject: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -895,8 +921,16 @@ pub fn build_session(
                         .as_deref()
                         .zip(f.name())
                         .is_some_and(|(l, n)| scorer.similarity(l, n) >= 0.9);
-                    if let Some(q) = other.filter(|_| same_name && d.is_none_or(|d| d <= radius)) {
-                        twins.push(Twin { osm: f.osm, qid: q.clone() });
+                    // Or both items name one Commons category: the ruins of
+                    // Pásztó's abbey carry Q867639 and are named "Középkori
+                    // kolostor romjai"; Q20439881 has the same category
+                    // (Peter, 14 December).
+                    let category = other
+                        .and_then(|q| category_of.get(q.as_str()))
+                        .filter(|c| item.commons_category.as_deref().is_some_and(|m| same_category(m) == **c))
+                        .and(item.commons_category.clone());
+                    if let Some(q) = other.filter(|_| (same_name || category.is_some()) && d.is_none_or(|d| d <= radius)) {
+                        twins.push(Twin { osm: f.osm, qid: q.clone(), category: category.filter(|_| !same_name) });
                         used.insert(i);
                     }
                     continue;
@@ -918,9 +952,10 @@ pub fn build_session(
                         }
                     }
                 }
-                // A street relation has no highway=*; its ways tell what it is.
-                let (ts, tag_hit) = if f.is_street_relation() {
-                    f.street_ways
+                // A street relation has no highway=*, nor has every waterway
+                // relation waterway=*; its ways tell what it is.
+                let (ts, tag_hit) = if f.is_street_relation() || !f.stream_ways.is_empty() && !f.tags.contains_key("waterway") {
+                    f.whole_ways()
                         .iter()
                         .filter_map(|w| by_ref.get(&OsmRef::way(*w)))
                         .map(|&j| type_score(&class_tags, &features[j]))
@@ -1206,6 +1241,8 @@ pub fn build_session(
         entity_wikipedia: wd.entity_wikipedia.clone(),
         tag_suggestions: Vec::new(),
         new_items: Vec::new(),
+        named: Vec::new(),
+        type_items: Vec::new(),
     }
 }
 
@@ -1408,6 +1445,7 @@ mod tests {
             geom: Geometry::Point([0.0, 0.0]),
             ends: None,
             street_ways: Vec::new(),
+            stream_ways: Vec::new(),
             routes: Vec::new(),
         }
     }

@@ -1,4 +1,5 @@
 import { linksToAdd, shownDecision, stillMissing } from "./decided.ts";
+import { addedSummary, defaultPick, factConflict, factPresent, factsRowState, factsToAdd, findItem, findRowState } from "./facts.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -11,7 +12,14 @@ import iconUrl from "../macos/icon.svg";
 import { NAME_METHOD, RULES, WORD_LISTS } from "./rules";
 import names from "../core/src/names.json";
 import type {
+  ArticleRef,
   BoundaryInfo,
+  Coord,
+  Find,
+  Finds,
+  FoundFacts,
+  SourceText,
+  ItemNow,
   Candidate,
   Decision,
   Change,
@@ -22,7 +30,9 @@ import type {
   OsmRef,
   ProposedTag,
   TagSuggestion,
+  TypeItem,
   OpenedFile,
+  PlaceInfo,
   Progress,
   Session,
   StartInfo,
@@ -39,21 +49,29 @@ import type {
 type ViewState = "suggested" | "ambiguous" | "no_candidate" | "linked" | "enrich" | "accepted" | "rejected" | "other";
 
 /** A list row: a Wikidata item, a link found in an OSM name, a Commons
- * category with no item, or the OSM link of an item made from one. */
+ * category with no item, the OSM link of an item made from one, or an item
+ * whose texts can extend it. */
 type Row =
   | { kind: "item"; it: MatchItem }
   | { kind: "tag"; t: TagSuggestion }
   | { kind: "new"; n: NewItem }
-  | { kind: "newlink"; n: NewItem; q: string };
+  | { kind: "newlink"; n: NewItem; q: string }
+  | { kind: "facts"; t: FactTarget }
+  | { kind: "find"; f: Find }
+  | { kind: "findlink"; f: Find; q: string }
+  | { kind: "type"; ti: TypeItem };
 
-/** The four tasks, in the order they are done. */
-type Section = "create" | "commons" | "link" | "add";
+/** The seven tasks, in the order they are done. */
+type Section = "create" | "commons" | "finds" | "types" | "link" | "add" | "facts";
 
 const TASKS: { key: Section; name: string }[] = [
   { key: "create", name: "Create Wikidata items from Commons" },
   { key: "commons", name: "Link Commons categories to Wikidata" },
+  { key: "finds", name: "Identify mappable things from Wikipedia" },
+  { key: "types", name: "Create items for house and vehicle types" },
   { key: "link", name: "Link OSM to Wikidata" },
   { key: "add", name: "Fill secondary wiki tags on OSM" },
+  { key: "facts", name: "Extend Wikidata from text" },
 ];
 
 /** What a row is, in the words the lists use. */
@@ -68,9 +86,45 @@ type RowState =
   | "mine"
   | "created"
   | "not_this"
-  | "on_osm";
+  | "on_osm"
+  | "article"
+  | "commons_only"
+  | "extended"
+  | "new_thing"
+  | "exists"
+  | "design"
+  | "vehicle";
 
 function rowState(r: Row): { section: Section; state: RowState } {
+  if (r.kind === "type") {
+    const d = state.decisions[typeKey(r.ti)];
+    if (d?.kind === "created") return { section: "types", state: "created" };
+    if (d?.kind === "rejected") return { section: "types", state: "not_this" };
+    return {
+      section: "types",
+      state: r.ti.key === "building:design" ? "design" : "vehicle",
+    };
+  }
+  if (r.kind === "find")
+    return {
+      section: "finds",
+      state: findRowState(state.decisions[findKey(r.f)], r.f),
+    };
+  if (r.kind === "findlink") {
+    const d = state.decisions[r.q];
+    if (d?.kind === "rejected") return { section: "link", state: "not_this" };
+    if (d) return { section: "link", state: "mine" };
+    return {
+      section: "link",
+      state: linkable(r.f).length ? "likely" : "not_on_osm",
+    };
+  }
+  if (r.kind === "facts") {
+    return {
+      section: "facts",
+      state: factsRowState(state.decisions[factKey(r.t)]?.kind, factLangs(r.t).length > 0),
+    };
+  }
   if (r.kind === "item") {
     const v = viewState(r.it);
     switch (v) {
@@ -96,7 +150,11 @@ function rowState(r: Row): { section: Section; state: RowState } {
     const d = state.decisions[r.q];
     if (d?.kind === "rejected") return { section: "link", state: "not_this" };
     if (d) return { section: "link", state: "mine" };
-    return { section: "link", state: r.n.objects.length ? "likely" : "not_on_osm" };
+    if (carriedItems().has(r.q)) return { section: "link", state: "on_osm" };
+    return {
+      section: "link",
+      state: r.n.objects.length ? "likely" : "not_on_osm",
+    };
   }
   if (r.kind === "new") {
     const n = r.n;
@@ -105,13 +163,21 @@ function rowState(r: Row): { section: Section; state: RowState } {
     if (d?.kind === "rejected") return { section: "create", state: "not_this" };
     if (d?.kind === "created") return { section, state: "created" };
     if (handedOff.has(n.category)) return { section, state: "waiting" };
-    if (section === "commons") return { section, state: n.existing[0].score >= 0.9 ? "likely" : "check" };
+    if (section === "commons")
+      return {
+        section,
+        state: n.existing[0].score >= 0.9 ? "likely" : "check",
+      };
     return { section, state: n.objects.length ? "has_object" : "no_object" };
   }
   const t = r.t;
   const d = state.decisions[t.id];
   if (t.linked) return { section: "add", state: "on_osm" };
-  if (d) return { section: "add", state: d.kind === "rejected" ? "not_this" : "mine" };
+  if (d)
+    return {
+      section: "add",
+      state: d.kind === "rejected" ? "not_this" : "mine",
+    };
   return { section: "add", state: t.confident ? "likely" : "check" };
 }
 
@@ -121,45 +187,219 @@ type Filter = { state: RowState; label: string; title: string };
 const FILTERS: Record<Section, { todo: Filter[]; done: Filter[] }> = {
   create: {
     todo: [
-      { state: "has_object", label: "On OSM", title: "An OSM object matches: it gets the new item afterwards" },
-      { state: "no_object", label: "Not on OSM", title: "No OSM object matches: map it after creating the item" },
-      { state: "waiting", label: "Opened", title: "Opened in QuickStatements; check Wikidata once it has run" },
+      {
+        state: "has_object",
+        label: "On OSM",
+        title: "An OSM object matches: it gets the new item afterwards",
+      },
+      {
+        state: "no_object",
+        label: "Not on OSM",
+        title: "No OSM object matches: map it after creating the item",
+      },
+      {
+        state: "waiting",
+        label: "Opened",
+        title: "Opened in QuickStatements; check Wikidata once it has run",
+      },
     ],
     done: [
-      { state: "created", label: "Created", title: "Items you created; their OSM links are under Link OSM to Wikidata" },
-      { state: "not_this", label: "Not an item", title: "Categories you turned down" },
+      {
+        state: "created",
+        label: "Created",
+        title: "Items you created; their OSM links are under Link OSM to Wikidata",
+      },
+      {
+        state: "not_this",
+        label: "Not an item",
+        title: "Categories you turned down",
+      },
     ],
   },
   commons: {
     todo: [
-      { state: "likely", label: "Likely", title: "The item names this category already, or has the same name and place" },
-      { state: "check", label: "Check", title: "An item with a like name nearby" },
-      { state: "waiting", label: "Opened", title: "Opened in QuickStatements; check Wikidata once it has run" },
+      {
+        state: "likely",
+        label: "Likely",
+        title: "The item names this category already, or has the same name and place",
+      },
+      {
+        state: "check",
+        label: "Check",
+        title: "An item with a like name nearby",
+      },
+      {
+        state: "waiting",
+        label: "Opened",
+        title: "Opened in QuickStatements; check Wikidata once it has run",
+      },
     ],
-    done: [{ state: "created", label: "Connected", title: "Categories you connected to their item" }],
+    done: [
+      {
+        state: "created",
+        label: "Connected",
+        title: "Categories you connected to their item",
+      },
+    ],
   },
   link: {
     todo: [
-      { state: "likely", label: "Likely match", title: "One OSM object clearly fits" },
-      { state: "check", label: "Check", title: "Several objects could fit, or the best one is not certain" },
-      { state: "not_on_osm", label: "Not on OSM", title: "No OSM object nearby looks like the item" },
-      { state: "not_mappable", label: "Not mappable", title: "People, events, works, things that are gone" },
+      {
+        state: "likely",
+        label: "Likely match",
+        title: "One OSM object clearly fits",
+      },
+      {
+        state: "check",
+        label: "Check",
+        title: "Several objects could fit, or the best one is not certain",
+      },
+      {
+        state: "not_on_osm",
+        label: "Not on OSM",
+        title: "No OSM object nearby looks like the item",
+      },
+      {
+        state: "not_mappable",
+        label: "Not mappable",
+        title: "People, events, works, things that are gone",
+      },
     ],
     done: [
-      { state: "mine", label: "Linked by you", title: "Waiting to be saved, or saved" },
-      { state: "not_this", label: "Not a match", title: "You said these do not belong together" },
-      { state: "on_osm", label: "Already on OSM", title: "OSM already has the link" },
+      {
+        state: "mine",
+        label: "Linked by you",
+        title: "Waiting to be saved, or saved",
+      },
+      {
+        state: "not_this",
+        label: "Not a match",
+        title: "You said these do not belong together",
+      },
+      {
+        state: "on_osm",
+        label: "Already on OSM",
+        title: "OSM already has the link",
+      },
     ],
   },
   add: {
     todo: [
-      { state: "likely", label: "Likely", title: "One Wikidata item clearly fits" },
-      { state: "check", label: "Check", title: "Several items could be meant, or only a surname" },
+      {
+        state: "likely",
+        label: "Likely",
+        title: "One Wikidata item clearly fits",
+      },
+      {
+        state: "check",
+        label: "Check",
+        title: "Several items could be meant, or only a surname",
+      },
     ],
     done: [
-      { state: "mine", label: "Added by you", title: "Waiting to be saved, or saved" },
-      { state: "not_this", label: "Not a match", title: "You said these do not belong together" },
-      { state: "on_osm", label: "Already on OSM", title: "OSM already has the link" },
+      {
+        state: "mine",
+        label: "Added by you",
+        title: "Waiting to be saved, or saved",
+      },
+      {
+        state: "not_this",
+        label: "Not a match",
+        title: "You said these do not belong together",
+      },
+      {
+        state: "on_osm",
+        label: "Already on OSM",
+        title: "OSM already has the link",
+      },
+    ],
+  },
+  finds: {
+    todo: [
+      {
+        state: "check",
+        label: "Check",
+        title: "A Wikidata item or a Commons category may be it already",
+      },
+      {
+        state: "new_thing",
+        label: "New",
+        title: "No Wikidata item found for it",
+      },
+    ],
+    done: [
+      {
+        state: "created",
+        label: "Created",
+        title: "Items you created; their OSM links are under Link OSM to Wikidata",
+      },
+      {
+        state: "exists",
+        label: "On Wikidata",
+        title: "Its item exists: same name, same sort of thing, here. Objects named like it are offered under Link OSM to Wikidata",
+      },
+      {
+        state: "on_osm",
+        label: "Already mapped",
+        title: "An OSM object here carries its item",
+      },
+      {
+        state: "not_this",
+        label: "Not an item",
+        title: "Things you turned down",
+      },
+    ],
+  },
+  types: {
+    todo: [
+      {
+        state: "design",
+        label: "House types",
+        title: "building:design values here with no Wikidata item",
+      },
+      {
+        state: "vehicle",
+        label: "Vehicle types",
+        title: "Models of vehicles on display that Wikidata has no item for",
+      },
+    ],
+    done: [
+      {
+        state: "created",
+        label: "Created",
+        title: "Type items you created; their links are under Fill secondary wiki tags on OSM",
+      },
+      {
+        state: "not_this",
+        label: "Not an item",
+        title: "Values you turned down",
+      },
+    ],
+  },
+  facts: {
+    todo: [
+      {
+        state: "article",
+        label: "Wikipedia",
+        title: "Items with an article in the area's language or English",
+      },
+      {
+        state: "commons_only",
+        label: "Commons only",
+        title: "Items with only a Commons description to read",
+      },
+    ],
+    done: [
+      {
+        state: "extended",
+        label: "Extended by you",
+        title: "Statements you added to Wikidata from the texts",
+      },
+      {
+        state: "not_this",
+        label: "Nothing to add",
+        title: "Read, and nothing was right or new",
+      },
     ],
   },
 };
@@ -176,6 +416,13 @@ const ROW_DOT: Record<RowState, string> = {
   created: "accepted",
   not_this: "rejected",
   on_osm: "linked",
+  article: "suggested",
+  commons_only: "ambiguous",
+  extended: "accepted",
+  new_thing: "suggested",
+  exists: "linked",
+  design: "suggested",
+  vehicle: "suggested",
 };
 
 /** iPhone and iPad (from start_info). */
@@ -187,7 +434,15 @@ const state = {
   session: null as Session | null,
   decisions: {} as Record<string, Decision>,
   section: "create" as Section,
-  filter: { create: "has_object", commons: "likely", link: "likely", add: "likely" } as Record<Section, RowState>,
+  filter: {
+    create: "has_object",
+    commons: "likely",
+    link: "likely",
+    add: "likely",
+    facts: "article",
+    finds: "check",
+    types: "design",
+  } as Record<Section, RowState>,
   rows: [] as Row[],
   search: "",
   classFilter: "",
@@ -195,7 +450,13 @@ const state = {
   visible: [] as MatchItem[],
   selected: null as MatchItem | null,
   candidateIdx: 0,
-  mode: "items" as "items" | "tags" | "new" | "newlink",
+  mode: "items" as "items" | "tags" | "new" | "newlink" | "facts" | "find" | "findlink" | "type",
+  typeSelected: null as TypeItem | null,
+  /** Things found in the area's articles (task 3), kept per area. */
+  finds: null as Finds | null,
+  findSelected: null as Find | null,
+  findLinkQ: null as string | null,
+  factSelected: null as FactTarget | null,
   newSelected: null as NewItem | null,
   newLinkQ: null as string | null,
   // The chosen existing item of a Commons category.
@@ -361,7 +622,10 @@ const STATE_COLORS: Record<ViewState, string> = {
   other: "#c4c4c4",
 };
 
-const empty = { type: "FeatureCollection", features: [] } as GeoJSON.FeatureCollection;
+const empty = {
+  type: "FeatureCollection",
+  features: [],
+} as GeoJSON.FeatureCollection;
 let mapReady = false;
 
 map.on("load", () => {
@@ -374,7 +638,12 @@ map.on("load", () => {
   map.addSource("photos", { type: "geojson", data: empty });
 
   map.addSource("route", { type: "geojson", data: empty });
-  map.addLayer({ id: "area-fill", type: "fill", source: "area", paint: { "fill-color": "#3b82f6", "fill-opacity": 0.03 } });
+  map.addLayer({
+    id: "area-fill",
+    type: "fill",
+    source: "area",
+    paint: { "fill-color": "#3b82f6", "fill-opacity": 0.03 },
+  });
   // A route's strip: a line as wide as the strip at every zoom (set in refreshMap).
   map.addLayer({
     id: "route-strip", type: "line", source: "route",
@@ -382,24 +651,48 @@ map.on("load", () => {
     paint: { "line-color": "#3b82f6", "line-opacity": 0.08 },
   });
   map.addLayer({
-    id: "route-line", type: "line", source: "route",
-    paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
+    id: "route-line",
+    type: "line",
+    source: "route",
+    paint: {
+      "line-color": "#6366f1",
+      "line-width": 2,
+      "line-dasharray": [3, 2],
+    },
   });
   map.addLayer({
-    id: "area-line", type: "line", source: "area",
-    paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
+    id: "area-line",
+    type: "line",
+    source: "area",
+    paint: {
+      "line-color": "#6366f1",
+      "line-width": 2,
+      "line-dasharray": [3, 2],
+    },
   });
 
   const candColor: maplibregl.ExpressionSpecification = [
     "case", ["get", "chosen"], "#d946ef", ["get", "linked"], "#3b82f6", "#f97316",
   ];
   map.addLayer({
-    id: "cand-fill", type: "fill", source: "cands", filter: ["==", ["geometry-type"], "Polygon"],
-    paint: { "fill-color": candColor, "fill-opacity": ["case", ["get", "chosen"], 0.35, 0.15] },
+    id: "cand-fill",
+    type: "fill",
+    source: "cands",
+    filter: ["==", ["geometry-type"], "Polygon"],
+    paint: {
+      "fill-color": candColor,
+      "fill-opacity": ["case", ["get", "chosen"], 0.35, 0.15],
+    },
   });
   map.addLayer({
-    id: "cand-line", type: "line", source: "cands", filter: ["!=", ["geometry-type"], "Point"],
-    paint: { "line-color": candColor, "line-width": ["case", ["get", "chosen"], 4, 2] },
+    id: "cand-line",
+    type: "line",
+    source: "cands",
+    filter: ["!=", ["geometry-type"], "Point"],
+    paint: {
+      "line-color": candColor,
+      "line-width": ["case", ["get", "chosen"], 4, 2],
+    },
   });
   map.addLayer({
     id: "cand-point", type: "circle", source: "cands", filter: ["==", ["geometry-type"], "Point"],
@@ -414,7 +707,11 @@ map.on("load", () => {
       "text-field": ["to-string", ["get", "n"]], "text-size": 13, "text-font": ["Noto Sans Bold"],
       "text-offset": [0, -1.3], "text-allow-overlap": true, "symbol-placement": "point",
     },
-    paint: { "text-color": "#7c2d12", "text-halo-color": "#fff", "text-halo-width": 2 },
+    paint: {
+      "text-color": "#7c2d12",
+      "text-halo-color": "#fff",
+      "text-halo-width": 2,
+    },
   });
 
   map.addLayer({
@@ -455,7 +752,9 @@ map.on("load", () => {
   });
   map.on("click", (e) => {
     // Clicking a candidate shape picks it.
-    const hits = map.queryRenderedFeatures(e.point, { layers: ["cand-point", "cand-line", "cand-fill"] });
+    const hits = map.queryRenderedFeatures(e.point, {
+      layers: ["cand-point", "cand-line", "cand-fill"],
+    });
     const idx = hits.find((h) => h.properties?.idx != null)?.properties?.idx;
     if (idx != null) pickCandidate(Number(idx));
   });
@@ -490,11 +789,19 @@ function refreshMap() {
   const s = state.session;
   if (!s) return;
   src("area")?.setData({
-    type: "Feature", properties: {},
-    geometry: { type: "Polygon", coordinates: [...s.area.outers, ...s.area.inners] },
+    type: "Feature",
+    properties: {},
+    geometry: {
+      type: "Polygon",
+      coordinates: [...s.area.outers, ...s.area.inners],
+    },
   });
   const route = s.area.route ?? [];
-  src("route")?.setData({ type: "Feature", properties: {}, geometry: { type: "MultiLineString", coordinates: route } });
+  src("route")?.setData({
+    type: "Feature",
+    properties: {},
+    geometry: { type: "MultiLineString", coordinates: route },
+  });
   if (route.length) {
     // Metres to pixels: 512-pixel tiles, 40 075 km round the equator at zoom 0.
     const lat = (s.area.bbox.min_lat + s.area.bbox.max_lat) / 2;
@@ -504,6 +811,35 @@ function refreshMap() {
   src("items")?.setData({
     type: "FeatureCollection",
     features: [
+      ...state.rows.flatMap((r) =>
+        (r.kind === "find" || r.kind === "findlink") && r.f.objects.length
+          ? [
+              {
+                type: "Feature" as const,
+                properties: {
+                  qid: rowKey(r),
+                  color: STATE_COLORS[ROW_DOT[rowState(r).state] as ViewState],
+                },
+                geometry: {
+                  type: "Point" as const,
+                  coordinates: r.f.objects[0].center,
+                },
+              },
+            ]
+          : [],
+      ),
+      ...state.rows.flatMap((r) =>
+        r.kind === "facts"
+          ? r.t.coords.map((c) => ({
+              type: "Feature" as const,
+              properties: {
+                qid: rowKey(r),
+                color: STATE_COLORS[ROW_DOT[rowState(r).state] as ViewState],
+              },
+              geometry: { type: "Point" as const, coordinates: c },
+            }))
+          : [],
+      ),
       ...(state.mode === "tags" ? [] : state.visible).flatMap((it) =>
         it.item.coords.map((c) => ({
           type: "Feature" as const,
@@ -516,7 +852,10 @@ function refreshMap() {
           ? [
               {
                 type: "Feature" as const,
-                properties: { qid: rowKey(r), color: STATE_COLORS[ROW_DOT[rowState(r).state] as ViewState] },
+                properties: {
+                  qid: rowKey(r),
+                  color: STATE_COLORS[ROW_DOT[rowState(r).state] as ViewState],
+                },
                 geometry: { type: "Point" as const, coordinates: r.n.coord },
               },
             ]
@@ -539,6 +878,9 @@ function refreshSelection() {
   if (state.mode !== "new" && state.mode !== "newlink") src("photos")?.setData(empty);
   if (state.mode === "tags") return refreshTagSelection();
   if (state.mode === "new" || state.mode === "newlink") return refreshNewSelection();
+  if (state.mode === "facts") return refreshFactSelection();
+  if (state.mode === "find" || state.mode === "findlink") return refreshFindSelection();
+  if (state.mode === "type") return refreshTypeSelection();
   const it = state.selected;
   if (!it) {
     src("cands")?.setData(empty);
@@ -561,19 +903,33 @@ function refreshSelection() {
     if (pf) {
       feats.push({
         type: "Feature",
-        properties: { idx, n: idx + 1, chosen: chosen.has(c.primary), linked: false },
+        properties: {
+          idx,
+          n: idx + 1,
+          chosen: chosen.has(c.primary),
+          linked: false,
+        },
         geometry: { type: "Point", coordinates: pf.center },
       });
     }
   });
   for (const r of it.linked) {
     const f = state.session.features[r];
-    if (f) feats.push({ type: "Feature", properties: { linked: true, chosen: false }, geometry: geomToGeoJSON(f) });
+    if (f)
+      feats.push({
+        type: "Feature",
+        properties: { linked: true, chosen: false },
+        geometry: geomToGeoJSON(f),
+      });
   }
   src("cands")?.setData({ type: "FeatureCollection", features: feats });
   src("sel")?.setData({
     type: "FeatureCollection",
-    features: it.item.coords.map((c) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: c } })),
+    features: it.item.coords.map((c) => ({
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Point", coordinates: c },
+    })),
   });
 }
 
@@ -653,7 +1009,10 @@ radiusInput.addEventListener("change", () => {
 /** The area of the last search, picked again when its extract is opened. */
 let lastRelation: number | null = null;
 
-function chooseBoundary(b: BoundaryInfo) {
+function chooseBoundary(b: BoundaryInfo, note = "") {
+  const noteEl = $("area-note");
+  noteEl.textContent = note;
+  noteEl.hidden = !note;
   state.boundary = b;
   lastRelation = b.id;
   areaInput.value = b.name;
@@ -664,6 +1023,7 @@ function chooseBoundary(b: BoundaryInfo) {
 }
 
 areaInput.addEventListener("input", () => {
+  $("area-note").hidden = true;
   const q = normalize(areaInput.value.trim());
   const all = state.file?.boundaries ?? [];
   if (!q) {
@@ -671,7 +1031,8 @@ areaInput.addEventListener("input", () => {
     return;
   }
   // The name, or another one it goes by: "Józsefváros" is the alt_name of "VIII. kerület".
-  const also = (b: BoundaryInfo) => (normalize(b.name).includes(q) ? null : (b.other_names ?? []).find((n) => normalize(n).includes(q)));
+  const also = (b: { name: string; other_names?: string[] }) =>
+    normalize(b.name).includes(q) ? null : (b.other_names ?? []).find((n) => normalize(n).includes(q));
   const hits = all
     .filter((b) => normalize(b.name).includes(q) || also(b))
     .sort((a, b) => {
@@ -680,13 +1041,28 @@ areaInput.addEventListener("input", () => {
       return sa - sb || a.name.length - b.name.length;
     })
     .slice(0, 40);
-  areaResults.innerHTML = hits
-    .map(
-      (b, i) =>
-        `<li data-i="${i}"><b>${esc(b.name)}</b>${also(b) ? ` (${esc(also(b)!)})` : ""}<span>${b.route ? `${esc(b.route)} route` : b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
-        ` · r${b.id}${b.wikidata ? ` · ${esc(b.wikidata)}` : ""}</span></li>`,
-    )
-    .join("") || `<li class="none">No boundary or route with that name</li>`;
+  // Places mapped only as a node (Keflavík), after the boundaries: the
+  // smallest administrative boundary around one is analysed.
+  const starts = (p: PlaceInfo) => (normalize(p.name).startsWith(q) || normalize(also(p) ?? "").startsWith(q) ? 0 : 1);
+  const places = (state.file?.places ?? [])
+    .filter((p) => normalize(p.name).includes(q) || also(p))
+    .sort((a, b) => starts(a) - starts(b) || a.name.length - b.name.length)
+    .slice(0, Math.max(0, 40 - hits.length));
+  areaResults.innerHTML =
+    hits
+      .map(
+        (b, i) =>
+          `<li data-i="${i}"><b>${esc(b.name)}</b>${also(b) ? ` (${esc(also(b)!)})` : ""}<span>${b.route ? `${esc(b.route)} route` : b.admin_level ? `admin_level ${esc(b.admin_level)}` : esc(b.place ?? "")}` +
+          ` · r${b.id}${b.wikidata ? ` · ${esc(b.wikidata)}` : ""}</span></li>`,
+      )
+      .join("") +
+      places
+        .map(
+          (p, i) =>
+            `<li data-p="${i}"><b>${esc(p.name)}</b>${also(p) ? ` (${esc(also(p)!)})` : ""}<span>${esc(p.place)}, no boundary of its own: the area around it` +
+            ` · n${p.id}${p.wikidata ? ` · ${esc(p.wikidata)}` : ""}</span></li>`,
+        )
+        .join("") || `<li class="none">No boundary, place or route with that name</li>`;
   areaResults.hidden = false;
   areaResults.querySelectorAll<HTMLLIElement>("li[data-i]").forEach((li) =>
     li.addEventListener("mousedown", (e) => {
@@ -694,7 +1070,28 @@ areaInput.addEventListener("input", () => {
       chooseBoundary(hits[Number(li.dataset.i)]);
     }),
   );
+  areaResults.querySelectorAll<HTMLLIElement>("li[data-p]").forEach((li) =>
+    li.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      choosePlace(places[Number(li.dataset.p)]);
+    }),
+  );
 });
+
+/// A place mapped only as a node: the smallest administrative boundary
+/// around it is the area (Keflavík: Reykjanesbær).
+async function choosePlace(p: PlaceInfo) {
+  areaResults.hidden = true;
+  areaInput.value = p.name;
+  try {
+    const b = await invoke<BoundaryInfo>("place_area", { id: p.id });
+    chooseBoundary(b, `${p.name} has no boundary of its own on OSM: ${b.name}, which contains it, is analysed.`);
+  } catch (e) {
+    const noteEl = $("area-note");
+    noteEl.textContent = `${p.name}: ${e}`;
+    noteEl.hidden = false;
+  }
+}
 areaInput.addEventListener("blur", () => setTimeout(() => (areaResults.hidden = true), 100));
 areaInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
@@ -742,6 +1139,8 @@ async function analyze() {
   const b = s.area.bbox;
   map.fitBounds([[b.min_lon, b.min_lat], [b.max_lon, b.max_lat]], { padding: 40, duration: 0 });
   state.newSelected = null;
+  state.findSelected = null;
+  await loadFinds();
   firstTask();
   renderList();
   renderDetail();
@@ -757,23 +1156,55 @@ function allRows(): Row[] {
   return [
     ...sess.items.map((it): Row => ({ kind: "item", it })),
     ...sess.tag_suggestions.filter((t) => t.candidates.length).map((t): Row => ({ kind: "tag", t })),
+    ...typeLinks().map((t): Row => ({ kind: "tag", t })),
+    ...(sess.type_items ?? []).map((ti): Row => ({ kind: "type", ti })),
     ...(sess.new_items ?? []).map((n): Row => ({ kind: "new", n })),
     // An item made or connected from a category: its OSM link is a task of its own.
     ...(sess.new_items ?? []).flatMap((n): Row[] => {
       const d = state.decisions[newKey(n)];
-      return d?.kind === "created" ? [{ kind: "newlink", n, q: d.tags["wikidata"] }] : [];
+      const q = d?.kind === "created" ? d.tags["wikidata"] : undefined;
+      // Known to the analysis: its own row in task 5 is the one.
+      return q && !sess.items.some((it) => it.item.qid === q) ? [{ kind: "newlink", n, q }] : [];
+    }),
+    ...factTargets().map((t): Row => ({ kind: "facts", t })),
+    ...(state.finds?.finds ?? []).map((f): Row => ({ kind: "find", f })),
+    // An item made from a find, or one found for it that OSM lacks: its OSM link is task 5's, until the analysis knows it.
+    ...(state.finds?.finds ?? []).flatMap((f): Row[] => {
+      const found = findItem(state.decisions[findKey(f)], f);
+      const q = findMade(f) ?? (found && f.status === "unlinked" ? found.qid : null);
+      return q && !sess.items.some((it) => it.item.qid === q) ? [{ kind: "findlink", f, q }] : [];
     }),
   ];
 }
 
 function rowKey(r: Row) {
-  return r.kind === "item" ? r.it.item.qid : r.kind === "tag" ? r.t.id : r.kind === "new" ? newKey(r.n) : `link:${r.q}`;
+  return r.kind === "item"
+    ? r.it.item.qid
+    : r.kind === "tag"
+      ? r.t.id
+      : r.kind === "new"
+        ? newKey(r.n)
+        : r.kind === "facts"
+          ? factKey(r.t)
+          : r.kind === "type"
+            ? typeKey(r.ti)
+            : r.kind === "find"
+              ? findKey(r.f)
+              : r.kind === "findlink"
+                ? `flink:${r.q}`
+                : `link:${r.q}`;
 }
 
 function selectedRow(): Row | null {
   if (state.mode === "tags") return state.tagSelected ? { kind: "tag", t: state.tagSelected } : null;
   if (state.mode === "new") return state.newSelected ? { kind: "new", n: state.newSelected } : null;
-  if (state.mode === "newlink") return state.newSelected && state.newLinkQ ? { kind: "newlink", n: state.newSelected, q: state.newLinkQ } : null;
+  if (state.mode === "newlink")
+    return state.newSelected && state.newLinkQ ? { kind: "newlink", n: state.newSelected, q: state.newLinkQ } : null;
+  if (state.mode === "facts") return state.factSelected ? { kind: "facts", t: state.factSelected } : null;
+  if (state.mode === "find") return state.findSelected ? { kind: "find", f: state.findSelected } : null;
+  if (state.mode === "type") return state.typeSelected ? { kind: "type", ti: state.typeSelected } : null;
+  if (state.mode === "findlink")
+    return state.findSelected && state.findLinkQ ? { kind: "findlink", f: state.findSelected, q: state.findLinkQ } : null;
   return state.selected ? { kind: "item", it: state.selected } : null;
 }
 
@@ -836,7 +1267,25 @@ function renderSections(all: Row[]) {
     }),
   );
   // Only the filters that apply to what the task lists.
-  $("more-filters").hidden = state.section === "create" || state.section === "commons";
+  $("more-filters").hidden =
+    state.section === "create" ||
+    state.section === "commons" ||
+    state.section === "facts" ||
+    state.section === "finds" ||
+    state.section === "types";
+  if (state.section === "finds" && has) {
+    const read = state.finds?.read.length ?? 0;
+    $("seg").insertAdjacentHTML(
+      "beforeend",
+      `<div class="seg-more"><a href="#" id="finds-read">Read the area's articles…</a>${read ? ` · ${read} read` : ""}</div>`,
+    );
+    $("seg")
+      .querySelector("#finds-read")!
+      .addEventListener("click", (e) => {
+        e.preventDefault();
+        findsDialog();
+      });
+  }
   $("class-select").hidden = state.section !== "link";
   $("loc-select").hidden = state.section !== "link";
   $("tagkey-select").hidden = state.section !== "add";
@@ -936,6 +1385,12 @@ function renderList() {
       if (q && !normalize([it.item.qid, ...it.item.names, ...it.class_labels].join(" ")).includes(q)) return false;
     } else if (r.kind === "new" || r.kind === "newlink") {
       if (q && !normalize([r.n.label, r.n.category].join(" ")).includes(q)) return false;
+    } else if (r.kind === "facts") {
+      if (q && !normalize([r.t.qid, r.t.label, ...r.t.classes].join(" ")).includes(q)) return false;
+    } else if (r.kind === "type") {
+      if (q && !normalize([r.ti.value, r.ti.key].join(" ")).includes(q)) return false;
+    } else if (r.kind === "find" || r.kind === "findlink") {
+      if (q && !normalize([r.f.name, r.f.name_en ?? "", r.f.kind_en, r.f.address ?? ""].join(" ")).includes(q)) return false;
     } else {
       const t = r.t;
       if (state.tagKey && t.key !== state.tagKey) return false;
@@ -953,21 +1408,40 @@ function renderList() {
         ? r.t.candidates[0].score
         : r.kind === "newlink"
           ? 4
-          : hasExisting(r.n)
-            ? r.n.existing[0].score
-            : Math.min(r.n.photos, 50) / 50;
-  rows.sort(
-    (a, b) =>
-      score(b) - score(a) ||
-      (a.kind === "tag" && b.kind === "tag" ? b.t.members.length - a.t.members.length : 0),
-  );
+          : r.kind === "type"
+            ? r.ti.objects.length / 1000
+            : r.kind === "find"
+              ? (r.f.items.length ? 1 : 0) + (r.f.objects.length ? 0.5 : 0) + Math.min(r.f.facts.length, 5) / 10
+              : r.kind === "findlink"
+                ? 4
+                : r.kind === "facts"
+                  ? // Heritage first, then items with more to read.
+                    (r.t.heritage ? 2 : 0) + factLangs(r.t).length * 0.5 + (r.t.commons_category ? 0.2 : 0)
+                  : hasExisting(r.n)
+                    ? r.n.existing[0].score
+                    : Math.min(r.n.photos, 50) / 50;
+  rows.sort((a, b) => score(b) - score(a) || (a.kind === "tag" && b.kind === "tag" ? b.t.members.length - a.t.members.length : 0));
   state.rows = rows;
   state.visible = rows.flatMap((r) => (r.kind === "item" ? [r.it] : []));
   state.tagVisible = rows.flatMap((r) => (r.kind === "tag" ? [r.t] : []));
   list.innerHTML =
     rows
       .map((r, i) =>
-        r.kind === "item" ? itemRowHtml(r.it, i) : r.kind === "tag" ? tagRowHtml(r.t, i) : r.kind === "new" ? newRowHtml(r.n, i) : newLinkRowHtml(r.n, r.q, i),
+        r.kind === "item"
+          ? itemRowHtml(r.it, i)
+          : r.kind === "tag"
+            ? tagRowHtml(r.t, i)
+            : r.kind === "new"
+              ? newRowHtml(r.n, i)
+              : r.kind === "facts"
+                ? factRowHtml(r.t, i)
+                : r.kind === "type"
+                  ? typeRowHtml(r.ti, i)
+                  : r.kind === "find"
+                    ? findRowHtml(r.f, i)
+                    : r.kind === "findlink"
+                      ? findLinkRowHtml(r.f, r.q, i)
+                      : newLinkRowHtml(r.n, r.q, i),
       )
       .join("") ||
     `<li class="none">Nothing here${q || state.classFilter || state.locFilter || state.tagKey || state.tagSource ? " with these filters" : ""}.</li>`;
@@ -990,6 +1464,19 @@ function selectRow(r: Row | null | undefined, fit: boolean) {
     state.mode = "newlink";
     state.newLinkQ = r.q;
     selectNew(r.n, fit);
+  } else if (r.kind === "facts") {
+    state.mode = "facts";
+    selectFacts(r.t, fit);
+  } else if (r.kind === "type") {
+    state.mode = "type";
+    selectType(r.ti, fit);
+  } else if (r.kind === "find") {
+    state.mode = "find";
+    selectFind(r.f, fit);
+  } else if (r.kind === "findlink") {
+    state.mode = "findlink";
+    state.findLinkQ = r.q;
+    selectFind(r.f, fit);
   } else {
     state.mode = "tags";
     selectTag(r.t, fit);
@@ -1148,8 +1635,9 @@ function multiItemRow(p: ProposedTag, ch: TagChoice) {
   return `<div class="tagrow multi"><span class="cbspace"></span><span class="k">${esc(p.key)}</span><div class="vals">${rows}</div></div>`;
 }
 
-/// Another item on a same-named object nearby: Wikidata probably has the
-/// thing twice, and the fix is a merge there, not a second OSM object.
+/// Another item on a same-named object nearby, or on one nearby whose item
+/// names the same Commons category: Wikidata probably has the thing twice,
+/// and the fix is a merge there, not a second OSM object.
 function twinNote(it: MatchItem) {
   const parts: string[] = [];
   if (!it.item.classes.length)
@@ -1160,7 +1648,9 @@ function twinNote(it: MatchItem) {
     const [from, to] = [t.qid, it.item.qid].sort((a, b) => Number(b.slice(1)) - Number(a.slice(1)));
     const merge = `https://www.wikidata.org/wiki/Special:MergeItems?fromid=${from}&toid=${to}`;
     parts.push(
-      `${link(osmUrl(t.osm), t.osm)} ${esc(featureName(f))}${f ? ` (${esc(typeSummary(f))})` : ""} already carries ${wdLink(t.qid, t.qid)}: ` +
+      `${link(osmUrl(t.osm), t.osm)} ${esc(featureName(f))}${f ? ` (${esc(typeSummary(f))})` : ""} already carries ${wdLink(t.qid, t.qid)}` +
+        (t.category ? `, which names the same Commons category, ${link(`https://commons.wikimedia.org/wiki/Category:${encodeURIComponent(t.category.replace(/ /g, "_"))}`, t.category)}` : "") +
+        `: ` +
         `probably the same thing twice on Wikidata. Compare the two and ${link(merge, "merge them")} rather than linking another object.`,
     );
   }
@@ -1417,6 +1907,10 @@ function renderDetail() {
   if (state.mode === "tags") return renderTagDetail();
   if (state.mode === "new") return renderNewDetail();
   if (state.mode === "newlink") return renderNewLinkDetail();
+  if (state.mode === "facts") return renderFactsDetail();
+  if (state.mode === "find") return renderFindDetail();
+  if (state.mode === "type") return renderTypeDetail();
+  if (state.mode === "findlink") return renderFindLinkDetail();
   const el = $("detail");
   const it = state.selected;
   if (!it || !state.session) {
@@ -1542,7 +2036,11 @@ function renderDetail() {
       d
         ? null
         : isLinked
-          ? { label: `Add ${enrichCount} link${enrichCount === 1 ? "" : "s"}`, enabled: enrichCount > 0, reject: false }
+          ? {
+              label: `Add ${enrichCount} link${enrichCount === 1 ? "" : "s"}`,
+              enabled: enrichCount > 0,
+              reject: false,
+            }
           : it.candidates.length && it.status !== "excluded" && it.status !== "demolished"
             ? { label: "Link", enabled: true, reject: true }
             : null,
@@ -1614,6 +2112,1614 @@ function renderDetail() {
 }
 
 // ---------------------------------------------------------------------------
+// Task 3: Identify mappable things from Wikipedia (§ 4.11)
+
+/** What the mapper set for a find's new item. */
+interface FindForm {
+  labels: Record<string, string>;
+  descs: Record<string, string>;
+  cls: [string, string] | null;
+  address: boolean;
+}
+const findForms = new Map<string, FindForm>();
+/** A find's facts, shown and ticked like task 7's. */
+const findFacts = new Map<string, FactsState>();
+/** The OSM object chosen for a find's new item (task 5). */
+const findObject = new Map<string, number>();
+
+function findKey(f: Find) {
+  return `find:r${state.session!.area.relation_id}:${f.key}`;
+}
+
+function findForm(f: Find): FindForm {
+  let x = findForms.get(f.key);
+  if (!x) {
+    const lang = f.lang || state.session!.primary_lang;
+    const labels: Record<string, string> = { [lang]: f.name };
+    if (lang !== "en") labels.en = f.name_en ?? "";
+    const c = f.classes[0];
+    x = {
+      labels,
+      descs: { [lang]: "", ...(lang !== "en" ? { en: "" } : {}) },
+      cls: c ? [c.qid, c.label] : null,
+      address: !!f.address,
+    };
+    findForms.set(f.key, x);
+  }
+  return x;
+}
+
+function findFactsState(f: Find): FactsState {
+  let st = findFacts.get(f.key);
+  if (!st) {
+    const picks: Record<number, string | null> = {};
+    f.facts.forEach((x, i) => (picks[i] = defaultPick(x)));
+    st = {
+      status: "done",
+      found: {
+        sources: state.finds!.sources,
+        facts: f.facts,
+        dropped: [],
+        model: state.finds!.model,
+      },
+      on: new Set(),
+      picks,
+      added: new Set(),
+    };
+    findFacts.set(f.key, st);
+  }
+  return st;
+}
+
+/** Items some OSM object here carries in `wikidata`, for this session. */
+let carriedCache: { s: Session | null; set: Set<string> } = { s: null, set: new Set() };
+function carriedItems(): Set<string> {
+  const s = state.session;
+  if (carriedCache.s !== s) {
+    const set = new Set<string>();
+    for (const f of Object.values(s?.features ?? {})) for (const q of (f.tags["wikidata"] ?? "").split(";")) if (q) set.add(q.trim());
+    carriedCache = { s, set };
+  }
+  return carriedCache.set;
+}
+
+/** The OSM objects a find's item may go on: named like it, of its sort, with no item yet. */
+function linkable(f: Find): Feature[] {
+  return f.objects.filter((o) => !o.tags["wikidata"]);
+}
+
+/** Words for a find's sort (finds::SORTS). */
+const SORT_WORDS: Record<string, string> = {
+  church: "a church",
+  castle: "a castle",
+  museum: "a museum",
+  station: "a station",
+  railway: "a railway line",
+  watercourse: "a watercourse",
+  water: "a lake or reservoir",
+  spring: "a spring",
+  landform: "a landform",
+  cave: "a cave",
+  mine: "a mine",
+  monument: "a monument",
+  park: "a park",
+  sports: "a sports ground",
+  structure: "a structure",
+  building: "a building",
+  settlement: "a settlement",
+  other: "a thing",
+};
+
+/** The item made for a find (not one the mapper said exists). */
+function findMade(f: Find): string | null {
+  const d = state.decisions[findKey(f)];
+  return d?.kind === "created" && d.tags["how"] !== "exists" ? d.tags["wikidata"] : null;
+}
+
+/** After an analysis: what was found in this area's articles before. */
+/** finds::VERSION: finds checked by an older version are checked again. */
+const FINDS_VERSION = 2;
+
+async function loadFinds() {
+  const s = state.session;
+  if (!s) return;
+  state.finds = await invoke<Finds>("load_finds", {
+    relation: s.area.relation_id,
+  }).catch(() => null);
+  // Read before the checks of this version: checked again against Wikidata and OSM (no model is asked).
+  if (state.finds?.finds.length && (state.finds.version ?? 0) < FINDS_VERSION) {
+    const r = await busy("Checking the things found in the area's articles", () =>
+      invoke<Finds>("recheck_finds", { relation: s.area.relation_id, known: knownForFinds() }),
+    );
+    if (r) state.finds = r;
+  }
+  for (const f of state.finds?.finds ?? []) for (const o of f.objects) s.features[o.osm] ??= o;
+}
+
+function knownForFinds() {
+  const s = state.session!;
+  return {
+    area_q: s.area.tags["wikidata"] ?? null,
+    area_name: s.area.name,
+    lang: s.primary_lang,
+    items: s.items.map((it) => [it.item.qid, it.item.names.length ? it.item.names : [itemLabel(it)]]),
+    categories: (s.new_items ?? []).filter((n) => !state.decisions[newKey(n)]).map((n) => [n.category, n.label]),
+  };
+}
+
+/** Headings of the article dialog, by why an article is offered (finds::area_articles). */
+const ARTICLE_GROUPS: Record<string, string> = {
+  "the area's article": "The area",
+  "a part of the area": "Its parts (from OSM and Wikidata)",
+  "a list about the area": "Lists",
+  "about the area": "Topics: its sights, architecture, economy…",
+  "linked from the area's article": "Linked from the area's article",
+  "in the area's category": "In the area's Wikipedia category",
+};
+
+/** Which articles to read: the area's, its parts', lists about it, or any title. */
+async function findsDialog() {
+  const s = state.session;
+  if (!s) return;
+  const areaQ = s.area.tags["wikidata"];
+  const info = await invoke<{ key: boolean }>("openai_info");
+  if (!info.key && !(await openaiDialog())) return;
+  const articles = areaQ
+    ? ((await busy("Finding the area's articles", () => invoke<ArticleRef[]>("find_articles", { areaQ, lang: s.primary_lang }))) ?? [])
+    : [];
+  const read = state.finds?.read ?? [];
+  const wasRead = (a: ArticleRef) => read.some((r) => r.lang === a.lang && r.title === a.title);
+  const dlg = $("report-dialog") as HTMLDialogElement;
+  dlg.className = "";
+  dlg.onclick = null;
+  dlg.innerHTML = `
+    <h2>Read the area's articles</h2>
+    <p>An OpenAI model reads each article ticked and names the things standing here that have a name of their own:
+    buildings, monuments, parks, natural features. Each is checked against its sentence and against the items and Commons
+    categories already known here; nothing reaches Wikidata until you create it. Town articles are long: each costs more
+    than reading one item.</p>
+    <div class="article-list">${
+      articles.length
+        ? [...new Set(articles.map((a) => a.why))]
+            .map(
+              (why) =>
+                `<div class="article-group">${esc(ARTICLE_GROUPS[why] ?? why)}</div>` +
+                articles
+                  .map((a, i) => [a, i] as const)
+                  .filter(([a]) => a.why === why)
+                  .map(
+                    ([a, i]) => `<label class="tagrow"><input type="checkbox" data-art="${i}" ${wasRead(a) ? "disabled" : i === 0 ? "checked" : ""}>
+                      <span>${a.lang !== s.primary_lang ? `${esc(a.lang)}: ` : ""}${esc(a.title)}${wasRead(a) ? ` <span class="muted">· read</span>` : ""}</span></label>`,
+                  )
+                  .join(""),
+            )
+            .join("")
+        : `<p class="muted">Wikidata names no article for this area.</p>`
+    }</div>
+    <div class="login-row"><input id="art-other" type="text" placeholder="Another article: its title in the ${esc(s.primary_lang)} Wikipedia" /></div>
+    <p id="dlg-status" class="muted"></p>
+    <div class="dlg-actions"><button class="btn" id="close-dlg">Cancel</button><button class="btn primary" id="art-read">Read</button></div>`;
+  dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+  dlg.querySelector("#art-read")!.addEventListener("click", async () => {
+    const chosen = articles.filter((_, i) => dlg.querySelector<HTMLInputElement>(`[data-art="${i}"]`)?.checked);
+    const other = dlg.querySelector<HTMLInputElement>("#art-other")!.value.trim();
+    if (other)
+      chosen.push({
+        lang: s.primary_lang,
+        title: other,
+        why: "entered by you",
+      });
+    if (!chosen.length) return;
+    dlg.close();
+    const r = await busy(`Reading ${chosen.length} article${chosen.length === 1 ? "" : "s"}`, () =>
+      invoke<Finds>("read_finds", {
+        relation: s.area.relation_id,
+        articles: chosen,
+        known: knownForFinds(),
+      }),
+    );
+    if (!r) return;
+    const before = state.finds?.finds.length ?? 0;
+    state.finds = r;
+    for (const f of r.finds) for (const o of f.objects) s.features[o.osm] ??= o;
+    toast(`${r.finds.length - before} new thing${r.finds.length - before === 1 ? "" : "s"} found.`);
+    state.section = "finds";
+    renderList();
+  });
+  dlg.showModal();
+}
+
+function findRowHtml(f: Find, i: number) {
+  const sel = state.mode === "find" && state.findSelected?.key === f.key;
+  const o = f.objects[0];
+  const d = state.decisions[findKey(f)];
+  const it = findItem(d, f);
+  const notIt = d?.kind === "rejected" ? d.tags["not"] : undefined;
+  const maybe = f.items.filter((c) => c.qid !== notIt);
+  const may = it
+    ? `${f.status === "mapped" ? "mapped as" : "on Wikidata as"} ${it.label || it.qid}`
+    : maybe.length
+      ? `may be ${maybe[0].label || maybe[0].qid}`
+      : f.category
+        ? `Commons: ${f.category}`
+        : "";
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "find", f }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(f.name)}</div>
+      <div class="sub">${esc(f.kind_en)}${f.address ? ` · ${esc(f.address)}` : ""}</div>
+      <div class="sub osm">${esc(may || (o ? `→ ${featureName(o) || typeSummary(o)}` : "not on OSM by name"))}</div>
+    </div>
+  </li>`;
+}
+
+function findLinkRowHtml(f: Find, q: string, i: number) {
+  const sel = state.mode === "findlink" && state.findSelected?.key === f.key;
+  const o = linkable(f)[findObject.get(f.key) ?? 0];
+  const made = findMade(f) === q;
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "findlink", f, q }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(made ? findForm(f).labels[f.lang] || f.name : f.item?.label || f.name)}${made ? ` <span class="badge">new</span>` : ""}</div>
+      <div class="sub">${esc(q)} · ${made ? "made from Wikipedia" : "named in Wikipedia"}</div>
+      <div class="sub osm">${o ? `→ ${esc(featureName(o) || typeSummary(o))}` : "not on OSM by name"}</div>
+    </div>
+  </li>`;
+}
+
+function selectFind(f: Find, fit: boolean) {
+  state.findSelected = f;
+  markSelected();
+  renderDetail();
+  $("detail").scrollTop = 0;
+  showDetailPane();
+  refreshSelection();
+  if (fit && f.objects.length) {
+    const b = new LngLatBounds();
+    for (const o of f.objects) {
+      b.extend([o.bbox.min_lon, o.bbox.min_lat]);
+      b.extend([o.bbox.max_lon, o.bbox.max_lat]);
+    }
+    map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
+  }
+}
+
+function refreshFindSelection() {
+  const f = state.findSelected;
+  const chosen = f && state.mode === "findlink" ? (findObject.get(f.key) ?? 0) : -1;
+  const shown = f ? (state.mode === "findlink" ? linkable(f) : f.objects) : [];
+  src("sel")?.setData(empty);
+  src("cands")?.setData({
+    type: "FeatureCollection",
+    features: shown.map((o, idx) => ({
+      type: "Feature" as const,
+      properties: { idx, n: idx + 1, chosen: idx === chosen, linked: false },
+      geometry: geomToGeoJSON(o),
+    })),
+  });
+}
+
+function sourceOf(f: Find) {
+  return state.finds!.sources[f.source];
+}
+
+function renderFindDetail() {
+  const el = $("detail");
+  const f = state.findSelected;
+  if (!f || !state.session || !state.finds) {
+    el.innerHTML = state.session ? `<div class="empty"><p>Read the area's articles, then select a thing from the list.</p></div>` : "";
+    return;
+  }
+  const dd = state.decisions[findKey(f)];
+  // A found item turned down leaves the find open: as if undecided.
+  const notIt = dd?.kind === "rejected" ? dd.tags["not"] : undefined;
+  const d = notIt ? undefined : dd;
+  const it = d ? null : findItem(dd, f);
+  const form = findForm(f);
+  const st = findFactsState(f);
+  const src = sourceOf(f);
+  const keys = !mobile;
+  const banner = d
+    ? `<div class="banner ${d.kind === "created" ? "accepted" : "rejected"}">${
+        d.kind === "rejected"
+          ? "Not an item"
+          : d.tags["how"] === "exists"
+            ? `On Wikidata as ${wdLink(d.tags["wikidata"], d.tags["wikidata"])}`
+            : `Created ${wdLink(d.tags["wikidata"], d.tags["wikidata"])}; link it under Link OSM to Wikidata`
+      }${d.tags["how"] === "made" ? "" : ` · <a href="#" id="find-undo">Undo</a>`}</div>`
+    : "";
+  const carrying = it ? f.objects.filter((o) => o.tags["wikidata"] === it.qid) : [];
+  const osmLine = (o: Feature) => `${link(osmUrl(o.osm), o.osm)} ${esc(featureName(o) || typeSummary(o))}`;
+  const found = it
+    ? `<div class="banner accepted">On Wikidata as ${wdLink(it.qid, it.label || it.qid)}${it.description ? ` · ${esc(it.description)}` : ""}</div>
+      <div class="muted">Same name, ${esc(SORT_WORDS[f.sort] ?? "a thing")} on Wikidata too, and ${
+        it.linked ? "the sentence links its article" : carrying.length ? "on an OSM object here" : "located here"
+      }. Nothing to create.</div>
+      ${
+        carrying.length
+          ? `<h3>Mapped</h3><ul class="members">${carrying.map((o) => `<li>${osmLine(o)}</li>`).join("")}</ul>`
+          : linkable(f).length
+            ? `<h3>On OSM without its item</h3><ul class="members">${linkable(f)
+                .map((o) => `<li>${osmLine(o)}</li>`)
+                .join("")}</ul><div class="muted">Offered under Link OSM to Wikidata. <a href="#" id="find-golink">Go there</a></div>`
+            : `<div class="muted">No OSM object here has its name: map it with <code>wikidata=${esc(it.qid)}</code>.</div>`
+      }`
+    : "";
+  const maybe = f.items.filter((c) => c.qid !== notIt);
+  const exists = maybe.length
+    ? `<h3>Is it on Wikidata already?</h3><ul class="members">${maybe
+        .map(
+          (c) =>
+            `<li>${wdLink(c.qid, c.label || c.qid)} <span class="muted">${esc(c.description)} (${esc(c.qid)})${
+              c.linked ? " · linked in the article" : ""
+            }</span> ${d ? "" : `<button class="btn small" data-exists="${esc(c.qid)}">This is it</button>`}</li>`,
+        )
+        .join("")}</ul>`
+    : "";
+  const cat = f.category
+    ? `<div class="nocoord-note">The Commons category ${link(
+        `https://commons.wikimedia.org/wiki/Category:${encodeURIComponent(f.category.replace(/ /g, "_"))}`,
+        f.category,
+      )} may be it. Created from there (task 1) the item gets the category and its photos' coordinates. ${
+        d ? "" : `<a href="#" id="find-cat">Go to the category</a>`
+      }</div>`
+    : "";
+  const langs = Object.keys(form.labels);
+  const fields = langs
+    .map(
+      (l) => `<div class="login-row"><label class="muted">${esc(l)}</label>
+        <input type="text" data-flabel="${esc(l)}" value="${esc(form.labels[l] ?? "")}" placeholder="Label" ${d ? "disabled" : ""}/>
+        <input type="text" data-fdesc="${esc(l)}" value="${esc(form.descs[l] ?? "")}" placeholder="Description (optional)" ${d ? "disabled" : ""}/></div>`,
+    )
+    .join("");
+  const classes = f.classes
+    .map(
+      (c) =>
+        `<button class="btn small${form.cls?.[0] === c.qid ? " primary" : ""}" data-fcls="${esc(c.qid)}" data-label="${esc(c.label)}" title="${esc(
+          c.description,
+        )}" ${d ? "disabled" : ""}>${esc(c.label || c.qid)} <span class="muted">${esc(c.qid)}</span></button>`,
+    )
+    .join(" ");
+  const objects = f.objects.length
+    ? `<ul class="members">${f.objects
+        .map((o) => `<li>${link(osmUrl(o.osm), o.osm)} ${esc(featureName(o) || typeSummary(o))}</li>`)
+        .join(
+          "",
+        )}</ul><div class="muted">Offered for linking under Link OSM to Wikidata once the item exists. Nothing from OSM goes into Wikidata.</div>`
+    : `<div class="muted">No OSM object here has this name.</div>`;
+  const ready = Object.values(form.labels).some((l) => l.trim()) && !!form.cls;
+  const also = f.names.length ? `<div class="desc muted">Also: ${f.names.map(esc).join(" · ")}</div>` : "";
+  const turnedDown = notIt
+    ? `<div class="muted">You said ${wdLink(notIt, f.item?.label || notIt)} is not it · <a href="#" id="find-undo">Undo</a></div>`
+    : "";
+  const create = `<button class="btn primary" id="find-create" ${ready && !wdBusy ? "" : "disabled"}>Create on Wikidata${keys && !it ? " <kbd>L</kbd>" : ""}</button>`;
+  el.innerHTML = `
+    ${banner}
+    <div class="item-head">
+      <h2>${esc(f.name)}</h2>
+      <div class="desc">${esc(f.kind)}${f.kind !== f.kind_en ? ` · ${esc(f.kind_en)}` : ""}${f.address ? ` · ${esc(f.address)}` : ""}</div>
+      ${also}
+      <blockquote class="find-quote">“${esc(f.quote)}” — ${link(src.url, sourceName(src))}</blockquote>
+    </div>
+    ${found}${turnedDown}${exists}${cat}
+    ${it ? `<details class="find-other"><summary>It is something else: make a new item</summary>` : ""}
+    <h3>New item</h3>
+    ${fields}
+    <div class="muted">Instance of: ${form.cls ? `<b>${esc(form.cls[1] || form.cls[0])}</b> (${esc(form.cls[0])})` : "pick one"}</div>
+    <div class="class-picks">${classes}</div>
+    ${d ? "" : `<div class="login-row"><input id="find-cls-search" type="search" placeholder="Search another class" /></div><div id="find-cls-hits" class="class-picks"></div>`}
+    ${
+      f.address
+        ? `<label class="tagrow"><input type="checkbox" id="find-addr" ${form.address ? "checked" : ""} ${d ? "disabled" : ""}> <span>Street address (P6375): ${esc(f.address)}</span></label>`
+        : ""
+    }
+    <div class="muted">Located in ${esc(state.session.area.name)} (P131) and its country. The class${f.address ? " and address" : ""} are referenced to the article like the facts.</div>
+    ${f.facts.length ? `<h3>Facts from the text</h3><div class="facts">${factRowsHtml(st)}</div>` : ""}
+    ${it ? `<div class="action-bar">${create}</div></details>` : `<h3>On OSM</h3>${objects}`}
+    <div class="action-bar">
+      ${d || it ? "" : create}
+      ${it ? `<button class="btn" id="find-notit">Not this item${keys ? " <kbd>N</kbd>" : ""}</button>` : ""}
+      ${d || it ? "" : `<button class="btn" id="find-reject">Not an item${keys ? " <kbd>N</kbd>" : ""}</button>`}
+      <button class="btn" id="next-btn">${d ? "Next" : "Skip"}${keys ? " <kbd>S</kbd>" : ""}</button>
+    </div>
+    <p class="muted" id="qs-note">${wdAccountNote()}</p>`;
+  bindLinks(el);
+  bindFactRows(el, st);
+  el.querySelectorAll<HTMLInputElement>("[data-flabel]").forEach((i) =>
+    i.addEventListener("input", () => {
+      form.labels[i.dataset.flabel!] = i.value;
+      const b = el.querySelector<HTMLButtonElement>("#find-create");
+      if (b) b.disabled = !(Object.values(form.labels).some((l) => l.trim()) && !!form.cls);
+    }),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-fdesc]").forEach((i) =>
+    i.addEventListener("input", () => (form.descs[i.dataset.fdesc!] = i.value)),
+  );
+  el.querySelectorAll<HTMLButtonElement>("[data-fcls]").forEach((b) =>
+    b.addEventListener("click", () => {
+      form.cls = [b.dataset.fcls!, b.dataset.label ?? ""];
+      redrawKeepingScroll();
+    }),
+  );
+  el.querySelector<HTMLInputElement>("#find-addr")?.addEventListener(
+    "change",
+    (e) => (form.address = (e.target as HTMLInputElement).checked),
+  );
+  let ticket = 0;
+  el.querySelector<HTMLInputElement>("#find-cls-search")?.addEventListener("input", async (e) => {
+    const text = (e.target as HTMLInputElement).value;
+    const box = el.querySelector<HTMLElement>("#find-cls-hits")!;
+    const mine = ++ticket;
+    if (text.trim().length < 2) return void (box.innerHTML = "");
+    const hits = await invoke<[string, string, string][]>("search_items", {
+      text,
+      lang: "en",
+    }).catch(() => []);
+    if (mine !== ticket) return;
+    box.innerHTML = hits
+      .map(
+        ([q, l, dsc]) =>
+          `<button class="btn small" data-hit="${esc(q)}" data-label="${esc(l)}" title="${esc(dsc)}">${esc(l || q)} <span class="muted">${esc(q)}</span></button>`,
+      )
+      .join(" ");
+    box.querySelectorAll<HTMLButtonElement>("[data-hit]").forEach((b) =>
+      b.addEventListener("click", () => {
+        form.cls = [b.dataset.hit!, b.dataset.label ?? ""];
+        if (!f.classes.some((c) => c.qid === b.dataset.hit))
+          f.classes.push({
+            qid: b.dataset.hit!,
+            label: b.dataset.label ?? "",
+            description: b.title,
+            linked: false,
+          });
+        redrawKeepingScroll();
+      }),
+    );
+  });
+  el.querySelectorAll<HTMLButtonElement>("[data-exists]").forEach((b) =>
+    b.addEventListener("click", () => decideFind(f, "exists", b.dataset.exists!)),
+  );
+  el.querySelector("#find-cat")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    const n = state.session!.new_items.find((x) => x.category === f.category);
+    if (!n) return;
+    state.section = "create";
+    const r = allRows().find((x) => x.kind === "new" && x.n.category === n.category);
+    if (r) state.filter.create = rowState(r).state;
+    renderList();
+    selectRow({ kind: "new", n }, true);
+  });
+  el.querySelector("#find-create")?.addEventListener("click", () => createFind(f));
+  el.querySelector("#find-reject")?.addEventListener("click", () => decideFind(f, "rejected"));
+  el.querySelector("#find-notit")?.addEventListener("click", () => decideFind(f, "notit", f.item?.qid));
+  el.querySelector("#find-golink")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    const q = f.item?.qid;
+    if (!q) return;
+    state.section = "link";
+    state.filter.link = "likely";
+    renderList();
+    selectRow({ kind: "findlink", f, q }, true);
+  });
+  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+  el.querySelector("#find-undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    decideFind(f, null);
+  });
+  el.querySelector("#wd-logout")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    await invoke("wikidata_logout");
+    wdUser = null;
+    redrawKeepingScroll();
+  });
+}
+
+async function decideFind(f: Find, kind: "exists" | "rejected" | "notit" | null, q?: string) {
+  const key = findKey(f);
+  if (kind === null) {
+    // A made item stays made: only "exists" and "not an item" are undone.
+    if (state.decisions[key]?.tags["how"] === "made") return;
+    await setDecision(key, null).catch((e) => toast(String(e), true));
+    renderList();
+    markSelected();
+    renderDetail();
+    return;
+  }
+  await decideAndAdvance(
+    key,
+    kind === "exists"
+      ? {
+          kind: "created",
+          members: [],
+          tags: { wikidata: q!, how: "exists" },
+          at: 0,
+        }
+      : kind === "notit"
+        ? { kind: "rejected", members: [], tags: { not: q! }, at: 0 }
+        : { kind: "rejected", members: [], tags: {}, at: 0 },
+  );
+}
+
+async function createFind(f: Find) {
+  const finds = state.finds;
+  const prior = state.decisions[findKey(f)];
+  if (!finds || (prior && !(prior.kind === "rejected" && prior.tags["not"])) || wdBusy) return;
+  const form = findForm(f);
+  if (!form.cls || !Object.values(form.labels).some((l) => l.trim())) return;
+  if (!(await wikidataUser()) && !(await wikidataLogin())) return;
+  const st = findFactsState(f);
+  const idx = factsToAdd(f.facts, st.on, st.picks, st.added);
+  const item = {
+    labels: form.labels,
+    descriptions: form.descs,
+    class: form.cls[0],
+    area: state.session!.area.tags["wikidata"] ?? null,
+    address: form.address && f.address ? [f.lang, f.address] : null,
+    source: sourceOf(f),
+    facts: idx.map((i) => ({ fact: f.facts[i], qid: st.picks[i] ?? null })),
+  };
+  wdBusy = f.key;
+  redrawKeepingScroll();
+  const before = state.rows.slice();
+  try {
+    const q = await invoke<string>("create_found", {
+      item,
+      sources: finds.sources,
+      model: finds.model,
+    });
+    await setDecision(findKey(f), {
+      kind: "created",
+      members: [],
+      tags: { wikidata: q, how: "made" },
+      at: 0,
+    });
+    toast(`Created ${q}.${f.objects.length ? " Link it to OSM under Link OSM to Wikidata." : ""}`);
+  } catch (e) {
+    toast(String(e), true);
+    if (/log in/i.test(String(e))) wdUser = undefined;
+    wdBusy = null;
+    redrawKeepingScroll();
+    return;
+  }
+  wdBusy = null;
+  renderList();
+  advance(before, { kind: "find", f });
+}
+
+function renderFindLinkDetail() {
+  const el = $("detail");
+  const f = state.findSelected;
+  const q = state.findLinkQ;
+  if (!f || !q || !state.session) return;
+  const d = state.decisions[q];
+  const chosen = findObject.get(f.key) ?? 0;
+  const keys = !mobile;
+  const objs = linkable(f);
+  const made = findMade(f) === q;
+  el.innerHTML = `
+    ${d ? `<div class="banner ${d.kind}">${DECIDED[d.kind] ?? ""}${d.kind === "exported" ? "" : ` · <a href="#" id="undo">Undo</a>`}</div>` : ""}
+    <div class="item-head">
+      <h2>${esc(made ? findForm(f).labels[f.lang] || f.name : f.item?.label || f.name)}</h2>
+      <div class="desc">${wdLink(q, q)}, ${made ? "made from" : "named in"} ${link(sourceOf(f).url, sourceName(sourceOf(f)))}.</div>
+    </div>
+    <h3>${objs.length > 1 ? "Which OSM object is it?" : objs.length ? "OSM object" : "Not on OSM"}</h3>
+    ${
+      objs.length
+        ? `<ul class="members">${objs
+            .map(
+              (
+                o,
+                i,
+              ) => `<li><label><input type="radio" name="fobj" data-fobj="${i}" ${i === chosen ? "checked" : ""} ${d ? "disabled" : ""}>
+                ${link(osmUrl(o.osm), o.osm)} ${esc(featureName(o) || typeSummary(o))}</label></li>`,
+            )
+            .join("")}</ul><div class="muted">Gets <code>wikidata=${esc(q)}</code>.</div>`
+        : `<div class="muted">No OSM object here has its name. Map it with <code>wikidata=${esc(q)}</code>.</div>`
+    }
+    <div class="action-bar">
+      ${!d && objs.length ? `<button class="btn primary" id="link-btn">Link${keys ? " <kbd>L</kbd>" : ""}</button>` : ""}
+      ${d ? "" : `<button class="btn" id="reject-btn">Not this one${keys ? " <kbd>N</kbd>" : ""}</button>`}
+      <button class="btn" id="next-btn">${d ? "Next" : "Skip"}${keys ? " <kbd>S</kbd>" : ""}</button>
+    </div>`;
+  bindLinks(el);
+  el.querySelectorAll<HTMLInputElement>("[data-fobj]").forEach((r) =>
+    r.addEventListener("change", () => {
+      findObject.set(f.key, Number(r.dataset.fobj));
+      refreshFindSelection();
+    }),
+  );
+  bindActionBar(
+    el,
+    () => decideFindLink("accepted"),
+    () => decideFindLink("rejected"),
+  );
+  el.querySelector("#undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    decideFindLink(null);
+  });
+}
+
+async function decideFindLink(kind: "accepted" | "rejected" | null) {
+  const f = state.findSelected;
+  const q = state.findLinkQ;
+  if (!f || !q) return;
+  const d = state.decisions[q];
+  const objs = linkable(f);
+  if (kind && (d || (kind === "accepted" && !objs.length))) return;
+  if (!kind && (!d || d.kind === "exported")) return;
+  const o = objs[findObject.get(f.key) ?? 0];
+  const before = state.rows.slice();
+  try {
+    await setDecision(
+      q,
+      kind === "accepted"
+        ? { kind, members: [o.osm], tags: { wikidata: q }, at: 0 }
+        : kind === "rejected"
+          ? { kind, members: [], tags: {}, at: 0 }
+          : null,
+    );
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  updateExportButton();
+  if (kind) advance(before, { kind: "findlink", f, q });
+  else selectRow({ kind: "findlink", f, q }, false);
+}
+
+// ---------------------------------------------------------------------------
+// Task 4: Create items for house and vehicle types (§ 4.12)
+
+interface TypeForm {
+  labels: Record<string, string>;
+  descs: Record<string, string>;
+  cls: [string, string];
+  parent: [string, string] | null;
+  area: boolean;
+}
+const typeForms = new Map<string, TypeForm>();
+
+function typeKey(ti: TypeItem) {
+  return `type:${ti.key}=${ti.value}`;
+}
+
+function typeForm(ti: TypeItem): TypeForm {
+  let f = typeForms.get(typeKey(ti));
+  if (!f) {
+    const s = state.session!;
+    const lang = s.primary_lang;
+    const house = ti.key === "building:design";
+    const labels: Record<string, string> = {
+      en: house ? `${ti.value} house type` : ti.value,
+    };
+    const descs: Record<string, string> = {
+      en: house ? `house type in ${s.area.name}` : ti.class[1],
+    };
+    if (lang !== "en") {
+      labels[lang] = ti.value;
+      descs[lang] = "";
+    }
+    f = { labels, descs, cls: ti.class, parent: ti.parent, area: house };
+    typeForms.set(typeKey(ti), f);
+  }
+  return f;
+}
+
+/** The link to offer for a type made into an item, until the analysis finds the item itself. */
+function typeLinks(): TagSuggestion[] {
+  const s = state.session;
+  if (!s) return [];
+  const have = new Set(s.tag_suggestions.map((t) => t.id));
+  return (s.type_items ?? []).flatMap((ti): TagSuggestion[] => {
+    const d = state.decisions[typeKey(ti)];
+    if (d?.kind !== "created" || !ti.objects.length) return [];
+    const id = `${ti.objects[0]}|${ti.link_key}|${ti.value}`;
+    if (have.has(id)) return [];
+    const q = d.tags["wikidata"];
+    const kept = typeLinkCache.get(id);
+    if (kept && kept.candidates[0].qid === q) return [kept];
+    const t: TagSuggestion = {
+      id,
+      key: ti.link_key,
+      primary: ti.objects[0],
+      members: ti.objects,
+      text: ti.value,
+      source: "design",
+      from_tag: ti.key,
+      candidates: [
+        {
+          qid: q,
+          label: typeForm(ti).labels.en || q,
+          description: null,
+          sitelinks: 0,
+          born: null,
+          died: null,
+          human: false,
+          score: 1,
+          reasons: [`the item you made for ${ti.key}=${ti.value}`],
+        },
+      ],
+      confident: true,
+      linked: false,
+    };
+    typeLinkCache.set(id, t);
+    return [t];
+  });
+}
+
+/** The same row object across redraws: the list marks the selected row by it. */
+const typeLinkCache = new Map<string, TagSuggestion>();
+
+function typeRowHtml(ti: TypeItem, i: number) {
+  const sel = state.mode === "type" && state.typeSelected === ti;
+  const d = state.decisions[typeKey(ti)];
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "type", ti }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(ti.value)}</div>
+      <div class="sub"><code>${esc(ti.key)}</code> · ${esc(ti.class[1])}</div>
+      <div class="sub osm">${ti.objects.length} OSM object${ti.objects.length === 1 ? "" : "s"}${d?.kind === "created" ? ` · ${esc(d.tags["wikidata"])}` : ""}</div>
+    </div>
+  </li>`;
+}
+
+function selectType(ti: TypeItem, fit: boolean) {
+  state.typeSelected = ti;
+  markSelected();
+  renderDetail();
+  $("detail").scrollTop = 0;
+  showDetailPane();
+  refreshSelection();
+  if (fit) {
+    const b = new LngLatBounds();
+    for (const r of ti.objects) {
+      const f = state.session?.features[r];
+      if (f) b.extend(f.center);
+    }
+    if (!b.isEmpty()) map.fitBounds(b, { padding: 80, maxZoom: 18, duration: 400 });
+  }
+}
+
+function refreshTypeSelection() {
+  const ti = state.typeSelected;
+  src("sel")?.setData(empty);
+  src("cands")?.setData({
+    type: "FeatureCollection",
+    features: (ti?.objects ?? []).flatMap((r) => {
+      const f = state.session?.features[r];
+      return f
+        ? [
+            {
+              type: "Feature" as const,
+              properties: { chosen: true, linked: false },
+              geometry: geomToGeoJSON(f),
+            },
+          ]
+        : [];
+    }),
+  });
+}
+
+/** A class search under the type form: picks P31 or P279. */
+function bindClassSearch(el: HTMLElement, input: string, box: string, pick: (q: string, label: string) => void) {
+  let ticket = 0;
+  el.querySelector<HTMLInputElement>(input)?.addEventListener("input", async (e) => {
+    const text = (e.target as HTMLInputElement).value;
+    const hitsBox = el.querySelector<HTMLElement>(box)!;
+    const mine = ++ticket;
+    if (text.trim().length < 2) return void (hitsBox.innerHTML = "");
+    const hits = await invoke<[string, string, string][]>("search_items", {
+      text,
+      lang: "en",
+    }).catch(() => []);
+    if (mine !== ticket) return;
+    hitsBox.innerHTML = hits
+      .map(
+        ([q, l, dsc]) =>
+          `<button class="btn small" data-hit="${esc(q)}" data-label="${esc(l)}" title="${esc(dsc)}">${esc(l || q)} <span class="muted">${esc(q)}</span></button>`,
+      )
+      .join(" ");
+    hitsBox
+      .querySelectorAll<HTMLButtonElement>("[data-hit]")
+      .forEach((b) => b.addEventListener("click", () => pick(b.dataset.hit!, b.dataset.label ?? "")));
+  });
+}
+
+function renderTypeDetail() {
+  const el = $("detail");
+  const ti = state.typeSelected;
+  const s = state.session;
+  if (!ti || !s) {
+    el.innerHTML = s ? `<div class="empty"><p>Select a type from the list.</p></div>` : "";
+    return;
+  }
+  const d = state.decisions[typeKey(ti)];
+  const form = typeForm(ti);
+  const house = ti.key === "building:design";
+  const keys = !mobile;
+  const ready = Object.values(form.labels).some((l) => l.trim());
+  const fields = Object.keys(form.labels)
+    .map(
+      (l) => `<div class="login-row"><label class="muted">${esc(l)}</label>
+        <input type="text" data-tlabel="${esc(l)}" value="${esc(form.labels[l] ?? "")}" placeholder="Label" ${d ? "disabled" : ""}/>
+        <input type="text" data-tdesc="${esc(l)}" value="${esc(form.descs[l] ?? "")}" placeholder="Description" ${d ? "disabled" : ""}/></div>`,
+    )
+    .join("");
+  const members = ti.objects
+    .slice(0, 30)
+    .map((r) => {
+      const f = s.features[r];
+      return `<li>${link(osmUrl(r), r)} ${f ? esc(featureName(f) || [f.tags["addr:street"], f.tags["addr:housenumber"]].filter(Boolean).join(" ") || typeSummary(f)) : ""}</li>`;
+    })
+    .join("");
+  el.innerHTML = `
+    ${
+      d
+        ? `<div class="banner ${d.kind === "created" ? "accepted" : "rejected"}">${
+            d.kind === "created"
+              ? `Created ${wdLink(d.tags["wikidata"], d.tags["wikidata"])}: <code>${esc(ti.link_key)}</code> is offered for its objects under Fill secondary wiki tags on OSM`
+              : `Not an item · <a href="#" id="type-undo">Undo</a>`
+          }</div>`
+        : ""
+    }
+    <div class="item-head">
+      <h2>${esc(ti.value)}</h2>
+      <div class="desc"><code>${esc(ti.key)}=${esc(ti.value)}</code> on ${ti.objects.length} OSM object${ti.objects.length === 1 ? "" : "s"} here, and no Wikidata item for it${
+        house ? " (none names the tag in P1282, and no object of this design carries one)" : ""
+      }.</div>
+    </div>
+    <h3>New item</h3>
+    ${fields}
+    <div class="muted">Instance of (P31): <b>${esc(form.cls[1] || form.cls[0])}</b> (${esc(form.cls[0])})</div>
+    ${d ? "" : `<div class="login-row"><input id="type-cls" type="search" placeholder="Another class for instance of" /></div><div id="type-cls-hits" class="class-picks"></div>`}
+    ${
+      house
+        ? `<div class="muted">Subclass of (P279): ${form.parent ? `<b>${esc(form.parent[1] || form.parent[0])}</b> (${esc(form.parent[0])})` : "none"}</div>
+           ${d ? "" : `<div class="login-row"><input id="type-parent" type="search" placeholder="A narrower class: house, apartment building…" /></div><div id="type-parent-hits" class="class-picks"></div>`}
+           <div class="muted">OpenStreetMap tag (P1282): <code>${esc(ti.tag ?? "")}</code>, by which the app finds the item again.</div>
+           <label class="tagrow"><input type="checkbox" id="type-area" ${form.area ? "checked" : ""} ${d ? "disabled" : ""}> <span>Located in ${esc(s.area.name)} (P131) and its country</span></label>`
+        : ""
+    }
+    <div class="muted">Architects, dates and pictures are added on Wikidata from sources: nothing from OSM goes into Wikidata.</div>
+    <h3>${ti.objects.length} OSM object${ti.objects.length === 1 ? "" : "s"} of this type</h3>
+    <ul class="members">${members}${ti.objects.length > 30 ? `<li>… and ${ti.objects.length - 30} more</li>` : ""}</ul>
+    <div class="muted">Once the item exists, each gets <code>${esc(ti.link_key)}</code> under Fill secondary wiki tags on OSM.</div>
+    <div class="action-bar">
+      ${d ? "" : `<button class="btn primary" id="type-create" ${ready && !wdBusy ? "" : "disabled"}>Create on Wikidata${keys ? " <kbd>L</kbd>" : ""}</button>`}
+      ${d ? "" : `<button class="btn" id="type-reject">Not an item${keys ? " <kbd>N</kbd>" : ""}</button>`}
+      <button class="btn" id="next-btn">${d ? "Next" : "Skip"}${keys ? " <kbd>S</kbd>" : ""}</button>
+    </div>
+    <p class="muted" id="qs-note">${wdAccountNote()}</p>`;
+  bindLinks(el);
+  el.querySelectorAll<HTMLInputElement>("[data-tlabel]").forEach((i) =>
+    i.addEventListener("input", () => {
+      form.labels[i.dataset.tlabel!] = i.value;
+      const b = el.querySelector<HTMLButtonElement>("#type-create");
+      if (b) b.disabled = !Object.values(form.labels).some((l) => l.trim());
+    }),
+  );
+  el.querySelectorAll<HTMLInputElement>("[data-tdesc]").forEach((i) =>
+    i.addEventListener("input", () => (form.descs[i.dataset.tdesc!] = i.value)),
+  );
+  el.querySelector<HTMLInputElement>("#type-area")?.addEventListener("change", (e) => (form.area = (e.target as HTMLInputElement).checked));
+  bindClassSearch(el, "#type-cls", "#type-cls-hits", (q, l) => {
+    form.cls = [q, l];
+    redrawKeepingScroll();
+  });
+  bindClassSearch(el, "#type-parent", "#type-parent-hits", (q, l) => {
+    form.parent = [q, l];
+    redrawKeepingScroll();
+  });
+  el.querySelector("#type-create")?.addEventListener("click", () => createType(ti));
+  el.querySelector("#type-reject")?.addEventListener("click", () =>
+    decideAndAdvance(typeKey(ti), {
+      kind: "rejected",
+      members: [],
+      tags: {},
+      at: 0,
+    }),
+  );
+  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+  el.querySelector("#type-undo")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    await setDecision(typeKey(ti), null).catch((x) => toast(String(x), true));
+    renderList();
+    markSelected();
+    renderDetail();
+  });
+  el.querySelector("#wd-logout")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    await invoke("wikidata_logout");
+    wdUser = null;
+    redrawKeepingScroll();
+  });
+}
+
+async function createType(ti: TypeItem) {
+  if (state.decisions[typeKey(ti)] || wdBusy) return;
+  const form = typeForm(ti);
+  if (!Object.values(form.labels).some((l) => l.trim())) return;
+  if (!(await wikidataUser()) && !(await wikidataLogin())) return;
+  const s = state.session!;
+  const item = {
+    labels: form.labels,
+    descriptions: form.descs,
+    class: form.cls[0],
+    parent: form.parent?.[0] ?? null,
+    tag: ti.tag,
+    area: form.area ? (s.area.tags["wikidata"] ?? null) : null,
+  };
+  wdBusy = typeKey(ti);
+  redrawKeepingScroll();
+  const before = state.rows.slice();
+  try {
+    const q = await invoke<string>("create_type", { item, value: ti.value });
+    await setDecision(typeKey(ti), {
+      kind: "created",
+      members: [],
+      tags: { wikidata: q },
+      at: 0,
+    });
+    toast(
+      `Created ${q}. Its ${ti.objects.length} object${ti.objects.length === 1 ? "" : "s"} get ${ti.link_key} under Fill secondary wiki tags on OSM.`,
+    );
+  } catch (e) {
+    toast(String(e), true);
+    if (/log in/i.test(String(e))) wdUser = undefined;
+    wdBusy = null;
+    redrawKeepingScroll();
+    return;
+  }
+  wdBusy = null;
+  renderList();
+  advance(before, { kind: "type", ti });
+}
+
+// ---------------------------------------------------------------------------
+// Task 7: Extend Wikidata from text (§ 4.10)
+
+/** An item whose texts can be read: from the analysis, or made from a Commons category in task 1. */
+interface FactTarget {
+  qid: string;
+  label: string;
+  description: string | null;
+  classes: string[];
+  sitelinks: Record<string, string>;
+  commons_category: string | null;
+  image: string | null;
+  coords: Coord[];
+  heritage: boolean;
+  it?: MatchItem;
+  n?: NewItem;
+}
+
+interface FactsState {
+  status: "reading" | "done" | "error";
+  found?: FoundFacts;
+  error?: string;
+  on: Set<number>;
+  picks: Record<number, string | null>;
+  added: Set<number>;
+}
+/** By Q-id, for this session. */
+const factsBy = new Map<string, FactsState>();
+let factsNote = "";
+let factsBusy = false;
+
+listen<string>("facts-note", (e) => {
+  factsNote = e.payload;
+  if (!$("progress").hidden) $("progress-stage").textContent = e.payload;
+  const el = document.getElementById("facts-note");
+  if (el) el.textContent = factsNote;
+});
+
+/** The articles read: the area's language, then English. */
+function factLangs(t: { sitelinks: Record<string, string> }) {
+  return [...new Set([state.session!.primary_lang, "en"])].filter((l) => t.sitelinks[l]);
+}
+
+/** Task 7's rows: items with an article or a Commons text; people, works and events are left out. */
+function factTargets(): FactTarget[] {
+  const s = state.session;
+  if (!s) return [];
+  const out: FactTarget[] = s.items
+    .filter((it) => it.status !== "excluded")
+    .map((it) => ({
+      qid: it.item.qid,
+      label: itemLabel(it),
+      description: it.item.description,
+      classes: it.class_labels,
+      sitelinks: it.item.sitelinks,
+      commons_category: it.item.commons_category,
+      image: it.item.image,
+      coords: it.item.coords,
+      heritage: it.item.heritage,
+      it,
+    }));
+  const known = new Set(out.map((t) => t.qid));
+  for (const n of s.new_items ?? []) {
+    const q = state.decisions[newKey(n)]?.kind === "created" ? state.decisions[newKey(n)].tags["wikidata"] : null;
+    if (!q || known.has(q)) continue;
+    known.add(q);
+    out.push({
+      qid: q,
+      label: n.label,
+      description: null,
+      classes: n.classes.map(([, l]) => l),
+      sitelinks: {},
+      commons_category: n.category,
+      image: null,
+      coords: [n.object_coord ?? n.coord],
+      heritage: false,
+      n,
+    });
+  }
+  return out.filter((t) => factLangs(t).length || t.commons_category || t.image);
+}
+
+function factKey(t: FactTarget) {
+  return `facts:${t.qid}`;
+}
+
+function factRequest(t: FactTarget) {
+  return {
+    qid: t.qid,
+    label: t.label,
+    description: t.description,
+    classes: t.classes,
+    sitelinks: t.sitelinks,
+    langs: factLangs(t),
+    commons_category: t.commons_category,
+    image: t.image,
+  };
+}
+
+/** What an item has on Wikidata now, by Q-id: shown before reading, beside its OSM object's tags. */
+const factNow = new Map<string, { status: "loading" | "done" | "error"; now?: ItemNow; error?: string }>();
+
+function loadFactNow(t: FactTarget) {
+  if (factNow.has(t.qid)) return;
+  factNow.set(t.qid, { status: "loading" });
+  invoke<ItemNow>("fact_current", { qid: t.qid, lang: state.session?.primary_lang ?? "en" })
+    .then((now) => factNow.set(t.qid, { status: "done", now }))
+    .catch((e) => factNow.set(t.qid, { status: "error", error: String(e) }))
+    .finally(() => {
+      if (state.mode === "facts" && state.factSelected?.qid === t.qid) redrawKeepingScroll();
+    });
+}
+
+/** OSM tags that say most about a thing: shown first. */
+const KEY_TAGS = [
+  "name",
+  "start_date",
+  "architect",
+  "architect:wikidata",
+  "building",
+  "building:levels",
+  "height",
+  "building:architecture",
+  "building:material",
+  "historic",
+  "heritage",
+  "denomination",
+  "artist_name",
+  "subject:wikidata",
+  "wikidata",
+  "wikipedia",
+  "wikimedia_commons",
+];
+
+/** The item's OSM objects: linked by the analysis, or the category's object. */
+function factObjects(t: FactTarget): Feature[] {
+  const s = state.session;
+  if (!s) return [];
+  const ids = t.it ? t.it.linked : t.n ? t.n.objects : [];
+  return ids.map((id) => s.features[id]).filter((f): f is Feature => !!f);
+}
+
+/** What is there now: Wikidata's values of the properties read, and the OSM object's tags. */
+function itemNowHtml(t: FactTarget) {
+  const x = factNow.get(t.qid);
+  const wd =
+    !x || x.status === "loading"
+      ? `<p class="muted">Loading Wikidata…</p>`
+      : x.status === "error"
+        ? `<p class="dlg-error">${esc(x.error ?? "")}</p>`
+        : `<div class="muted">${x.now!.statements} statement${x.now!.statements === 1 ? "" : "s"} in all${
+            x.now!.current.length ? "; of those a reading can add:" : "; none of those a reading can add."
+          }</div>${
+            x.now!.current.length
+              ? `<table class="now-table">${x
+                  .now!.current.map((c) => `<tr><th>${esc(c.label)}</th><td>${c.values.map(esc).join("<br>")}</td></tr>`)
+                  .join("")}</table>`
+              : ""
+          }`;
+  const objs = factObjects(t);
+  const osm = objs.length
+    ? objs
+        .slice(0, 3)
+        .map((o) => {
+          const keys = Object.keys(o.tags).sort((a, b) => {
+            const [ia, ib] = [KEY_TAGS.indexOf(a), KEY_TAGS.indexOf(b)];
+            return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+          });
+          const row = (k: string) => `<tr><th>${esc(k)}</th><td>${esc(o.tags[k])}</td></tr>`;
+          const main = keys.filter((k) => KEY_TAGS.includes(k));
+          const rest = keys.filter((k) => !KEY_TAGS.includes(k));
+          return `<div>${link(osmUrl(o.osm), o.osm)}</div><table class="now-table">${main.map(row).join("")}</table>${
+            rest.length
+              ? `<details><summary class="muted">${rest.length} more tag${rest.length === 1 ? "" : "s"}</summary><table class="now-table">${rest
+                  .map(row)
+                  .join("")}</table></details>`
+              : ""
+          }`;
+        })
+        .join("")
+    : `<p class="muted">No OSM object linked to it here.</p>`;
+  return `<div class="now-cols"><div><h4>Wikidata</h4>${wd}</div><div><h4>OSM</h4>${osm}</div></div>`;
+}
+
+/** The texts an item's facts would be read from, by Q-id: shown before anything is sent to the model. */
+const factTexts = new Map<string, { status: "loading" | "done" | "error"; texts: SourceText[]; error?: string }>();
+
+function loadFactTexts(t: FactTarget) {
+  if (factTexts.has(t.qid)) return;
+  factTexts.set(t.qid, { status: "loading", texts: [] });
+  invoke<SourceText[]>("fact_texts", { req: factRequest(t) })
+    .then((texts) => factTexts.set(t.qid, { status: "done", texts }))
+    .catch((e) => factTexts.set(t.qid, { status: "error", texts: [], error: String(e) }))
+    .finally(() => {
+      if (state.mode === "facts" && state.factSelected?.qid === t.qid) redrawKeepingScroll();
+    });
+}
+
+/** The texts, each folded under its name and size; the first open until the model has read them. */
+function factTextsHtml(t: FactTarget, read: boolean) {
+  const x = factTexts.get(t.qid);
+  if (!x || x.status === "loading") return `<p class="muted">Loading the texts…</p>`;
+  if (x.status === "error") return `<p class="dlg-error">${esc(x.error ?? "")}</p>`;
+  const texts = x.texts.filter((s) => s.text.trim());
+  if (!texts.length) return `<p class="muted">The article and Commons pages have no text to read.</p>`;
+  const chars = texts.reduce((n, s) => n + s.text.length, 0);
+  const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+  const empty = x.texts.length - texts.length;
+  return `<p class="muted">${texts.length} text${texts.length === 1 ? "" : "s"}, ${chars.toLocaleString()} characters (about ${Math.ceil(
+    chars / 4,
+  ).toLocaleString()} tokens)${empty ? `; ${empty} empty` : ""}${chars < 400 ? ". Little to read: a model will find little in it." : ""}</p>
+    ${texts
+      .map(
+        (s, i) => `<details class="source-text" ${i === 0 && !read ? "open" : ""}>
+          <summary>${esc(sourceName(s))} <span class="muted">· ${words(s.text).toLocaleString()} words</span> · ${link(s.url, "open")}</summary>
+          <div class="source-body">${esc(s.text)}</div></details>`,
+      )
+      .join("")}`;
+}
+
+function sourceName(s: { site: string; lang: string; title: string }) {
+  return s.site === "commonswiki" ? `Commons: ${s.title}` : `${s.lang}: ${s.title}`;
+}
+
+function factRowHtml(t: FactTarget, i: number) {
+  const sel = state.mode === "facts" && state.factSelected?.qid === t.qid;
+  const langs = factLangs(t);
+  // Commons only: the category's title, which often names what the label (an address) does not.
+  const what = [
+    ...langs.map((l) => `${l} article`),
+    ...(t.commons_category ? [langs.length ? "Commons" : `Commons: ${t.commons_category}`] : []),
+  ].join(", ");
+  const d = state.decisions[factKey(t)];
+  const added = d?.kind === "created" ? Object.keys(d.tags).length : 0;
+  return `<li data-i="${i}" class="${sel ? "sel" : ""}">
+    <i class="dot ${ROW_DOT[rowState({ kind: "facts", t }).state]}"></i>
+    <div class="main">
+      <div class="title">${esc(t.label)}${t.heritage ? ` <span class="badge">heritage</span>` : ""}${t.n ? ` <span class="badge">new</span>` : ""}</div>
+      <div class="sub">${esc(t.classes.slice(0, 2).join(", ") || t.description || "")}</div>
+      <div class="sub osm">${added ? `${added} propert${added === 1 ? "y" : "ies"} added` : esc(what)}</div>
+    </div>
+  </li>`;
+}
+
+function selectFacts(t: FactTarget, fit: boolean) {
+  state.factSelected = t;
+  markSelected();
+  renderDetail();
+  $("detail").scrollTop = 0;
+  showDetailPane();
+  refreshSelection();
+  if (fit && t.coords.length) {
+    const b = new LngLatBounds();
+    t.coords.forEach((c) => b.extend(c));
+    map.fitBounds(b, { padding: 80, maxZoom: 17, duration: 400 });
+  }
+}
+
+function refreshFactSelection() {
+  const t = state.factSelected;
+  src("cands")?.setData(empty);
+  src("sel")?.setData({
+    type: "FeatureCollection",
+    features: (t?.coords ?? []).map((c) => ({
+      type: "Feature" as const,
+      properties: {},
+      geometry: { type: "Point" as const, coordinates: c },
+    })),
+  });
+}
+
+function factRowsHtml(st: FactsState): string {
+  const f = st.found!;
+  return f.facts
+    .map((x, i) => {
+      const pick = st.picks[i] ?? null;
+      const present = factPresent(x, pick);
+      const added = st.added.has(i);
+      const src = f.sources[x.source];
+      const value =
+        x.kind === "item"
+          ? `<select data-factpick="${i}" ${added ? "disabled" : ""}><option value="">${
+              x.candidates.length ? "Pick the item…" : "No item found"
+            }</option>${x.candidates
+              .map(
+                (c) =>
+                  `<option value="${esc(c.qid)}" ${c.qid === pick ? "selected" : ""}>${esc(c.label || c.qid)}${
+                    c.description ? ` — ${esc(c.description)}` : ""
+                  } (${esc(c.qid)})${c.linked ? " · linked in the article" : ""}</option>`,
+              )
+              .join("")}</select>${pick ? ` ${wdLink(pick, "open")}` : ""}
+              <div class="tagnote">The text says <b>${esc(x.value)}</b></div>`
+          : `<code>${esc(x.display)}</code>`;
+      const quals = x.qualifiers.length ? `<div class="tagnote">${x.qualifiers.map((q) => esc(q.display)).join(" · ")}</div>` : "";
+      const note = added
+        ? `<div class="tagnote fact-added">Added to Wikidata</div>`
+        : present
+          ? `<div class="tagnote">Already on Wikidata</div>`
+          : factConflict(x, pick)
+            ? `<div class="tagnote">Wikidata has ${x.existing_display.map(esc).join(", ")}</div>`
+            : x.existing_display.length && x.kind === "item"
+              ? `<div class="tagnote">Wikidata also has ${x.existing_display.map(esc).join(", ")}</div>`
+              : "";
+      return `<div class="factrow${present || added ? " done" : ""}">
+        <label><input type="checkbox" data-facton="${i}" ${st.on.has(i) && !present ? "checked" : ""} ${present || added ? "disabled" : ""}>
+          <span class="k">${esc(x.label)}</span> <span class="pid">${esc(x.property)}</span></label>
+        <div class="v">${value}</div>${quals}
+        <blockquote>“${esc(x.quote)}” — ${link(src.url, sourceName(src))}</blockquote>${note}</div>`;
+    })
+    .join("");
+}
+
+function renderFactsDetail() {
+  const el = $("detail");
+  const t = state.factSelected;
+  if (!t || !state.session) {
+    el.innerHTML = state.session ? `<div class="empty"><p>Select an item from the list or the map.</p></div>` : "";
+    return;
+  }
+  const d = state.decisions[factKey(t)];
+  const st = factsBy.get(t.qid);
+  const langs = factLangs(t);
+  loadFactTexts(t);
+  loadFactNow(t);
+  const what = [
+    ...langs.map((l) => `the ${l} article`),
+    ...(t.commons_category ? ["the Commons category"] : []),
+    ...(t.image ? ["the image's description"] : []),
+  ];
+  const links = [
+    link(`https://www.wikidata.org/wiki/${t.qid}`, t.qid),
+    ...langs.map((l) =>
+      link(`https://${l}.wikipedia.org/wiki/${encodeURIComponent(t.sitelinks[l].replace(/ /g, "_"))}`, `${l}: ${t.sitelinks[l]}`),
+    ),
+    ...(t.commons_category
+      ? [link(`https://commons.wikimedia.org/wiki/Category:${encodeURIComponent(t.commons_category.replace(/ /g, "_"))}`, "Commons")]
+      : []),
+  ];
+  const img = t.image
+    ? `<img class="thumb" loading="lazy" src="https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(t.image)}?width=360" alt="">`
+    : "";
+  const banner = d
+    ? `<div class="banner ${d.kind === "created" ? "accepted" : "rejected"}">${
+        d.kind === "created"
+          ? `Extended: ${Object.entries(d.tags)
+              .map(([p, v]) => `${esc(p)} ${esc(v)}`)
+              .join(", ")}`
+          : "Nothing to add"
+      } · <a href="#" id="facts-undo">Undo</a></div>`
+    : "";
+  let body: string;
+  let n = 0;
+  if (!st) {
+    body = `<p class="muted">Reads ${what.join(", ")} with an OpenAI model, which proposes Wikidata statements: when it was built,
+      who designed or made it, its style, material, size, former names and the like. Each comes with the sentence it is from;
+      nothing is added until you tick it.</p>
+      <div class="facts-actions"><button class="btn primary" id="facts-read">Read with OpenAI <kbd>R</kbd></button>
+      <a href="#" id="facts-key">OpenAI key…</a></div>`;
+  } else if (st.status === "reading") {
+    body = `<p class="muted" id="facts-note">${esc(factsNote || "Reading…")}</p>`;
+  } else if (st.status === "error") {
+    body = `<p class="dlg-error">${esc(st.error ?? "")}</p>
+      <div class="facts-actions"><button class="btn" id="facts-read">Try again</button> <a href="#" id="facts-key">OpenAI key…</a></div>`;
+  } else {
+    const f = st.found!;
+    n = factsToAdd(f.facts, st.on, st.picks, st.added).length;
+    const dropped = f.dropped.length
+      ? `<details class="facts-dropped"><summary>${f.dropped.length} more left out</summary><ul>${f.dropped
+          .map((x) => `<li>${esc(x.property)} ${esc(x.value)}: ${esc(x.why)}</li>`)
+          .join("")}</ul></details>`
+      : "";
+    body = `<p class="muted">Read by ${esc(f.model)} from ${f.sources.map((s) => link(s.url, sourceName(s))).join(", ")}.
+        Check each against its quote. Added ones are referenced as imported from that Wikimedia project (P143), with the revision
+        read (P4656) and today's date. <a href="#" id="facts-read">Read again</a></p>
+      ${factRowsHtml(st) || `<p class="muted">The model found nothing to add.</p>`}${dropped}
+      <p class="muted" id="qs-note">${wdUser ? `Added in one edit as <b>${esc(wdUser)}</b> on Wikidata` : wdUser === null ? "You will be asked to log in to Wikidata." : ""}</p>`;
+  }
+  const keys = !mobile;
+  el.innerHTML = `
+    ${banner}
+    <div class="item-head">
+      ${img}
+      <h2>${esc(t.label)}</h2>
+      <div class="desc">${esc(t.description ?? "")}</div>
+      <div class="classes">${t.classes.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}
+        ${t.heritage ? `<span class="chip heritage">heritage</span>` : ""}</div>
+      <div class="links">${links.join(" · ")}</div>
+    </div>
+    <h3>What is there now</h3>
+    ${itemNowHtml(t)}
+    <h3>The texts</h3>
+    <div class="source-texts">${factTextsHtml(t, st?.status === "done")}</div>
+    <h3>Facts for Wikidata</h3>
+    <div class="facts">${body}</div>
+    <div class="action-bar">
+      ${
+        st?.status === "done"
+          ? `<button class="btn primary" id="facts-add" ${n && !factsBusy ? "" : "disabled"}>${
+              factsBusy ? "Adding…" : `Add ${n} statement${n === 1 ? "" : "s"}`
+            }${keys ? " <kbd>L</kbd>" : ""}</button>`
+          : ""
+      }
+      ${d ? "" : `<button class="btn" id="facts-none">Nothing to add${keys ? " <kbd>N</kbd>" : ""}</button>`}
+      <button class="btn" id="next-btn">${d ? "Next" : "Skip"}${keys ? " <kbd>S</kbd>" : ""}</button>
+    </div>`;
+  el.querySelectorAll<HTMLAnchorElement>("a[data-url]").forEach((a) =>
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      openUrl(a.dataset.url!);
+    }),
+  );
+  el.querySelector("#facts-read")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    readFacts(t);
+  });
+  el.querySelector("#facts-key")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    openaiDialog();
+  });
+  el.querySelector("#facts-add")?.addEventListener("click", () => addFacts(t));
+  el.querySelector("#facts-none")?.addEventListener("click", () => nothingToAdd(t));
+  el.querySelector("#next-btn")?.addEventListener("click", () => move(1));
+  el.querySelector("#facts-undo")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    undoFacts(t);
+  });
+  if (st) bindFactRows(el, st);
+}
+
+/** Ticking a fact or picking its item draws the detail again. */
+function bindFactRows(el: HTMLElement, st: FactsState) {
+  el.querySelectorAll<HTMLInputElement>("[data-facton]").forEach((cb) =>
+    cb.addEventListener("change", () => {
+      const i = Number(cb.dataset.facton);
+      if (cb.checked) st.on.add(i);
+      else st.on.delete(i);
+      redrawKeepingScroll();
+    }),
+  );
+  el.querySelectorAll<HTMLSelectElement>("[data-factpick]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      st.picks[Number(sel.dataset.factpick)] = sel.value || null;
+      redrawKeepingScroll();
+    }),
+  );
+}
+
+function redrawKeepingScroll() {
+  const top = $("detail").scrollTop;
+  renderDetail();
+  $("detail").scrollTop = top;
+}
+
+function factsShown(qid: string) {
+  return state.mode === "facts" && state.factSelected?.qid === qid;
+}
+
+async function readFacts(t: FactTarget) {
+  const info = await invoke<{ key: boolean }>("openai_info");
+  if (!info.key && !(await openaiDialog())) return;
+  factsNote = "";
+  factsBy.set(t.qid, {
+    status: "reading",
+    on: new Set(),
+    picks: {},
+    added: new Set(),
+  });
+  if (factsShown(t.qid)) redrawKeepingScroll();
+  wikidataUser();
+  try {
+    const found = await invoke<FoundFacts>("read_facts", {
+      req: factRequest(t),
+    });
+    const picks: Record<number, string | null> = {};
+    found.facts.forEach((f, i) => (picks[i] = defaultPick(f)));
+    factsBy.set(t.qid, {
+      status: "done",
+      found,
+      on: new Set(),
+      picks,
+      added: new Set(),
+    });
+  } catch (e) {
+    factsBy.set(t.qid, {
+      status: "error",
+      error: String(e),
+      on: new Set(),
+      picks: {},
+      added: new Set(),
+    });
+  }
+  if (factsShown(t.qid)) redrawKeepingScroll();
+}
+
+async function addFacts(t: FactTarget) {
+  const st = factsBy.get(t.qid);
+  if (!st?.found || factsBusy) return;
+  const idx = factsToAdd(st.found.facts, st.on, st.picks, st.added);
+  if (!idx.length) return;
+  if (!(await wikidataUser()) && !(await wikidataLogin())) return;
+  factsBusy = true;
+  redrawKeepingScroll();
+  const before = state.rows.slice();
+  try {
+    const chosen = idx.map((i) => ({
+      fact: st.found!.facts[i],
+      qid: st.picks[i] ?? null,
+    }));
+    const n = await invoke<number>("add_facts", {
+      qid: t.qid,
+      chosen,
+      sources: st.found.sources,
+      model: st.found.model,
+    });
+    idx.forEach((i) => st.added.add(i));
+    const prev = state.decisions[factKey(t)];
+    await setDecision(factKey(t), {
+      kind: "created",
+      members: [],
+      tags: addedSummary(prev?.kind === "created" ? prev.tags : {}, chosen),
+      at: 0,
+    });
+    toast(`Added ${n} statement${n === 1 ? "" : "s"} to ${t.qid}.`);
+  } catch (e) {
+    toast(String(e), true);
+    if (/log in/i.test(String(e))) wdUser = undefined;
+  } finally {
+    factsBusy = false;
+  }
+  renderList();
+  // More may be left to tick: stay unless everything offered is done.
+  const left = factsToAdd(st.found.facts, new Set(st.found.facts.map((_, i) => i)), st.picks, st.added).length;
+  if (left) {
+    markSelected();
+    redrawKeepingScroll();
+  } else advance(before, { kind: "facts", t });
+}
+
+async function nothingToAdd(t: FactTarget) {
+  await decideAndAdvance(factKey(t), {
+    kind: "rejected",
+    members: [],
+    tags: {},
+    at: 0,
+  });
+}
+
+async function undoFacts(t: FactTarget) {
+  try {
+    await setDecision(factKey(t), null);
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  renderList();
+  markSelected();
+  renderDetail();
+}
+
+/** The OpenAI key and model. True once a key is kept. */
+async function openaiDialog(): Promise<boolean> {
+  const info = await invoke<{
+    key: boolean;
+    model: string;
+    default_model: string;
+  }>("openai_info");
+  return new Promise((resolve) => {
+    const dlg = $("report-dialog") as HTMLDialogElement;
+    dlg.className = "";
+    dlg.onclick = null;
+    dlg.innerHTML = `
+      <h2>OpenAI key</h2>
+      <p>Facts for Wikidata are read from an item's articles by an OpenAI model, billed to your key. The texts go to OpenAI;
+      nothing reaches Wikidata until you tick it. The key is kept in the Keychain.</p>
+      <div class="login-row"><input id="oa-key" type="password" autocomplete="off" placeholder="${
+        info.key ? "A key is kept; paste a new one to replace it" : "sk-…"
+      }" /></div>
+      <div class="login-row"><label class="muted" for="oa-model">Model</label>
+        <input id="oa-model" type="text" list="oa-models" value="${esc(info.model)}" placeholder="${esc(info.default_model)}" />
+        <datalist id="oa-models"></datalist></div>
+      <p id="oa-model-note" class="muted"></p>
+      <p id="dlg-status" class="muted"></p>
+      <div class="dlg-actions">
+        ${info.key ? `<button class="btn" id="oa-remove">Remove the key</button>` : ""}
+        <button class="btn" id="close-dlg">Cancel</button>
+        <button class="btn primary" id="oa-save">Save</button></div>`;
+    let kept = info.key;
+    const status = dlg.querySelector<HTMLElement>("#dlg-status")!;
+    // The models this key may use: offered in the field, and a model it lacks is named.
+    const modelInput = dlg.querySelector<HTMLInputElement>("#oa-model")!;
+    const note = dlg.querySelector<HTMLElement>("#oa-model-note")!;
+    let offered: string[] = [];
+    const checkModel = () => {
+      const m = modelInput.value.trim() || info.default_model;
+      note.textContent =
+        offered.length && !offered.includes(m)
+          ? `This key is not offered ${m}: the newest mini model it has will be used instead.`
+          : `Default: ${info.default_model}.`;
+    };
+    modelInput.addEventListener("input", checkModel);
+    if (info.key)
+      invoke<string[]>("openai_models")
+        .then((ms) => {
+          offered = ms;
+          dlg.querySelector("#oa-models")!.innerHTML = ms.map((m) => `<option value="${esc(m)}"></option>`).join("");
+          checkModel();
+        })
+        .catch(() => {});
+    dlg.querySelector("#oa-save")!.addEventListener("click", async () => {
+      const key = dlg.querySelector<HTMLInputElement>("#oa-key")!.value.trim();
+      // The default is not stored: a later version's default then applies.
+      const typed = modelInput.value.trim();
+      const model = typed === info.default_model ? "" : typed;
+      if (!key && !info.key) {
+        status.textContent = "Paste the key.";
+        status.className = "dlg-error";
+        return;
+      }
+      try {
+        await invoke("openai_set", { key: key || null, model });
+        kept = true;
+        dlg.close();
+      } catch (e) {
+        status.textContent = String(e);
+        status.className = "dlg-error";
+      }
+    });
+    dlg.querySelector("#oa-remove")?.addEventListener("click", async () => {
+      await invoke("openai_set", {
+        key: "",
+        model: dlg.querySelector<HTMLInputElement>("#oa-model")!.value.trim(),
+      });
+      kept = false;
+      dlg.close();
+    });
+    dlg.querySelector("#close-dlg")!.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => resolve(kept), { once: true });
+    dlg.showModal();
+  });
+}
+
+$("openai-btn").addEventListener("click", () => openaiDialog());
+
+// ---------------------------------------------------------------------------
 // Decisions
 
 async function setDecision(qid: string, decision: Decision | null) {
@@ -1648,7 +3754,12 @@ function enrich() {
   // count as missing again; the save finds them on the object and skips them.
   const before = state.decisions[it.item.qid];
   const kept = before?.kind === "exported" ? before.tags : {};
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, it.targets), tags: { ...kept, ...tags }, at: 0 });
+  decideAndAdvance(it.item.qid, {
+    kind: "accepted",
+    members: keptMembers(it.item.qid, it.targets),
+    tags: { ...kept, ...tags },
+    at: 0,
+  });
 }
 
 function accept(i: number) {
@@ -1665,13 +3776,23 @@ function accept(i: number) {
     if (!ops.includes(c.moves)) tags["operator:wikidata"] = [c.moves, ...ops].join(";");
     tags["wikidata"] = it.item.qid;
   }
-  decideAndAdvance(it.item.qid, { kind: "accepted", members: keptMembers(it.item.qid, c.members), tags, at: 0 });
+  decideAndAdvance(it.item.qid, {
+    kind: "accepted",
+    members: keptMembers(it.item.qid, c.members),
+    tags,
+    at: 0,
+  });
 }
 
 function reject() {
   const it = state.selected;
   if (!it) return;
-  decideAndAdvance(it.item.qid, { kind: "rejected", members: [], tags: {}, at: 0 });
+  decideAndAdvance(it.item.qid, {
+    kind: "rejected",
+    members: [],
+    tags: {},
+    at: 0,
+  });
 }
 
 async function undo() {
@@ -1726,8 +3847,7 @@ function markExported() {
 /** Every changed object with all its tags before and after. */
 function changeTable(c: Change) {
   const keys = [...new Set([...Object.keys(c.before), ...Object.keys(c.after)])].sort();
-  const label = (q: string) =>
-    state.session?.items.find((i) => i.item.qid === q)?.item.label ?? state.session?.entity_labels[q] ?? "";
+  const label = (q: string) => state.session?.items.find((i) => i.item.qid === q)?.item.label ?? state.session?.entity_labels[q] ?? "";
   const sources = c.sources
     .map((q) => (/^Q\d+$/.test(q) ? `${link(`https://www.wikidata.org/wiki/${q}`, q)} ${esc(label(q))}` : esc(q)))
     .join(", ");
@@ -1805,7 +3925,10 @@ function showReview(r: Review, notice?: string) {
   };
   const refreshXml = async () => {
     try {
-      const x = await invoke<UploadXml>("upload_xml", { comment: comment.value, server: server.value });
+      const x = await invoke<UploadXml>("upload_xml", {
+        comment: comment.value,
+        server: server.value,
+      });
       q("#xml-changeset").textContent = x.changeset;
       q("#xml-osc").textContent = x.osmchange;
     } catch (e) {
@@ -1815,10 +3938,10 @@ function showReview(r: Review, notice?: string) {
   const refreshUser = async () => {
     const who = q<HTMLElement>("#osm-user");
     who.textContent = "checking login…";
-    user = await invoke<string | null>("osm_user", { server: server.value }).catch(() => null);
-    who.innerHTML = user
-      ? `as <b>${esc(user)}</b> · <a href="#" id="logout">log out</a>`
-      : `<a href="#" id="login">Log in…</a>`;
+    user = await invoke<string | null>("osm_user", {
+      server: server.value,
+    }).catch(() => null);
+    who.innerHTML = user ? `as <b>${esc(user)}</b> · <a href="#" id="logout">log out</a>` : `<a href="#" id="login">Log in…</a>`;
     who.querySelector("#logout")?.addEventListener("click", async (e) => {
       e.preventDefault();
       await invoke("osm_logout", { server: server.value });
@@ -1827,7 +3950,9 @@ function showReview(r: Review, notice?: string) {
     who.querySelector("#login")?.addEventListener("click", async (e) => {
       e.preventDefault();
       try {
-        const url = await invoke<string>("osm_login_url", { server: server.value });
+        const url = await invoke<string>("osm_login_url", {
+          server: server.value,
+        });
         await openUrl(url);
         q("#login-row").hidden = false;
         q<HTMLInputElement>("#login-code").focus();
@@ -1868,7 +3993,10 @@ function showReview(r: Review, notice?: string) {
     if (!code) return;
     setStatus("Logging in…");
     try {
-      user = await invoke<string>("osm_login_code", { server: server.value, code });
+      user = await invoke<string>("osm_login_code", {
+        server: server.value,
+        code,
+      });
       q("#login-row").hidden = true;
       setStatus("");
       refreshUser();
@@ -1882,7 +4010,10 @@ function showReview(r: Review, notice?: string) {
     const date = new Date().toISOString().slice(0, 10);
     const name = `${area.replace(/[^\p{L}\p{N}]+/gu, "-")}-wikidata-${date}.osm`;
     if (mobile) return shareJosm(name, setStatus);
-    const path = await saveDialog({ defaultPath: name, filters: [{ name: "JOSM file", extensions: ["osm"] }] });
+    const path = await saveDialog({
+      defaultPath: name,
+      filters: [{ name: "JOSM file", extensions: ["osm"] }],
+    });
     if (!path) return;
     try {
       const rep = await invoke<ExportReport>("save_josm", { path });
@@ -1896,7 +4027,10 @@ function showReview(r: Review, notice?: string) {
     dlg.querySelectorAll<HTMLButtonElement>(".dlg-actions button").forEach((b) => (b.disabled = true));
     setStatus("Uploading…");
     try {
-      const res = await invoke<UploadResult>("upload", { comment: comment.value, server: server.value });
+      const res = await invoke<UploadResult>("upload", {
+        comment: comment.value,
+        server: server.value,
+      });
       if (!res.test) {
         markExported();
         reviewComment = "";
@@ -1988,7 +4122,11 @@ const CREDITS: [string, string, string][] = [
 ];
 
 async function showAbout() {
-  const a = await invoke<{ version: string; build: string | null; icon: string | null }>("about_info");
+  const a = await invoke<{
+    version: string;
+    build: string | null;
+    icon: string | null;
+  }>("about_info");
   const dlg = $("report-dialog") as HTMLDialogElement;
   dlg.className = "about";
   dlg.innerHTML = `
@@ -2061,8 +4199,17 @@ $("menu").addEventListener("click", closeMenu);
 // ---------------------------------------------------------------------------
 // Rules
 
-type NameExample = { kind: string; name: string; person?: string; surname?: boolean };
-type NameLanguage = { code: string; name: string; examples?: NameExample[] } & Record<string, unknown>;
+type NameExample = {
+  kind: string;
+  name: string;
+  person?: string;
+  surname?: boolean;
+};
+type NameLanguage = {
+  code: string;
+  name: string;
+  examples?: NameExample[];
+} & Record<string, unknown>;
 const LANGUAGES = names.languages as NameLanguage[];
 
 const rulesTable = (rows: [string, string][]) =>
@@ -2154,7 +4301,50 @@ document.addEventListener("keydown", (e) => {
     rejectNew();
   } else if (state.mode === "new" && (k === "u" || k === "backspace")) {
     undoNew();
-  } else if ((state.mode === "new" || state.mode === "newlink") && k !== "s") {
+  } else if (state.mode === "type" && (k === "l" || k === "a" || k === "enter")) {
+    if (state.typeSelected) createType(state.typeSelected);
+  } else if (state.mode === "type" && (k === "n" || k === "x")) {
+    if (state.typeSelected && !state.decisions[typeKey(state.typeSelected)])
+      decideAndAdvance(typeKey(state.typeSelected), {
+        kind: "rejected",
+        members: [],
+        tags: {},
+        at: 0,
+      });
+  } else if (state.mode === "find" && (k === "l" || k === "a" || k === "enter")) {
+    // A find whose item is known is made only from its "something else" form, by click.
+    const f = state.findSelected;
+    if (f && !findItem(state.decisions[findKey(f)], f)) createFind(f);
+  } else if (state.mode === "find" && (k === "n" || k === "x")) {
+    const f = state.findSelected;
+    const d = f ? state.decisions[findKey(f)] : undefined;
+    if (f && !d && f.item) decideFind(f, "notit", f.item.qid);
+    else if (f && (!d || (d.kind === "rejected" && d.tags["not"]))) decideFind(f, "rejected");
+  } else if (state.mode === "find" && (k === "u" || k === "backspace")) {
+    if (state.findSelected) decideFind(state.findSelected, null);
+  } else if (state.mode === "findlink" && (k === "l" || k === "a" || k === "enter")) {
+    decideFindLink("accepted");
+  } else if (state.mode === "findlink" && (k === "n" || k === "x")) {
+    decideFindLink("rejected");
+  } else if (state.mode === "findlink" && (k === "u" || k === "backspace")) {
+    decideFindLink(null);
+  } else if (state.mode === "facts" && k === "r") {
+    if (state.factSelected && factsBy.get(state.factSelected.qid)?.status !== "reading") readFacts(state.factSelected);
+  } else if (state.mode === "facts" && (k === "l" || k === "a" || k === "enter")) {
+    if (state.factSelected) addFacts(state.factSelected);
+  } else if (state.mode === "facts" && (k === "n" || k === "x")) {
+    if (state.factSelected && !state.decisions[factKey(state.factSelected)]) nothingToAdd(state.factSelected);
+  } else if (state.mode === "facts" && (k === "u" || k === "backspace")) {
+    if (state.factSelected && state.decisions[factKey(state.factSelected)]) undoFacts(state.factSelected);
+  } else if (
+    (state.mode === "new" ||
+      state.mode === "newlink" ||
+      state.mode === "facts" ||
+      state.mode === "find" ||
+      state.mode === "findlink" ||
+      state.mode === "type") &&
+    k !== "s"
+  ) {
     return;
   } else if (state.mode === "tags" && /^[1-8]$/.test(k)) {
     pickEntity(Number(k) - 1);
@@ -2259,6 +4449,7 @@ const KEY_LABEL: Record<string, string> = {
   "operator:wikidata": "Operator",
   "owner:wikidata": "Owner",
   "model:wikidata": "Model",
+  "building:design:wikidata": "House type",
   wikimedia_commons: "Commons category",
 };
 
@@ -2270,6 +4461,7 @@ const SOURCE_LABEL: Record<string, string> = {
   surname: "surname in the name",
   text_tag: "tag",
   commons: "Commons",
+  design: "the type",
 };
 
 /** A candidate's page: the Wikidata item, or the Commons category. */
@@ -2345,7 +4537,12 @@ function refreshTagSelection() {
   const feats: GeoJSON.Feature[] = [];
   for (const m of t.members) {
     const f = state.session.features[m];
-    if (f) feats.push({ type: "Feature", properties: { chosen: true, linked: false }, geometry: geomToGeoJSON(f) });
+    if (f)
+      feats.push({
+        type: "Feature",
+        properties: { chosen: true, linked: false },
+        geometry: geomToGeoJSON(f),
+      });
   }
   src("cands")?.setData({ type: "FeatureCollection", features: feats });
 }
@@ -2475,7 +4672,12 @@ async function decideTag(kind: "accepted" | "rejected") {
       for (const x of tagSiblings(t)) {
         const pick = state.alsoPick[x.id];
         if (pick === null || pick === undefined) continue;
-        await setDecision(x.id, { kind, members: x.members, tags: { [x.key]: x.candidates[pick].qid }, at: 0 });
+        await setDecision(x.id, {
+          kind,
+          members: x.members,
+          tags: { [x.key]: x.candidates[pick].qid },
+          at: 0,
+        });
       }
     }
   } catch (e) {
@@ -2503,7 +4705,7 @@ async function undoTag() {
 // Commons categories with no Wikidata item. Task 1 creates the item, task 2
 // connects the category to an item that exists; both on Wikidata, through
 // QuickStatements. Back in the app, Wikidata is asked which item has the
-// category as its sitelink, and the item's OSM link becomes a row of task 3.
+// category as its sitelink, and the item's OSM link becomes a row of task 5.
 
 /** Decisions on categories are keyed by the category. */
 function newKey(n: NewItem) {
@@ -2543,7 +4745,14 @@ function saveHandedOff() {
  * description in English and in the area's language. The title starts in
  * English, the language Commons names categories in; the mapper moves it
  * when it is the local name. */
-const newForm: Record<string, { labels: Record<string, string>; descs: Record<string, string>; cls: [string, string] | null }> = {};
+const newForm: Record<
+  string,
+  {
+    labels: Record<string, string>;
+    descs: Record<string, string>;
+    cls: [string, string] | null;
+  }
+> = {};
 
 /** Work not yet turned into a decision, kept on disk so that iOS closing the
  * app in the background loses nothing: ticked tags, objects left out, the
@@ -2596,7 +4805,11 @@ document.addEventListener("visibilitychange", () => document.hidden && saveDraft
 window.addEventListener("pagehide", saveDrafts);
 
 function formOf(n: NewItem) {
-  const f = (newForm[n.category] ??= { labels: { en: n.label }, descs: {}, cls: n.classes[0] ?? null });
+  const f = (newForm[n.category] ??= {
+    labels: { en: n.label },
+    descs: {},
+    cls: n.classes[0] ?? null,
+  });
   // A class found by search, restored from the drafts, is offered again.
   if (f.cls && !n.classes.some(([q]) => q === f.cls![0])) n.classes.push(f.cls);
   return f;
@@ -2615,7 +4828,11 @@ function langName(code: string) {
   }
 }
 
-const NEW_KIND: Record<NewItem["kind"], string> = { house: "House", street: "Street", other: "" };
+const NEW_KIND: Record<NewItem["kind"], string> = {
+  house: "House",
+  street: "Street",
+  other: "",
+};
 
 function newRowHtml(n: NewItem, i: number) {
   const sel = state.mode === "new" && state.newSelected === n;
@@ -2684,18 +4901,41 @@ function refreshNewSelection() {
   const feats: GeoJSON.Feature[] = [];
   for (const m of n.objects) {
     const f = state.session.features[m];
-    if (f) feats.push({ type: "Feature", properties: { chosen: true, linked: false }, geometry: geomToGeoJSON(f) });
+    if (f)
+      feats.push({
+        type: "Feature",
+        properties: { chosen: true, linked: false },
+        geometry: geomToGeoJSON(f),
+      });
   }
   src("cands")?.setData({ type: "FeatureCollection", features: feats });
   src("sel")?.setData({
     type: "FeatureCollection",
-    features: [{ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: n.object_coord ?? n.coord } }],
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Point", coordinates: n.object_coord ?? n.coord },
+      },
+    ],
   });
   src("photos")?.setData({
     type: "FeatureCollection",
     features: [
-      ...(n.cameras ?? []).map((c) => ({ type: "Feature" as const, properties: { camera: true }, geometry: { type: "Point" as const, coordinates: c } })),
-      ...(n.object_coord ? [{ type: "Feature" as const, properties: { camera: false }, geometry: { type: "Point" as const, coordinates: n.object_coord } }] : []),
+      ...(n.cameras ?? []).map((c) => ({
+        type: "Feature" as const,
+        properties: { camera: true },
+        geometry: { type: "Point" as const, coordinates: c },
+      })),
+      ...(n.object_coord
+        ? [
+            {
+              type: "Feature" as const,
+              properties: { camera: false },
+              geometry: { type: "Point" as const, coordinates: n.object_coord },
+            },
+          ]
+        : []),
     ],
   });
 }
@@ -2840,7 +5080,12 @@ async function createOnWikidata() {
     } else {
       q = await invoke<string>("wikidata_create", { item: newItemSpec(n) });
     }
-    await setDecision(newKey(n), { kind: "created", members: [], tags: { wikidata: q }, at: 0 });
+    await setDecision(newKey(n), {
+      kind: "created",
+      members: [],
+      tags: { wikidata: q },
+      at: 0,
+    });
     if (handedOff.delete(n.category)) saveHandedOff();
     toast(`${connect ? "Connected" : "Created"} ${q}.${n.objects.length ? " Link it to OSM under Link OSM to Wikidata." : ""}`);
   } catch (e) {
@@ -2901,7 +5146,9 @@ async function checkCreated(quiet: boolean) {
   if (!open.length) return;
   let found: Record<string, string>;
   try {
-    found = await invoke<Record<string, string>>("category_items", { categories: open.map((n) => n.category) });
+    found = await invoke<Record<string, string>>("category_items", {
+      categories: open.map((n) => n.category),
+    });
   } catch (e) {
     if (!quiet) toast(String(e), true);
     return;
@@ -2911,7 +5158,12 @@ async function checkCreated(quiet: boolean) {
     const q = found[n.category];
     if (!q) continue;
     n_found++;
-    await setDecision(newKey(n), { kind: "created", members: [], tags: { wikidata: q }, at: 0 });
+    await setDecision(newKey(n), {
+      kind: "created",
+      members: [],
+      tags: { wikidata: q },
+      at: 0,
+    });
     handedOff.delete(n.category);
   }
   saveHandedOff();
@@ -2927,8 +5179,21 @@ window.addEventListener("focus", () => checkCreated(true));
 /** To the OSM link of an item made from this category. */
 function goToLink(n: NewItem, q: string) {
   state.section = "link";
-  const r: Row = { kind: "newlink", n, q };
+  // Known to the analysis: its own row (the category's row is left out then).
+  const it = state.session?.items.find((x) => x.item.qid === q);
+  const r: Row = it ? { kind: "item", it } : { kind: "newlink", n, q };
   state.filter.link = rowState(r).state;
+  renderList();
+  selectRow(r, true);
+}
+
+/** Task 7's row for an item: an item made or connected here is read from its Commons description. */
+function goToFacts(q: string) {
+  const t = factTargets().find((x) => x.qid === q);
+  if (!t) return toast("Nothing to read for it: no article and no Commons description.", true);
+  state.section = "facts";
+  const r: Row = { kind: "facts", t };
+  state.filter.facts = rowState(r).state;
   renderList();
   selectRow(r, true);
 }
@@ -2943,7 +5208,10 @@ async function searchClasses(text: string, box: HTMLElement) {
   }
   let hits: [string, string, string][] = [];
   try {
-    hits = await invoke<[string, string, string][]>("search_items", { text, lang: state.session?.primary_lang ?? "en" });
+    hits = await invoke<[string, string, string][]>("search_items", {
+      text,
+      lang: state.session?.primary_lang ?? "en",
+    });
   } catch (e) {
     box.innerHTML = `<div class="muted">${esc(String(e))}</div>`;
     return;
@@ -3009,10 +5277,16 @@ function renderNewDetail() {
         : `<div class="banner rejected">Not an item · <a href="#" id="undo">Undo</a></div>`
     }
     ${head}
-    ${q ? `<p>Its link to OSM is a task of <b>Link OSM to Wikidata</b>.</p><button class="btn primary" id="go-link">Go to the OSM link</button>` : ""}
+    ${
+      q
+        ? `<p>Its link to OSM is a task of <b>Link OSM to Wikidata</b>; facts from its Commons description, of <b>Extend Wikidata from text</b>.</p>
+          <button class="btn primary" id="go-link">Go to the OSM link</button> <button class="btn" id="go-facts">Extend it from its text</button>`
+        : ""
+    }
     ${actionBar(null)}`;
     bindLinks(el);
     el.querySelector("#go-link")?.addEventListener("click", () => goToLink(n, q!));
+    el.querySelector("#go-facts")?.addEventListener("click", () => goToFacts(q!));
     el.querySelector("#undo")?.addEventListener("click", (e) => {
       e.preventDefault();
       undoNew();
@@ -3145,7 +5419,7 @@ function renderNewDetail() {
   if (wdUser === undefined) wikidataUser().then(() => state.newSelected === n && renderNewDetail());
 }
 
-/** Task 3, for an item made or connected from a category: its OSM object
+/** Task 5, for an item made or connected from a category: its OSM object
  * gets wikidata and wikimedia_commons. */
 /** Created item -> the object the mapper entered for it, with why. */
 const enteredNew = new Map<string, { osm: OsmRef; reasons: string[] }>();
@@ -3162,7 +5436,12 @@ async function decideNewLink(kind: "accepted" | "rejected" | null) {
     await setDecision(
       q,
       kind === "accepted"
-        ? { kind, members: n.objects, tags: { wikidata: q, wikimedia_commons: newKey(n) }, at: 0 }
+        ? {
+            kind,
+            members: n.objects,
+            tags: { wikidata: q, wikimedia_commons: newKey(n) },
+            at: 0,
+          }
         : kind === "rejected"
           ? { kind, members: [], tags: {}, at: 0 }
           : null,
@@ -3199,7 +5478,7 @@ function renderNewLinkDetail() {
     ${d ? `<div class="banner ${d.kind}">${DECIDED[d.kind] ?? ""}${d.kind === "exported" ? "" : ` · <a href="#" id="undo">Undo</a>`}</div>` : ""}
     <div class="item-head">
       <h2>${esc(newForm[n.category]?.labels.en || n.label)}</h2>
-      <div class="desc">${link(`https://www.wikidata.org/wiki/${q}`, q)}, ${n.existing.some((e) => e.qid === q) ? "connected to" : "made from"} the Commons category ${link(candidateUrl(newKey(n)), n.category)}.</div>
+      <div class="desc">${link(`https://www.wikidata.org/wiki/${q}`, q)}, ${n.existing.some((e) => e.qid === q) ? "connected to" : "made from"} the Commons category ${link(candidateUrl(newKey(n)), n.category)}. <a href="#" id="go-facts">Extend it from its text</a></div>
     </div>
     ${commonsDescription(n)}
     <h3>${n.objects.length ? "OSM object" : "Not on OSM"}</h3>
@@ -3211,6 +5490,10 @@ function renderNewLinkDetail() {
     ${d ? "" : objectEntryBox(n.objects.length > 0)}
     ${d ? actionBar(null) : actionBar(n.objects.length ? { label: "Link", enabled: true, reject: true } : null)}`;
   bindLinks(el);
+  el.querySelector("#go-facts")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    goToFacts(q);
+  });
   if (!d)
     bindObjectEntry(
       el,

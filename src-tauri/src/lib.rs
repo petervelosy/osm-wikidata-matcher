@@ -25,6 +25,8 @@ struct AppState {
     login: Option<(String, String)>,
     /// PKCE verifier of the Wikidata login in progress.
     wd_login: Option<String>,
+    /// The analysed area's named OSM objects, for things found in its articles.
+    named: Option<Arc<Vec<matcher_core::model::Feature>>>,
 }
 
 type Shared = Mutex<AppState>;
@@ -39,6 +41,9 @@ struct Settings {
     /// Where uploads go: "osm" or "dev" (the test server).
     #[serde(default)]
     upload_server: Option<String>,
+    /// The OpenAI model that reads articles for facts (§ 4.10); the key is in the Keychain.
+    #[serde(default)]
+    openai_model: Option<String>,
 }
 
 /// The app's status file for an extract. The sandbox lets the app read only
@@ -193,6 +198,8 @@ fn bundle_build() -> Option<String> {
 struct OpenedFile {
     path: String,
     boundaries: Vec<BoundaryInfo>,
+    /// Settlements and districts mapped only as a node.
+    places: Vec<matcher_core::model::PlaceInfo>,
     timestamp: Option<String>,
     /// Data time of the last update from OSM (status file), if any.
     status_timestamp: Option<String>,
@@ -226,6 +233,7 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
     let out = OpenedFile {
         path: path.clone(),
         boundaries: index.boundaries.clone(),
+        places: index.places.clone(),
         timestamp: index.timestamp.clone(),
         status_timestamp: matcher_core::status::load_for(Path::new(&path), &status_file(&data_dir, Path::new(&path))).and_then(|s| s.edits_to()),
         linked_items: index.wikidata.len(),
@@ -239,6 +247,28 @@ async fn open_pbf(app: AppHandle, path: String) -> Result<OpenedFile, String> {
         st.last_pbf_bookmark = mark;
     });
     Ok(out)
+}
+
+/// The area analysed for a place mapped only as a node: the smallest
+/// administrative boundary around it (Keflavík: Reykjanesbær).
+#[tauri::command]
+async fn place_area(app: AppHandle, id: i64) -> Result<BoundaryInfo, String> {
+    let (pbf, index) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        let none = || "open an extract first".to_string();
+        (s.pbf.clone().ok_or_else(none)?, s.index.clone().ok_or_else(none)?)
+    };
+    let place = index.places.iter().find(|p| p.id == id).ok_or("no such place in the extract")?.clone();
+    let progress = emitter(&app);
+    let around = tauri::async_runtime::spawn_blocking(move || matcher_core::pbf::boundaries_around(&pbf, place.coord, &progress))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    around
+        .iter()
+        .find_map(|(r, _)| index.boundaries.iter().find(|b| b.id == *r).cloned())
+        .ok_or_else(|| "no administrative boundary around it in this extract".to_string())
 }
 
 #[tauri::command]
@@ -266,13 +296,19 @@ async fn analyze(app: AppHandle, relation_id: i64, radius_m: Option<f64>, lang: 
         created,
         fresh: true,
     };
-    let session = tauri::async_runtime::spawn_blocking(move || {
+    let mut session = tauri::async_runtime::spawn_blocking(move || {
         matcher_core::analyze(&pbf, &index, &status, &cache_dir, &opts, &progress)
     })
     .await
     .map_err(err)?
     .map_err(err)?;
-    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let named = std::mem::take(&mut session.named);
+    let data_dir = {
+        let state = app.state::<Shared>();
+        let mut s = state.lock().unwrap();
+        s.named = Some(Arc::new(named));
+        s.data_dir.clone()
+    };
     save_settings(&data_dir, |st| st.last_relation = Some(relation_id));
     Ok(session)
 }
@@ -593,6 +629,245 @@ async fn wikidata_connect(app: AppHandle, qid: String, category: String) -> Resu
     .map_err(err)
 }
 
+/// The mapper's OpenAI key, in the Keychain (a file elsewhere) like the logins.
+const OPENAI_KEY: &str = "openai";
+
+#[derive(Serialize)]
+struct OpenAiInfo {
+    key: bool,
+    model: String,
+    default_model: &'static str,
+}
+
+fn openai_model(data_dir: &Path) -> String {
+    load_settings(data_dir)
+        .openai_model
+        .filter(|m| !m.trim().is_empty() && !matcher_core::facts::OLD_DEFAULTS.contains(&m.trim()))
+        .unwrap_or_else(|| matcher_core::facts::DEFAULT_MODEL.into())
+}
+
+#[tauri::command]
+fn openai_info(state: State<Shared>) -> OpenAiInfo {
+    let dir = state.lock().unwrap().data_dir.clone();
+    OpenAiInfo { key: token::get(&dir, OPENAI_KEY).is_some(), model: openai_model(&dir), default_model: matcher_core::facts::DEFAULT_MODEL }
+}
+
+/// The models the kept key may use, for the dialog to offer: the chat ones.
+#[tauri::command]
+async fn openai_models(state: State<'_, Shared>) -> Result<Vec<String>, String> {
+    let dir = state.lock().unwrap().data_dir.clone();
+    let key = token::get(&dir, OPENAI_KEY).ok_or("Enter an OpenAI key first.")?;
+    let all = tauri::async_runtime::spawn_blocking(move || matcher_core::facts::openai_models(&key)).await.map_err(err)?.map_err(err)?;
+    const NOT_CHAT: &[&str] = &["tts", "transcribe", "audio", "realtime", "image", "search", "embedding", "healthcare", "codex", "moderation", "instruct"];
+    Ok(all.into_iter().filter(|m| (m.starts_with("gpt-") || m.starts_with('o')) && !NOT_CHAT.iter().any(|x| m.contains(x)) && !m.chars().rev().take(10).all(|c| c.is_ascii_digit() || c == '-')).collect())
+}
+
+/// Saves the key (None keeps it, "" removes it) and the model.
+#[tauri::command]
+fn openai_set(state: State<Shared>, key: Option<String>, model: String) -> Result<(), String> {
+    let dir = state.lock().unwrap().data_dir.clone();
+    if let Some(k) = key {
+        let k = k.trim();
+        token::set(&dir, OPENAI_KEY, (!k.is_empty()).then_some(k)).map_err(err)?;
+    }
+    let model = model.trim().to_string();
+    save_settings(&dir, |s| s.openai_model = (!model.is_empty()).then_some(model));
+    Ok(())
+}
+
+/// Reads an item's articles and Commons descriptions with the OpenAI model
+/// and checks the facts it proposes.
+#[tauri::command]
+async fn read_facts(app: AppHandle, req: matcher_core::facts::Request) -> Result<matcher_core::facts::Found, String> {
+    let (data_dir, cache_dir) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.data_dir.clone(), s.cache_dir.clone())
+    };
+    let key = token::get(&data_dir, OPENAI_KEY).ok_or("Enter an OpenAI key first.")?;
+    let model = openai_model(&data_dir);
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::facts::read(&sparql, &key, &model, &req, &|m| {
+            let _ = app2.emit("facts-note", m);
+        })
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// What the item has on Wikidata now, to look at before reading.
+#[tauri::command]
+async fn fact_current(app: AppHandle, qid: String, lang: String) -> Result<matcher_core::facts::ItemNow, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::facts::item_now(&sparql, &qid, &lang)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// The texts the model would read for an item, to look at before reading.
+#[tauri::command]
+async fn fact_texts(app: AppHandle, req: matcher_core::facts::Request) -> Result<Vec<matcher_core::facts::SourceText>, String> {
+    let cache_dir = app.state::<Shared>().lock().unwrap().cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::facts::texts(&sparql, &req)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Adds the ticked facts to the item, each referenced as imported from its
+/// Wikimedia project.
+#[tauri::command]
+async fn add_facts(
+    app: AppHandle,
+    qid: String,
+    chosen: Vec<matcher_core::facts::Chosen>,
+    sources: Vec<matcher_core::facts::Source>,
+    model: String,
+) -> Result<usize, String> {
+    use matcher_core::facts;
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let note = wd_noter(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let claims = facts::statements(&chosen, &sources, facts::today())?;
+        let summary = facts::summary(&chosen, &sources, &model);
+        matcher_core::wikimedia::add_statements(&wd_access(&data_dir)?, &qid, claims, &summary, &note)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+// Task 3: mappable things from the area's articles (§ 4.11), kept per area.
+
+fn finds_path(data_dir: &Path, relation: i64) -> PathBuf {
+    data_dir.join("finds").join(format!("r{relation}.json"))
+}
+
+fn load_finds_file(data_dir: &Path, relation: i64) -> matcher_core::finds::Finds {
+    std::fs::read(finds_path(data_dir, relation)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// What was found in this area's articles before.
+#[tauri::command]
+fn load_finds(state: State<Shared>, relation: i64) -> matcher_core::finds::Finds {
+    load_finds_file(&state.lock().unwrap().data_dir, relation)
+}
+
+/// Finds read before this version of the checks, checked again against Wikidata
+/// and the area's OSM objects (no model is asked), and kept.
+#[tauri::command]
+async fn recheck_finds(app: AppHandle, relation: i64, known: matcher_core::finds::Known) -> Result<matcher_core::finds::Finds, String> {
+    let (data_dir, cache_dir, named) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.data_dir.clone(), s.cache_dir.clone(), s.named.clone().unwrap_or_default())
+    };
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        let kept = load_finds_file(&data_dir, relation);
+        let finds = matcher_core::finds::recheck(&sparql, kept, &known, &named, &|m| {
+            let _ = app2.emit("facts-note", m);
+        });
+        let p = finds_path(&data_dir, relation);
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        matcher_core::write_atomic(&p, &serde_json::to_vec(&finds)?)?;
+        Ok::<_, anyhow::Error>(finds)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// The articles that can be read for the area.
+#[tauri::command]
+async fn find_articles(app: AppHandle, area_q: String, lang: String) -> Result<Vec<matcher_core::finds::ArticleRef>, String> {
+    let (cache_dir, named) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.cache_dir.clone(), s.named.clone().unwrap_or_default())
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        matcher_core::finds::area_articles(&sparql, &area_q, &lang, &named)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Reads the articles with the OpenAI model and checks what they name; adds
+/// to what was found before and keeps it.
+#[tauri::command]
+async fn read_finds(
+    app: AppHandle,
+    relation: i64,
+    articles: Vec<matcher_core::finds::ArticleRef>,
+    known: matcher_core::finds::Known,
+) -> Result<matcher_core::finds::Finds, String> {
+    let (data_dir, cache_dir, named) = {
+        let state = app.state::<Shared>();
+        let s = state.lock().unwrap();
+        (s.data_dir.clone(), s.cache_dir.clone(), s.named.clone().unwrap_or_default())
+    };
+    let key = token::get(&data_dir, OPENAI_KEY).ok_or("Enter an OpenAI key first.")?;
+    let model = openai_model(&data_dir);
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sparql = matcher_core::wikidata::Sparql::new(Some(cache_dir))?;
+        let kept = load_finds_file(&data_dir, relation);
+        let finds = matcher_core::finds::read(&sparql, &key, &model, &articles, &known, &named, kept, &|m| {
+            let _ = app2.emit("facts-note", m);
+        })?;
+        let p = finds_path(&data_dir, relation);
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        matcher_core::write_atomic(&p, &serde_json::to_vec(&finds)?)?;
+        Ok::<_, anyhow::Error>(finds)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Creates the item for a find; returns its Q-id.
+#[tauri::command]
+async fn create_found(
+    app: AppHandle,
+    item: matcher_core::finds::NewFound,
+    sources: Vec<matcher_core::facts::Source>,
+    model: String,
+) -> Result<String, String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let note = wd_noter(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        matcher_core::wikimedia::create_found(&wd_access(&data_dir)?, &item, &sources, &model, &note)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Creates the item of a house or vehicle type (§ 4.12); returns its Q-id.
+#[tauri::command]
+async fn create_type(app: AppHandle, item: matcher_core::wikimedia::NewType, value: String) -> Result<String, String> {
+    let data_dir = app.state::<Shared>().lock().unwrap().data_dir.clone();
+    let note = wd_noter(&app);
+    tauri::async_runtime::spawn_blocking(move || matcher_core::wikimedia::create_type(&wd_access(&data_dir)?, &item, &value, &note))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 /// Reads OSM changes since the extract into its status file and
 /// checks the objects exported from here on the OSM API.
 #[tauri::command]
@@ -718,6 +993,7 @@ pub fn run() {
             start_info,
             about_info,
             open_pbf,
+            place_area,
             analyze,
             set_decision,
             prepare_save,
@@ -746,7 +1022,20 @@ pub fn run() {
             wikidata_user,
             wikidata_logout,
             wikidata_create,
-            wikidata_connect
+            wikidata_connect,
+            openai_info,
+            openai_set,
+            read_facts,
+            openai_models,
+            fact_texts,
+            fact_current,
+            add_facts,
+            load_finds,
+            recheck_finds,
+            find_articles,
+            read_finds,
+            create_found,
+            create_type
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

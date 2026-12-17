@@ -524,6 +524,7 @@ mod tests {
             boundaries: vec![],
             wikidata: [("Q1".to_string(), vec![OsmRef::node(1)]), ("Q2".to_string(), vec![OsmRef::node(2)])].into(),
             timestamp: None,
+            places: vec![],
         };
         let mut st = StatusFile::default();
         // n1 lost its tag, n3 was linked to Q2 since the extract, n2 deleted.
@@ -544,6 +545,7 @@ mod tests {
             boundaries: vec![],
             wikidata: [("Q1".to_string(), vec![OsmRef::node(1)])].into(),
             timestamp: None,
+            places: vec![],
         };
         let mut st = StatusFile::default();
         // The feed still has n1 on Q1; today it moved to Q7.

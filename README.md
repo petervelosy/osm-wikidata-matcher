@@ -21,12 +21,15 @@ own.
    the app indexes its boundaries and every existing `wikidata=*` tag (under a
    second for Hungary). The index is cached.
 2. Type a town, district or county, pick its boundary, then press **Find
-   matches** (about 5 s for a town). A hiking, cycling, riding or ski route
+   matches** (about 5 s for a town). A town, village, suburb, quarter or
+   hamlet mapped only as a node is found too (Keflavík, inside Reykjanesbær):
+   the smallest administrative boundary around it is analysed, and the app
+   says which. A hiking, cycling, riding or ski route
    can be picked instead: everything within the distance you set (1 km by
    default) of its ways is searched, across every municipality it passes
    (about a minute the first time for a 100 km trail, 10 s after). **Options** sets the Wikipedia language and
    *Also match Wikidata items to OSM by name*.
-3. Work through the four tasks, in order. The button at the top of the list
+3. Work through the seven tasks, in order. The button at the top of the list
    shows the current task and opens the others; each task has *To do* and
    *Done*.
    1. **Create Wikidata items from Commons:** Commons categories of things
@@ -47,14 +50,42 @@ own.
       category, or one with the same address or a like name near the photos.
       **Connect on Wikidata** adds the category to the chosen item, in one
       edit; **None of these** sends the category to task 1.
-   3. **Link OSM to Wikidata:** Wikidata items no OSM object carries yet.
+   3. **Identify mappable things from Wikipedia:** **Read the area's
+      articles…** lets an OpenAI model read the town's article, its quarters'
+      and lists about it (you tick which), and lists the named things standing
+      here: buildings, monuments, parks, natural features. A thing whose item
+      Wikidata has (same name, same sort of thing, here) is done at once:
+      *On Wikidata* (its OSM objects are offered under task 5) or *Already
+      mapped*; **Not this item** (`N`) turns the item down. To do: *Check* (an
+      item or a Commons category may be it: **This is it**) and *New*. Set the
+      labels and pick the class, tick the facts from the text that are right,
+      and **Create on Wikidata** (`L`), or **Not an item** (`N`). The item is
+      located in the area, its class, address and facts referenced to the
+      article. OSM objects named like it are offered in task 5.
+   4. **Create items for house and vehicle types:** `building:design` values
+      here (the Wekerletelep house types: `Á.K.III.`, `F.V.`…) and models of
+      vehicles on display that have no Wikidata item. Set the labels and
+      descriptions; a house type is an instance of *type of building* and a
+      subclass of *building* (or a narrower class you pick), with its OSM tag
+      (P1282) and the area. **Create on Wikidata** (`L`), or **Not an item**
+      (`N`). Every object of the type then gets `building:design:wikidata` or
+      `model:wikidata` in task 6, as do objects of types whose item exists
+      already.
+   5. **Link OSM to Wikidata:** Wikidata items no OSM object carries yet.
       *Likely match* (one object clearly fits) and *Check*; under them *Not on
       OSM* and *Not mappable* (people, events, things that are gone). Items
-      made or connected in tasks 1 and 2 come here too, marked *new*.
-   4. **Fill secondary wiki tags on OSM:** links missing on objects already
+      made or connected in tasks 1, 2 and 3 come here too, marked *new*.
+   6. **Fill secondary wiki tags on OSM:** links missing on objects already
       linked (Wikipedia, Commons…), and the people, saints and models named
       in OSM names and tags (`name:etymology:wikidata`, `subject:wikidata`,
-      `model:wikidata`…).
+      `model:wikidata`, `building:design:wikidata`…).
+   7. **Extend Wikidata from text:** items with an article or a Commons
+      description. The item shows *the texts* first, with their size, so
+      you see what there is to read. **Read with OpenAI** (`R`; your key, under ⋯ → *OpenAI
+      key…*) proposes statements from them: dates, architect, creator, style,
+      material, size, former names… each with the sentence it comes from.
+      Tick the right ones and **Add N statements** (`L`), each referenced as
+      imported from that Wikipedia or Commons, or **Nothing to add** (`N`).
 
    Categories opened in QuickStatements by an earlier version stay *Opened*:
    **Check Wikidata now** (`C`) asks Wikidata which item has the category as
@@ -180,7 +211,8 @@ subclass chain.
   hill Q26230587 on the OSM peak, Q25468488 with the Hungarian article, so the
   item was matched to the earthwork's ruin area instead). The detail panel
   links Wikidata's merge page, newer item into the older one. Only the label
-  and `name` are compared: Sopron's node has `name:la=Scarbantia`. Items with
+  and `name` are compared: Sopron's node has `name:la=Scarbantia`; or, whatever
+  the names, the other item names the same Commons category. Items with
   no class (P31) are matched as before; the panel says the type was not
   checked.
 - **Street relations:** where a street is mapped as a `type=street` relation
@@ -188,6 +220,10 @@ subclass chain.
   is the street: it is the candidate, and tags added to a linked street go to
   it, never to its ways. Its members with role `street` (or none) are its ways;
   houses and addresses are members too and are ignored.
+- **Waterway relations:** a `type=waterway` relation stands for its main stream
+  (members with role `main_stream` or none) in the same way: the item goes on
+  the relation, as the OSM wiki says, never on its ways. Side streams, and ways
+  named otherwise than the relation, stay candidates of their own.
 - **Secondary tags:** these come from the item's claims. Each starts ticked
   unless noted:
 
@@ -322,7 +358,7 @@ subclass chain.
 
 ```
 cargo build --release -p matcher-cli
-./target/release/bme boundaries hungary-latest.osm.pbf sopron
+./target/release/bme boundaries hungary-latest.osm.pbf sopron   # also places mapped as a node, with the boundaries around them
 ./target/release/bme match hungary-latest.osm.pbf 1491393 [--lang hu] [--by-name] [--json out.json]
 ./target/release/bme match hungary-latest.osm.pbf 2195579 --radius 1000         # along a route relation
 ./target/release/bme features hungary-latest.osm.pbf 1491393 route_master=bus   # what the extract has

@@ -26,6 +26,8 @@ pub enum Source {
     TextTag,
     /// A Commons category placed by its photos (commons.rs).
     Commons,
+    /// The item of a house or vehicle type (designs.rs): building:design=*, model=*.
+    Design,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -660,7 +662,7 @@ fn score(w: &Want, h: &str, i: &Info, country: Option<&str>, burial: Burial, yea
     let mut s = match w.source {
         // Never scored: these rows carry a known value. Commons rows are
         // scored in commons.rs, never here.
-        Source::Existing | Source::Street | Source::Commons => 1.0,
+        Source::Existing | Source::Street | Source::Commons | Source::Design => 1.0,
         Source::EtymologyTag | Source::TextTag => 0.55,
         Source::Name => 0.45,
         Source::Surname => 0.25,
@@ -1153,6 +1155,7 @@ mod tests {
             geom: Geometry::Line(vec![[16.59, 47.68], [16.6, 47.69]]),
             ends: None,
             street_ways,
+            stream_ways: Vec::new(),
             routes: Vec::new(),
         }
     }

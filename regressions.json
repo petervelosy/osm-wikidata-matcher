@@ -46,6 +46,12 @@
     { "row": 94, "area": "r575380", "category": "Gosztonyi Lapidarium", "object": "w204662559", "note": "a building-rule claim does not push out a type match" },
     { "row": 94, "area": "r575380", "category": "Granary Visitor Centre (Pécs)", "object": "w204662559", "note": "the building holding its photos, beside the lapidarium's claim" },
     { "row": 94, "area": "r1078442", "category": "Corpus 1993 by Lajos Velekei József in Veszprém", "not_object": "n7803624850", "note": "camera only: not the street musician statue" },
-    { "row": 84, "area": "r1372090", "category": "Local bus station, Salgótarján", "object": "n1843906473", "note": "P4224 = bus station added to Bus stations in Hungary (Q27763740)" }
+    { "row": 84, "area": "r1372090", "category": "Local bus station, Salgótarján", "object": "n1843906473", "note": "P4224 = bus station added to Bus stations in Hungary (Q27763740)" },
+    { "row": 97, "area": "r1130407", "category": "Saint Emeric Church (Kalocsa)", "created": true, "object": "w251031334", "note": "an object carrying an item and the category is the category's object" },
+    { "row": 97, "area": "r1130407", "category": "Saint Joseph Church (Kalocsa)", "existing": "Q118411780", "note": "the item on the object carrying the category is offered for it" },
+    { "row": 102, "area": "r1417422", "item": "Q14862233", "object": "r15569387", "suggested": true, "note": "Kövecses-patak: the waterway relation, not its way (they tied)" },
+    { "row": 102, "area": "r1372090", "item": "Q142443116", "object": "r14929308", "suggested": true, "note": "Šiatorský potok: the waterway relation, not its way (they tied)" },
+    { "row": 103, "area": "r1417422", "item": "Q20439881", "twin": "Q867639", "note": "same Commons category as the item on the abbey ruins, names unlike" },
+    { "row": 104, "area": "r1417366", "find_area": "Fallóskút", "note": "a village mapped only as a node is found and analysed as Mátraszentimre, the boundary around it" }
   ]
 }

@@ -1670,3 +1670,179 @@ body:not(.has-session) .filters {
 .commons-desc p {
   margin: 0 0 6px;
 }
+
+/* Facts for Wikidata from the articles (§ 4.10) */
+.facts {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.facts > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.facts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0;
+}
+
+.factrow {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.factrow.done {
+  opacity: 0.6;
+}
+
+.factrow label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.factrow .k {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.factrow .pid {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.factrow .v {
+  margin: 2px 0 2px 22px;
+  min-width: 0;
+}
+
+.factrow .v select {
+  max-width: 100%;
+  font-size: 12px;
+}
+
+.factrow .tagnote {
+  margin: 2px 0 2px 22px;
+}
+
+.factrow blockquote {
+  margin: 4px 0 0 22px;
+  font-size: 11px;
+  font-style: italic;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.fact-added {
+  color: var(--accent);
+}
+
+.facts-dropped {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+/* Task 3: things from Wikipedia (§ 4.11) */
+.find-quote {
+  margin: 6px 0 0;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.class-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0;
+}
+
+.article-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 50vh;
+  overflow: auto;
+  margin: 8px 0;
+}
+
+.article-group {
+  font-weight: 600;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+/* Task 3: a find whose item is known keeps its "new item" form folded away. */
+details.find-other {
+  margin-top: 12px;
+}
+details.find-other > summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+/* Task 7: the texts the model would read, to judge them before reading. */
+details.source-text {
+  margin: 4px 0;
+}
+details.source-text > summary {
+  cursor: pointer;
+}
+.source-body {
+  white-space: pre-wrap;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* Task 7: what the item has now on Wikidata and on OSM, side by side. */
+.now-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 700px) {
+  .now-cols {
+    grid-template-columns: 1fr;
+  }
+}
+.now-cols h4 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.now-table {
+  border-collapse: collapse;
+  font-size: 12.5px;
+  width: 100%;
+}
+.now-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 2px 8px 2px 0;
+  vertical-align: top;
+  white-space: nowrap;
+}
+.now-table td {
+  padding: 2px 0;
+  word-break: break-word;
+}

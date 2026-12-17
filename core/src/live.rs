@@ -270,6 +270,9 @@ pub(crate) fn feature_from(r: OsmRef, els: &[ApiElement], known: &[Feature]) -> 
             } else if kind == "street" {
                 f.street_ways =
                     me.members.iter().filter(|m| m.t == "way" && matches!(m.role.as_str(), "street" | "")).map(|m| m.r).collect();
+            } else if kind == "waterway" {
+                f.stream_ways =
+                    me.members.iter().filter(|m| m.t == "way" && matches!(m.role.as_str(), "main_stream" | "")).map(|m| m.r).collect();
             }
             Some(f)
         }

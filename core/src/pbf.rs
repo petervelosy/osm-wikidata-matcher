@@ -115,6 +115,9 @@ pub struct FileIndex {
     pub wikidata: HashMap<String, Vec<OsmRef>>,
     /// Timestamp of the extract (osmosis_replication_timestamp), if present.
     pub timestamp: Option<String>,
+    /// Settlements and districts mapped only as a node.
+    #[serde(default)]
+    pub places: Vec<PlaceInfo>,
 }
 
 pub fn file_stamp(path: &Path) -> Result<(u64, u64)> {
@@ -193,6 +196,24 @@ pub fn format_unix(secs: i64) -> String {
 struct IndexAcc {
     boundaries: Vec<BoundaryInfo>,
     wikidata: Vec<(String, OsmRef)>,
+    places: Vec<PlaceInfo>,
+}
+
+/// The kinds of place node the area search offers when no boundary stands
+/// for them.
+const PLACE_KINDS: &[&str] = &["city", "town", "village", "suburb", "quarter", "hamlet"];
+
+fn place_node<'a>(id: i64, coord: Coord, tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Option<PlaceInfo> {
+    let place = find_tag(tags.clone(), "place").filter(|p| PLACE_KINDS.contains(p))?;
+    let name = find_tag(tags.clone(), "name")?;
+    Some(PlaceInfo {
+        id,
+        name: name.to_string(),
+        place: place.to_string(),
+        wikidata: find_tag(tags.clone(), "wikidata").map(String::from),
+        other_names: other_names(tags, name),
+        coord,
+    })
 }
 
 pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
@@ -209,6 +230,12 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
                 Element::Way(w) => (OsmRef::way(w.id()), find_tag(w.tags(), "wikidata")),
                 Element::Relation(rel) => (OsmRef::relation(rel.id()), find_tag(rel.tags(), "wikidata")),
             };
+            let place = match &e {
+                Element::Node(n) => place_node(n.id(), [n.lon(), n.lat()], n.tags()),
+                Element::DenseNode(n) => place_node(n.id(), [n.lon(), n.lat()], n.tags()),
+                _ => None,
+            };
+            acc.places.extend(place);
             if let Some(v) = wd {
                 for q in v.split(';') {
                     let q = q.trim();
@@ -245,6 +272,7 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
         |mut a, b| {
             a.boundaries.extend(b.boundaries);
             a.wikidata.extend(b.wikidata);
+            a.places.extend(b.places);
             a
         },
     )?;
@@ -254,6 +282,7 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
     }
     let mut boundaries = acc.boundaries;
     boundaries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    let places = places_without_boundary(acc.places, &boundaries);
     Ok(FileIndex {
         path: path.display().to_string(),
         size,
@@ -261,7 +290,89 @@ pub fn build_index(path: &Path, progress: ProgressFn) -> Result<FileIndex> {
         boundaries,
         wikidata,
         timestamp: header_timestamp(path),
+        places,
     })
+}
+
+/// Place nodes that no area boundary stands for: none has their item, nor
+/// their name. Hungary's villages all have their own boundary; Iceland's
+/// towns are mostly nodes inside a municipality (Keflavík in Reykjanesbær).
+fn places_without_boundary(mut places: Vec<PlaceInfo>, boundaries: &[BoundaryInfo]) -> Vec<PlaceInfo> {
+    let areas = || boundaries.iter().filter(|b| b.route.is_none());
+    let items: HashSet<&str> = areas().filter_map(|b| b.wikidata.as_deref()).collect();
+    let names: HashSet<String> = areas().map(|b| crate::text::normalize(&b.name)).collect();
+    places.retain(|p| {
+        !p.wikidata.as_deref().is_some_and(|q| items.contains(q)) && !names.contains(&crate::text::normalize(&p.name))
+    });
+    places.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    places
+}
+
+/// The administrative boundaries in the file around a point, the smallest
+/// (highest admin_level) first: where a place mapped only as a node lies.
+pub fn boundaries_around(path: &Path, p: Coord, progress: ProgressFn) -> Result<Vec<(i64, u8)>> {
+    let rels: HashMap<i64, (u8, Vec<(i64, bool)>)> = par_scan(
+        path,
+        progress,
+        "Reading administrative boundaries",
+        HashMap::new,
+        |acc: &mut HashMap<i64, (u8, Vec<(i64, bool)>)>, e| {
+            let Element::Relation(r) = &e else { return };
+            let ty = find_tag(r.tags(), "type");
+            if !matches!(ty, Some("boundary" | "multipolygon")) || find_tag(r.tags(), "boundary") != Some("administrative") {
+                return;
+            }
+            let Some(level) = find_tag(r.tags(), "admin_level").and_then(|l| l.parse::<u8>().ok()) else { return };
+            let ways = r
+                .members()
+                .filter(|m| m.member_type == RelMemberType::Way)
+                .filter_map(|m| match m.role().unwrap_or("") {
+                    "outer" | "" => Some((m.member_id, false)),
+                    "inner" => Some((m.member_id, true)),
+                    _ => None,
+                })
+                .collect();
+            acc.insert(r.id(), (level, ways));
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    )?;
+    let way_ids: HashSet<i64> = rels.values().flat_map(|r| r.1.iter().map(|w| w.0)).collect();
+    let ways: HashMap<i64, Vec<i64>> = par_scan(
+        path,
+        progress,
+        "Reading boundary ways",
+        HashMap::new,
+        |acc: &mut HashMap<i64, Vec<i64>>, e| {
+            if let Element::Way(w) = &e {
+                if way_ids.contains(&w.id()) {
+                    acc.insert(w.id(), w.refs().collect());
+                }
+            }
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    )?;
+    let node_ids: HashSet<i64> = ways.values().flatten().copied().collect();
+    let nodes = read_node_coords(path, progress, "Reading boundary nodes", |id, _| node_ids.contains(&id))?;
+    let part = |w: &i64| -> Option<Vec<(i64, Coord)>> {
+        ways.get(w).map(|refs| refs.iter().filter_map(|n| nodes.get(n).map(|c| (*n, *c))).collect())
+    };
+    let mut out: Vec<(i64, u8)> = rels
+        .iter()
+        .filter(|(_, (_, members))| {
+            let (outers, _) = geom::assemble_rings(members.iter().filter(|m| !m.1).filter_map(|m| part(&m.0)).collect());
+            let (inners, _) = geom::assemble_rings(members.iter().filter(|m| m.1).filter_map(|m| part(&m.0)).collect());
+            !outers.is_empty() && geom::polygon_contains(&outers, &inners, p)
+        })
+        .map(|(id, (level, _))| (*id, *level))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    Ok(out)
 }
 
 /// The kind of route a tourism organisation keeps (route=hiking, bicycle …),
@@ -564,10 +675,13 @@ pub fn extract_features(path: &Path, area: &Area, progress: ProgressFn) -> Resul
         let Some(g) = relation_geometry(&r.tags, parts, pts) else { continue };
         rel_lines.insert(id, as_lines(&g));
         let street = r.tags.get("type").map(|s| s.as_str()) == Some("street");
+        let waterway = r.tags.get("type").map(|s| s.as_str()) == Some("waterway");
         let mut f = make_feature(OsmRef::relation(id), r.tags, g, None);
         if street {
             // Houses and addresses are members too (roles house, address).
             f.street_ways = r.ways.iter().filter(|w| matches!(w.1.as_str(), "street" | "")).map(|w| w.0).collect();
+        } else if waterway {
+            f.stream_ways = r.ways.iter().filter(|w| matches!(w.1.as_str(), "main_stream" | "")).map(|w| w.0).collect();
         }
         features.push(f);
     }
@@ -650,7 +764,7 @@ pub(crate) fn make_feature(osm: OsmRef, tags: Tags, geom: Geometry, ends: Option
         Geometry::Polygon(rs) | Geometry::Lines(rs) => geom::bbox_of(rs.iter().flatten()),
     };
     let center = geom::center_of(&geom);
-    Feature { osm, tags, center, bbox, geom, ends, street_ways: Vec::new(), routes: Vec::new() }
+    Feature { osm, tags, center, bbox, geom, ends, street_ways: Vec::new(), stream_ways: Vec::new(), routes: Vec::new() }
 }
 
 pub(crate) fn touches_area(f: &Feature, area: &Area) -> bool {
@@ -671,6 +785,37 @@ pub(crate) fn touches_area(f: &Feature, area: &Area) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::model::{BoundaryInfo, PlaceInfo};
+
+    /// Keflavík is a town node inside Reykjanesbær; Pécs's node has a
+    /// boundary of its own by name, Sopron's by item.
+    #[test]
+    fn places_without_a_boundary_are_offered() {
+        let b = |id, name: &str, q: &str| BoundaryInfo {
+            id,
+            name: name.into(),
+            admin_level: Some("8".into()),
+            boundary: Some("administrative".into()),
+            place: None,
+            wikidata: Some(q.into()),
+            name_en: None,
+            other_names: vec![],
+            route: None,
+        };
+        let p = |id, name: &str, q: &str| PlaceInfo {
+            id,
+            name: name.into(),
+            place: "town".into(),
+            wikidata: Some(q.into()),
+            other_names: vec![],
+            coord: [0.0, 0.0],
+        };
+        let boundaries = [b(8467955, "Reykjanesbær", "Q652130"), b(575380, "Pécs", "Q101418"), b(1491393, "Sopron (város)", "Q101429")];
+        let places = vec![p(2876969801, "Keflavík", "Q170693"), p(1, "Pécs", "Q-"), p(2, "Sopron", "Q101429")];
+        let left = super::places_without_boundary(places, &boundaries);
+        assert_eq!(left.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Keflavík"]);
+    }
+
     #[test]
     fn districts_are_found_by_their_other_names() {
         // Budapest VIII: the name is the number, the quarter's name is alt_name.

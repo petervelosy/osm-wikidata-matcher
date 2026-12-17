@@ -343,6 +343,168 @@ pub fn connect_category(access: &str, qid: &str, category: &str, note: Note) -> 
     Ok(())
 }
 
+/// Adds statements read from text (facts::statements) to an item, in one
+/// edit. Returns how many were added.
+pub fn add_statements(access: &str, qid: &str, claims: Vec<Value>, summary: &str, note: Note) -> Result<usize> {
+    let n = claims.len();
+    if n == 0 {
+        bail!("Nothing ticked.");
+    }
+    // Whether the edit got through although its answer was lost: the first
+    // statement's reference URL is on the item.
+    let url = claims[0]["references"][0]["snaks"]["P4656"][0]["datavalue"]["value"].as_str().unwrap_or("").to_string();
+    let first = claims[0]["mainsnak"]["property"].as_str().unwrap_or("").to_string();
+    let data = serde_json::to_string(&json!({ "claims": claims }))?;
+    note(format!("Adding {n} statement{} to {qid}…", if n == 1 { "" } else { "s" }));
+    edit(access, &[("id", qid), ("data", &data), ("summary", summary)], note, &|| {
+        let r: Value = client()
+            .ok()?
+            .get(API)
+            .query(&[("action", "wbgetclaims"), ("entity", qid), ("property", first.as_str()), ("format", "json"), ("formatversion", "2")])
+            .send()
+            .ok()?
+            .json()
+            .ok()?;
+        r["claims"][first.as_str()]
+            .as_array()?
+            .iter()
+            .flat_map(|s| s["references"].as_array().into_iter().flatten())
+            .any(|r| r["snaks"]["P4656"][0]["datavalue"]["value"].as_str() == Some(url.as_str()))
+            .then(|| json!({}))
+    })?;
+    Ok(n)
+}
+
+/// Creates the item for a thing found in an area's article (§ 4.11); returns its Q-id.
+pub fn create_found(access: &str, n: &crate::finds::NewFound, sources: &[crate::facts::Source], model: &str, note: Note) -> Result<String> {
+    let country = match n.area.as_deref().filter(|a| a.starts_with('Q')) {
+        Some(a) => country_of(a)?,
+        None => None,
+    };
+    let data = serde_json::to_string(&crate::finds::item_data(n, country.as_deref(), sources, crate::facts::today())?)?;
+    let page = match n.source.site.as_str() {
+        "commonswiki" => format!("[[c:{}]]", n.source.title),
+        _ => format!("[[:{}:{}]]", n.source.lang, n.source.title),
+    };
+    let summary: String = format!(
+        "New item for a thing named in {page}, proposed by an AI model ({model}) and checked by the mapper, with Basilical Map Enricher"
+    )
+    .chars()
+    .take(480)
+    .collect();
+    let (lang, label) = n.labels.iter().find(|(_, l)| !l.trim().is_empty()).map(|(a, b)| (a.clone(), b.trim().to_string())).unwrap_or_default();
+    let url = n.source.url.clone();
+    note("Creating the item on Wikidata…".into());
+    let r = edit(access, &[("new", "item"), ("data", &data), ("summary", &summary)], note, &|| {
+        // Made before the answer was lost: an item of that label whose class cites this revision.
+        let http = client().ok()?;
+        let found: Value = http
+            .get(API)
+            .query(&[("action", "wbsearchentities"), ("search", label.as_str()), ("language", lang.as_str()), ("type", "item"), ("limit", "5"), ("format", "json")])
+            .send()
+            .ok()?
+            .json()
+            .ok()?;
+        for e in found["search"].as_array()? {
+            let q = e["id"].as_str()?;
+            let c: Value = http
+                .get(API)
+                .query(&[("action", "wbgetclaims"), ("entity", q), ("property", "P31"), ("format", "json")])
+                .send()
+                .ok()?
+                .json()
+                .ok()?;
+            let cites = c["claims"]["P31"].as_array().into_iter().flatten().flat_map(|s| s["references"].as_array().into_iter().flatten()).any(|r| {
+                r["snaks"]["P4656"][0]["datavalue"]["value"].as_str() == Some(url.as_str())
+            });
+            if cites {
+                return Some(json!({ "entity": { "id": q } }));
+            }
+        }
+        None
+    })?;
+    r["entity"]["id"].as_str().map(String::from).context("Wikidata did not say which item it made")
+}
+
+/// What the mapper set for a house or vehicle type's new item (§ 4.12).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewType {
+    pub labels: BTreeMap<String, String>,
+    pub descriptions: BTreeMap<String, String>,
+    /// Instance of (P31).
+    pub class: String,
+    /// Subclass of (P279).
+    pub parent: Option<String>,
+    /// Its OSM tag (P1282): "building:design=Á.K.III.".
+    pub tag: Option<String>,
+    /// Located in (P131): for a house type, the area it was built in.
+    pub area: Option<String>,
+}
+
+/// The type's item for wbeditentity: class, subclass, OSM tag, place.
+pub fn type_data(n: &NewType, country: Option<&str>) -> Result<Value> {
+    if n.labels.values().all(|l| l.trim().is_empty()) {
+        bail!("The item needs a label.");
+    }
+    let mut claims = vec![statement("P31", item_value(&n.class)?)];
+    if let Some(p) = n.parent.as_deref().filter(|p| p.starts_with('Q')) {
+        claims.push(statement("P279", item_value(p)?));
+    }
+    if let Some(t) = n.tag.as_deref().filter(|t| t.contains('=')) {
+        claims.push(statement("P1282", json!({ "value": t, "type": "string" })));
+    }
+    if let Some(a) = n.area.as_deref().filter(|a| a.starts_with('Q')) {
+        claims.push(statement("P131", item_value(a)?));
+    }
+    if let Some(c) = country.filter(|c| c.starts_with('Q')) {
+        claims.push(statement("P17", item_value(c)?));
+    }
+    Ok(json!({ "labels": terms(&n.labels), "descriptions": terms(&n.descriptions), "claims": claims }))
+}
+
+/// Creates a house or vehicle type's item; returns its Q-id.
+pub fn create_type(access: &str, n: &NewType, value: &str, note: Note) -> Result<String> {
+    let country = match n.area.as_deref().filter(|a| a.starts_with('Q')) {
+        Some(a) => country_of(a)?,
+        None => None,
+    };
+    let data = serde_json::to_string(&type_data(n, country.as_deref())?)?;
+    let what = n.tag.clone().unwrap_or_else(|| format!("model={value}"));
+    let summary = format!("New item for the type tagged {what} on OpenStreetMap, made with Basilical Map Enricher");
+    let (lang, label) = n.labels.iter().find(|(_, l)| !l.trim().is_empty()).map(|(a, b)| (a.clone(), b.trim().to_string())).unwrap_or_default();
+    let class = n.class.clone();
+    note("Creating the item on Wikidata…".into());
+    let r = edit(access, &[("new", "item"), ("data", &data), ("summary", &summary)], note, &|| {
+        // Made before the answer was lost: an item of exactly that label and class.
+        let http = client().ok()?;
+        let found: Value = http
+            .get(API)
+            .query(&[("action", "wbsearchentities"), ("search", label.as_str()), ("language", lang.as_str()), ("type", "item"), ("limit", "5"), ("format", "json")])
+            .send()
+            .ok()?
+            .json()
+            .ok()?;
+        for e in found["search"].as_array()? {
+            let q = e["id"].as_str()?;
+            if e["label"].as_str() != Some(label.as_str()) {
+                continue;
+            }
+            let c: Value = http
+                .get(API)
+                .query(&[("action", "wbgetclaims"), ("entity", q), ("property", "P31"), ("format", "json")])
+                .send()
+                .ok()?
+                .json()
+                .ok()?;
+            if c["claims"]["P31"].as_array().into_iter().flatten().any(|s| s["mainsnak"]["datavalue"]["value"]["id"].as_str() == Some(class.as_str())) {
+                return Some(json!({ "entity": { "id": q } }));
+            }
+        }
+        None
+    })?;
+    r["entity"]["id"].as_str().map(String::from).context("Wikidata did not say which item it made")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +544,27 @@ mod tests {
         for q in ["Q168648", "Q597182"] {
             assert_eq!(country_of(q).unwrap().as_deref(), Some("Q28"), "{q}");
         }
+    }
+
+    #[test]
+    fn a_house_type_is_a_type_of_building_with_its_tag() {
+        let n = NewType {
+            labels: [("en".to_string(), "Á.K.III. house type".to_string())].into(),
+            class: "Q811102".into(),
+            parent: Some("Q41176".into()),
+            tag: Some("building:design=Á.K.III.".into()),
+            area: Some("Q646473".into()),
+            ..Default::default()
+        };
+        let d = type_data(&n, Some("Q28")).unwrap();
+        let props: Vec<&str> = d["claims"].as_array().unwrap().iter().map(|c| c["mainsnak"]["property"].as_str().unwrap()).collect();
+        assert_eq!(props, ["P31", "P279", "P1282", "P131", "P17"]);
+        assert_eq!(d["claims"][0]["mainsnak"]["datavalue"]["value"]["id"], "Q811102");
+        assert_eq!(d["claims"][2]["mainsnak"]["datavalue"]["value"], "building:design=Á.K.III.");
+        // A vehicle model: its class only.
+        let m = NewType { labels: [("en".to_string(), "Ikarus 55".to_string())].into(), class: "Q3231690".into(), ..Default::default() };
+        let props: Vec<String> = type_data(&m, None).unwrap()["claims"].as_array().unwrap().iter().map(|c| c["mainsnak"]["property"].as_str().unwrap().to_string()).collect();
+        assert_eq!(props, ["P31"]);
     }
 
     #[test]

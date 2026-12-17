@@ -52,6 +52,15 @@ Budapest districts VI r1606101, VIII r1606100, XI r221998) before a heuristic is
 | Four tasks in the order of the work, behind one task button, each with To do and Done; an item made from Commons is linked to OSM in task 3, not at once (23 November) | the four names are long and did not fit as tabs on a phone; linking at once hid the OSM step and its check |
 | The app creates and connects Wikidata items itself, with the mapper's Wikidata account (OAuth 2), instead of opening QuickStatements (7 December) | QuickStatements stopped on Wikidata's maxlag answers, even for one item, and the mapper then had to find out whether it was made; one `wbeditentity` call makes the whole item or nothing and returns the Q-id; it carries no maxlag, being one edit the mapper waits on (catalogue 61) |
 | A route can be picked instead of a town: everything within a distance of it (default 1 km) is the area (23 November) | tourism organisations look after routes, not municipalities; a trail crosses dozens of them (§ 2.10) |
+| House types (`building:design`) and vehicle types (`model`) without a Wikidata item get one, made by the mapper in a task of its own; every object of a type with an item is offered its `building:design:wikidata` / `model:wikidata` (11 December) | Wekerletelep tags 1 130 houses with their type code; one type, S.E.V., had an item, made by hand, and seven links. An item per type lets the Heritage app and others show a house's type, its architects and its siblings; one link row per type covers dozens of houses (§ 4.12) |
+| Mappable things named in an area's articles become Wikidata items: a task of its own, third, read only for the articles the mapper ticks; each find is checked like a fact and against the items and Commons categories known here, and created only by the mapper (11 December) | town and quarter articles name many buildings, monuments and natural features that have no item; an item is what the Heritage app and others read, and task 5 then links it on OSM. Duplicates and weak items are the risk, so the known ones come first and nothing is created unchecked (§ 4.11) |
+| A thing found in an article is matched to Wikidata and OSM by its sort, not by name alone: an item is it only with the name, a class of the sort and a place here, and is then taken without asking; finds already on Wikidata or mapped are done, not to check (Peter, 11 December) | Salgótarján's first reading was unusable: half the finds were already on Wikidata and mapped, yet offered to check, while Jesus, the roe deer and the town itself were offered as items and roads as objects (§ 4.11, catalogue 95, 96) |
+| Task 7 shows what the item has now on Wikidata, and its OSM object's tags, before anything is read (Peter, 12 December) | a reading is worth its cost only when the texts can add something the item lacks (§ 4.10) |
+| Task 7 shows the texts an item's facts would be read from before anything is sent to the model (Peter, 11 December) | whether to pay for a reading can only be decided by seeing what the article and the Commons description hold (§ 4.10) |
+| Facts for Wikidata are read from an item's Wikipedia articles and Commons descriptions by an OpenAI model with the mapper's own key; every statement is ticked by the mapper against its quote, and is referenced as *imported from Wikimedia project* (P143) with the revision read (P4656) and the day (P813) (11 December) | text holds what Linked Open Data clients ask (when built, by whom, style, material, size, former names) and Wikidata often lacks; P143 says honestly where it came from and lets anyone check or replace it with a better source. The model only proposes: a person decides (§ 4.10) |
+| Where a way and the relation it belongs to both match, the relation is taken: a waterway relation stands for its main stream as a street relation for its ways (Peter, 14 December) | the waterway's `wikidata` belongs on the relation only (OSM wiki, Relation:waterway); offering its ways beside it tied them, and the ways came first (§ 2.8) |
+| Two items naming the same Commons category, one of them on an object nearby, are a likely duplicate, whatever their names (Peter, 14 December) | Pásztó's abbey was on Wikidata twice, as "Ciszterci kolostor" and "Pásztói ciszterci apátság"; the ruins carrying the first are named neither; one category is one thing (§ 2.6) |
+| A place mapped only as a node is found by the area search, and the smallest administrative boundary around it is the area (Peter, 17 December) | Keflavík has no boundary on OSM, only a town node inside Reykjanesbær; a circle around the node would cut the town anywhere, the municipality holds all of it (§ 2.0) |
 
 ## 2. Wikidata items to OSM objects
 
@@ -61,6 +70,14 @@ The area is searched by `name` and by `alt_name`, `short_name`, `official_name` 
 language suffix; `name:etymology` is left out). Budapest's districts are named by number: "Józsefváros" is the
 `alt_name` of "VIII. kerület" (r1606100). "Erzsébetváros" was found before only because a second relation, at
 admin_level 10, carries it as its `name` (r3229918); now both appear, the district as "VII. kerület (Erzsébetváros)".
+
+A town, village, suburb, quarter or hamlet mapped only as a node is found too, after the boundaries, when no area
+boundary has its item or its name (`pbf::places_without_boundary`). Picking it analyses the smallest
+administrative boundary around the node (highest `admin_level`, `pbf::boundaries_around`, read when picked:
+about a second for Hungary), and the app says so. Keflavík (n2876969801, Q170693) is a `place=town` node in
+Reykjanesbær (r8467955, admin_level 6), the municipality it was merged into in 1994; it was not found at all.
+Measured: Iceland 111 such places (37 towns, villages and suburbs among them), Hungary 3,459 (1,788 suburbs,
+1,501 hamlets, 160 quarters, 10 villages, mostly across the border).
 
 ### 2.1 Which items are fetched
 
@@ -221,6 +238,12 @@ Wikidata most likely has the thing twice. The item is held back from *Suggested*
 merge page, newer item into the older one. Only the label and `name` are compared: aliases and `name:xx` bring
 the Roman town onto the modern one (Sopron's node has `name:la=Scarbantia`).
 
+The same holds, whatever the names, when the other item names the same Commons category (P373 or its Commons
+sitelink; underscores and the first letter's case aside): one category is one thing. Pásztó's ruins
+(w1161790710, w1161790711, "Középkori kolostor romjai") carry Q867639 "Ciszterci kolostor"; Q20439881
+"Pásztói ciszterci apátság" names the same category, "Cistercian Abbey, Pásztó", and is now flagged with the
+merge link, the panel naming the category.
+
 ### 2.7 Lines
 
 - A line is matched to its `route_master`, never to one direction or to the directions together: a direction
@@ -235,13 +258,21 @@ the Roman town onto the modern one (Sopron's node has `name:la=Scarbantia`).
 - A `ref` appearing in the item's name ("13-as busz", `ref=13`) counts as a 0.85 name match, only with a fitting
   type. One-character refs ("7") are allowed.
 
-### 2.8 Street relations
+### 2.8 Street and waterway relations
 
 A `type=street` relation stands for its street: it replaces its ways in the candidate pool, its type is judged by
 its ways' `highway=*`, and tags added to a linked street go to it (`targets`), never to its ways. Members with role
 `street` or none are its ways; houses and addresses are members too (roles `house`, `address`) and are ignored, or
 a school's tags went to the street. Measured in Budapest: 601 street relations, 399 with `wikidata`; 98 with
 `wikidata` on some ways as well, 6 only on the ways (then the relation is offered it).
+
+A `type=waterway` relation stands the same way for its main stream, its member ways with role `main_stream` or
+none (`model::whole_relations`): the OSM wiki puts `wikidata` on the relation only, the ways keep their local
+`name`. Side streams (`side_stream`, `anabranch`) are other branches and stay candidates of their own, and so
+does a main-stream way named otherwise than its relation. Taginfo: 151,028 waterway relations, 42.5 % with
+`wikidata`. Before, the relation and the chain of its ways scored alike and the ways came first, so the item was
+unsure: Kövecses-patak (Pásztó, ten ways and r15569387, 0.72 each) and Šiatorský potok (Salgótarján, r14929308,
+0.80) are now suggested on their relations. A relation without `waterway=*` is judged by its ways' type.
 
 ### 2.9 Stops in both directions
 
@@ -265,7 +296,7 @@ The directions lie a median 39 m apart in Hungary (90 % within 90 m) and 49 m in
 
 The area can be a route relation instead of a boundary: the strip `radius_m` either side of its ways (1000 m unless
 the mapper sets another distance, 50 m to 10 km). Everything that asks "is this in the area" asks the strip instead,
-so all four tasks work along a route as in a town.
+so all the tasks work along a route as in a town.
 
 - **Which routes:** `type=route` with `route` = hiking, foot, walking, running, fitness_trail, bicycle, mtb, horse,
   piste, ski, canoe, inline_skates or wheelchair, and any `type=superroute`; with a `name`, else a `ref`. Bus, train
@@ -533,8 +564,9 @@ placed by their files (`commons::category_links`):
 
 ### 4.7 Creating Wikidata items for Commons categories
 
-The app's work is four tasks, in this order (§ 4.9): create Wikidata items from Commons, link Commons categories to
-Wikidata, link OSM to Wikidata, fill secondary wiki tags on OSM.
+The app's work is seven tasks, in this order (§ 4.9): create Wikidata items from Commons, link Commons categories
+to Wikidata, identify mappable things from Wikipedia, create items for house and vehicle types, link OSM to Wikidata,
+fill secondary wiki tags on OSM, extend Wikidata from text.
 
 The categories of § 4.6 are things that could have a Wikidata item. Those placed inside the area are listed under
 *Create Wikidata items from Commons* (`NewItem`), matched to an OSM object or not (Szombathely: 162, about 100 of
@@ -619,6 +651,10 @@ duplicate, so these categories are a task of their own, *Link Commons categories
   name at least 75 % alike, without the area's words ("Szombathely Bus Station" is no "szombathelyi gettó"). A house
   matches only by address, never by its street's name. Items with another Commons category have their own: this
   one is a part or a view of them, and they are left out.
+- **On OSM already:** an OSM object here carrying an item (`wikidata`) and this category (`wikimedia_commons`) says
+  the category is that item's: score 1, and the object is the category's object. Until 11 December only objects
+  with no item were looked at, so a category mapped long ago, with its item, showed "Not on OSM" (Kalocsa's Szent
+  Imre-, Szent József- and Szent István király templom and the Reformed house; catalogue 97).
 - **Its image is in the category:** an item of the area whose image (P18) is one of the category's first 50 files
   (read in the same request that places the category), with or without coordinates and in any language: score 0.85,
   0.95 when the file is named as the category. Items made from Esperanto Wikipedia have only an Esperanto label and
@@ -638,13 +674,236 @@ duplicate, so these categories are a task of their own, *Link Commons categories
 - Szombathely: 1 (Király utca, 152 m away). Sopron: 5 (Hotel Palatinus, the Esterházy palaces, the main post
   office, two sites of a school).
 
-### 4.9 Four tasks
+### 4.9 Seven tasks
 
 The lists follow the work: (1) create Wikidata items from Commons, (2) link Commons categories to Wikidata, (3)
-link OSM to Wikidata, (4) fill secondary wiki tags on OSM. One button at the top of the list names the current task
-and opens the four, with what each holds and how many are left; each task has *To do* and *Done*, so there is no
+identify mappable things from Wikipedia (§ 4.11), (4) create items for house and vehicle types (§ 4.12), (5) link
+OSM to Wikidata, (6) fill secondary wiki tags on OSM, (7) extend Wikidata from text (§ 4.10). Both text tasks and the
+type task became tasks of their own on 11 December (Peter): each is work on its own, not an aside of linking. The
+tasks that make items come before those that link them on OSM, which use the new items. One button at
+the top of the list names the current task and opens the others, with what each holds and how many are left; each task has *To do* and *Done*, so there is no
 separate Done list. After an analysis the first task with something to do opens. The names are long, and four
 tabs side by side did not fit a phone.
+
+### 4.10 Extend Wikidata from text
+
+Task 7 lists the area's items that have something to read: an article in the area's language or English (*Wikipedia*)
+or only a Commons category (*Commons only*), heritage first; people, works and events (*Not mappable*, § 2.2) are
+left out, and items made from Commons categories in task 1 are in it too. Done holds *Extended by you* (with what
+was added) and *Nothing to add*; both are kept with the decisions (key `facts:Q…`) and can be undone, which only
+moves the row back: statements on Wikidata stay. Keys: `R` reads, `L` adds, `N` nothing to add, `U` undoes, `S` skips.
+
+*Read with OpenAI* reads the item's article in the area's
+language and in English, its Commons category and its image's description, and asks an OpenAI model (the mapper's
+key, kept in the Keychain; model set beside it, `gpt-5.4-mini` unless changed) for statements. OpenAI withdraws
+models: on 12 December `gpt-5-mini`, the default until then, was refused as deprecated. A model the key is no longer
+offered is replaced by the newest `gpt-<version>-mini` OpenAI lists for it, and the reading names the model that
+answered; the dialog offers the key's models and says when the one typed is not among them. The old default, kept
+in the settings by saving the dialog, counts as unset. Only on request: it
+costs the mapper money and sends the texts to OpenAI.
+
+*What is there now* comes first in the item's view (Peter, 12 December): the item's values on Wikidata of the
+properties a reading can add (items by label), with the number of its statements in all, and beside them the tags of
+its OSM object (the one linked by the analysis, or the category's object), the telling ones first (`start_date`,
+`architect`, `building`, `height`, `heritage`…), the rest folded. Whether a reading can add anything is seen there:
+Pasaréti út 7 (Q121757953) has its architect and address, not its inception.
+
+*The texts* are shown in the item's view next, each folded under its name, number of words and a link, the first
+open, with their total in characters and tokens (about four characters each): exactly what the model would get,
+cut as it would be, fetched when the item is opened without asking the model. Whether a text is worth reading is
+the mapper's to judge, and it can only be judged by seeing it (Peter, 11 December): an empty Commons category or a
+two-line stub costs a call and gives nothing.
+
+- **What is read:**
+  - Wikipedia's plain text (TextExtracts), cut at 40 000 characters. Tables are not in it, so infoboxes are left
+    out: many infoboxes show Wikidata's own values, which must not come back as if Wikipedia said them.
+  - On Commons, a category's text and only the *description* of a file: a file's author and date are the photo's,
+    not the object's. The Wikidata infobox, location boxes and categories go.
+- **What may be proposed** (`facts::PROPS`). The choice is facts that Linked Open Data clients ask about any
+  mapped thing, not only heritage, and that a sentence can state outright:
+  - *when*: inception (P571), official opening (P1619), demolished or dissolved (P576), first written record
+    (P1249), significant events (P793: construction with start and end, reconstruction, restoration, fire…);
+  - *who*: architect (P84), creator (P170), commissioned by (P88), founded by (P112), main building contractor
+    (P193), owned by (P127), operator (P137), occupant (P466), named after (P138), commemorates (P547), dedicated
+    to (P825), depicts (P180);
+  - *names*: official name (P1448), former ones with their end (P582) and start (P580), nickname (P1449);
+  - *what it is like*: architectural style (P149), material (P186), genre (P136), floors (P1101), height (P2048),
+    length (P2043), width (P2049), area (P2046), elevation (P2044), capacity (P1083);
+  - *where and part of what*: religion (P140), part of (P361), on physical feature (P706), street address (P6375).
+
+  Left out: identifiers and heritage listings (from their registers, not from prose), coordinates (Commons'
+  object locations, § 4.7, and OSM), websites, and numbers that change every year (visitors, pupils, staff).
+- **Measures need their unit, names are one each** (12 December, Hűvösvölgyi út 85): a quantity with a unit
+  (height, length, area…) is kept only when its quote gives the number followed by that unit ("70 m", "12,5 méter",
+  "1 200 m²"): the model had made "Építés éve: 1912." a height of 1912 m. An item value is one person or thing: when
+  the text names several for one property ("Janszky Béla és Szivessy Tibor"), the model gives the first as the
+  value and the rest under `others`, and each becomes a fact of its own with the same sentence, so each finds its
+  item (Q1102459, Q20437875). The model splits them because it reads the language: a list of words for "and" in
+  every language could not be kept, and would miss joins like Latin *-que* (Peter, 12 December). Checked on the
+  item with `gpt-5.4-mini`: two architects, each with its item, the inception 1912, and no height.
+- **Short quotes** (12 December): a quote needs three words, so a bare "1936" proves nothing; two do when they
+  stand in the text exactly as quoted. Commons descriptions are terse: "Épült: 1936." on the image of Pasaréti út 7
+  (Q121757953) was found by the model and then dropped as not in the text. A dropped fact now shows its quote.
+- **When the model slips** (12 December, Salgótarján's Lutheran church, Üvegfúvók, Radnóti Miklós): one year in
+  which the text says the thing was built, completed, erected, set up or unveiled is its inception, whatever the
+  wording ("1882-re épült fel", a statue's "Felállítás 1983"); the instructions say so with these examples. A date
+  the model named but left empty takes the year its value names when its quote has it, else its quote's only year.
+  A name or address from Commons, which has no language of its own, takes the area's. An item value that is the
+  thing's own name ("Üvegfúvók" as its material) or that the text itself doubts ("rézlemez?") is left out; the same
+  value from two texts is one fact; only people and things are split (a corner address is one). A value naming
+  one the item has comes with that item first and picked, so it shows as on Wikidata ("Imre Varga" is its Varga
+  Imre, Q558415, not Q57305678).
+- **Which model.** `gpt-5.4-mini` finds different facts on each reading of the same text: of three readings of
+  Üvegfúvók, one gave its inception and none its material. `gpt-5.5` gave its three creators, material, inception
+  and address every time, and the inception of all five items tried (Q118411873, Q121757953, Q142434678,
+  Q142434704, Q142485643). It costs more; the model is set in the OpenAI dialog.
+- **Not trusted:** the model's answer is held to a JSON schema (these properties, typed values, units from a list).
+  A fact whose quote is not in its text word for word (case, accents and punctuation aside; parts cut with …) is
+  left out, listed under *more left out*. Item values are the article's own link in the quote when there is one
+  ("gótikus" in `[[Gótika|gótikus stílus]]`), marked *linked in the article* and picked; otherwise a Wikidata
+  search, of which the mapper picks one (nothing is picked for them). Dates keep the precision the text gives
+  (year, decade, century, *circa* as P1480); before 1583 they are Julian, as Wikidata asks.
+- **Wikidata's values:** a value the item has already is shown greyed, not offered (a date counts as present when
+  Wikidata has it at that precision or finer); where one value is expected and Wikidata has another, both are
+  shown and the mapper decides.
+- **Adding:** nothing is ticked at first. *Add N statements* makes one `wbeditentity` edit with the mapper's
+  Wikidata account (§ 4.7), each statement referenced with P143 (the Wikipedia or Commons the text is from),
+  P4656 (the revision's permanent link) and P813 (today). The edit summary names the pages and says the
+  statements were proposed by an AI model and checked one by one.
+
+### 4.11 Identify mappable things from Wikipedia
+
+Task 3. *Read the area's articles…* offers, grouped, in the area's language (its own article in English too):
+
+- **the area's article;**
+- **its parts:** OSM's place objects in the area (`place=suburb`, `quarter`, `neighbourhood`, `village`, `hamlet`…)
+  with their `wikipedia` or `wikidata` article, then Wikidata's settlements and parts located in it. OSM comes
+  first because it needs no query service: on 11 December the app's query for Salgótarján's parts came back empty
+  though both services answer it (an empty answer is now asked of the other service too), and OSM also knows the
+  housing estates (Beszterce-, Gorkij-, Kemerovó-, Napsugár-lakótelep) that Wikidata does not list as parts;
+- **lists and topic articles** ("Salgótarján látnivalói", "… gazdasága", "… városrészei és lakótelepei"): titles
+  starting with the area's name (prefix search), titles with its name in them (title search), the area article's
+  links naming it, and the articles of its Wikipedia category and its subcategories (the item's main category,
+  P910). No word lists: what is a topic is decided by Wikidata. Left out are articles whose item has coordinates
+  (one object, with its own item: task 7 reads those), and people, organisations, roads and transport lines,
+  events and sports seasons (P31/P279*); an article with no item only when its title starts with the area's name.
+  Lists first, then titles starting with the area's name. Salgótarján: 2 own, 9 parts, 25 lists and topics.
+
+Any other title can be entered. The mapper ticks which; each is read in one call
+by the OpenAI model of § 4.10, cut at 150 000 characters (town articles are long), and what it gives is kept per
+area (`finds/r<relation>.json` in the data folder), so a restart costs nothing and an article is never read twice.
+
+- **What is asked:** the things the article says stand, or stood, in the place and have a name of their own:
+  buildings, churches, monuments, statues, plaques, fountains, parks, cemeteries, bridges, towers, ruins, museums,
+  schools, stations, mines, caves, springs, streams, notable trees, hills. Not events, people, streets, the
+  settlement itself or its quarters (they have items), and not companies, mining companies or trusts: their mines
+  and buildings, by their own names. For each: its name (base form; the local name when an English text gives it)
+  and English name, its kind in the text's language and in English, its **sort** (one of the list below, or
+  "organisation", which is left out), its address when given, the sentence naming it, and the facts of § 4.10.
+- **Checked:** its sentence must be in the text word for word and name it: every word of the name of four letters
+  or more is there by its first four ("Petőfi-szobrot" names "Petőfi-szobor"; "a Petőfi-szobor" does not name
+  "Kossuth-szobor"). A name with a company form (Rt., Zrt., Kft., Tröszt, Ltd., GmbH…) is a company, not a place,
+  and is left out.
+- **Sorts.** Each sort has the Wikidata classes an item of it is (through P31/P279*, all checked on Wikidata on 11
+  December) and the OSM tags an object of it carries (from the OSM wiki's keys):
+
+  | Sort | Classes | OSM |
+  |---|---|---|
+  | church | church building Q16970, structure of worship Q1370598, chapel, cathedral, temple, mosque, synagogue, monastery | `amenity=place_of_worship`, `building=church/chapel/…` |
+  | castle | castle Q23413, fortification Q57821, château, manor house, palace, ruins Q109607 | `historic=castle/fort/manor/palace/ruins/archaeological_site`, `castle_type` |
+  | museum | museum Q33506, art museum, art gallery | `tourism=museum/gallery`, `amenity=arts_centre` |
+  | station | railway station Q55488, railway stop Q55678, station, bus station, metro station | `railway=station/halt`, `public_transport=station`, `amenity=bus_station` |
+  | railway | railway line Q728937, railway Q22667, rack railway Q378445 | `route=railway`, `railway=rail/narrow_gauge/abandoned/…` |
+  | watercourse | watercourse Q355304, river, stream Q47521, canal | `waterway` |
+  | water | body of water Q15324, lake, reservoir, artificial pond | `natural=water`, `water`, `landuse=reservoir/basin` |
+  | spring | spring Q124714 | `natural=spring`, `man_made=spring_box/water_well` |
+  | landform | landform Q271669, mountain, hill, plateau, mountain range, valley | `natural=peak/hill/ridge/valley/plateau/rock/…`, `place=locality`, `boundary=region` |
+  | cave | cave Q35509 | `natural=cave_entrance` |
+  | mine | mine Q820477, mine shaft Q556186, adit Q58917, quarry Q188040 | `man_made=adit/mineshaft`, `landuse=quarry`, `historic=mine/…` |
+  | monument | monument, memorial, statue, sculpture, commemorative plaque, war memorial | `historic=memorial/monument/wayside_cross/…`, `memorial`, `tourism=artwork` |
+  | park | park, garden, cemetery | `leisure=park/garden/nature_reserve`, `landuse=cemetery`, `boundary=protected_area` |
+  | sports | stadium, sports venue | `leisure=stadium/pitch/sports_centre/…` |
+  | structure | bridge, tower, observation tower | `man_made=bridge/tower/…`, `bridge`, `tower:type` |
+  | building | building Q41176, school, hotel, theatre building, library, factory, glassworks, museum, facility | `building`, `amenity`, `shop`, `office`, `tourism=hotel/…` |
+  | settlement | human settlement, neighbourhood, suburb, quarter, housing estate, mining community/settlement | `place`, `landuse=residential` |
+  | other | any | any |
+
+  A building's sort (church, castle, museum, station, mine, sports, structure, building) also takes a plain
+  `building=*` on OSM and, with a name 90 % alike, an item that is only a building. No object is a road, a
+  platform, a stop position or an administrative or statistical boundary. Finds read before the model gave a sort
+  get one from their English kind ("parish church" church, "mine shaft / gallery" mine, "residential towers"
+  building).
+- **Names.** Alike means by whole words (a near spelling of a word counts), not by the spelling of the whole name,
+  which rated "Karancs út" 0.81 against "Karancs szálló". The kind's words may be left out on either side
+  ("Zagyvapálfalva" is the station "Zagyvapálfalva vasútállomás", "Jézus Szíve templom" the "Jézus Szíve
+  főplébánia-templom"), and what is in brackets ("József lejtős akna (múzeum)"); then the names count as 95 % alike.
+- **Its item.** Candidates: an item of the analysis named like it; the item of the article the sentence links for
+  it; the item on an OSM object of its sort named like it; a Wikidata search by its names (label or alias alike).
+  A candidate is kept only when its name is 80 % alike, its classes fit the sort (one of the sort's; never a human,
+  a taxon, an event, an ethnic group, a year, a list or a disambiguation page; an item with no class of any sort
+  only with a 90 % name), and it is here: located (P131, P276) in the area or one of its items, with coordinates
+  within the area's objects (3 km margin), linked from the sentence, or on an OSM object here. An OSM object of the
+  sort, named like the find, carrying the item, says what it is better than its classes (Salgó vára, Q617538, is a
+  mountain on Wikidata, a castle on OSM). With a 90 % name and here, it is **sure**; one sure candidate, or one
+  ahead of the others, is the find's item, without asking. The link must be the thing's: the sentence's link text
+  must stand there by whole words, and the name must be the link's or the link the name's, not a part of it.
+  Until 11 December a link on any part of the name was taken: "Jézus" in "Jézus Szíve főplébánia-templom",
+  "Salgótarján" in "Salgótarjáni Kőszénbánya Rt.", and "őz" (roe deer) inside "József" (catalogue 95).
+- **Where it stands** (the list's states):
+  - *Already mapped* (done): its item is on an OSM object here;
+  - *On Wikidata* (done): its item exists; OSM objects of its sort named like it without an item are offered for
+    it under Link OSM to Wikidata, or nothing on OSM has its name;
+  - *Check*: an item may be it (*This is it*), or a Commons category of task 1 with a name 85 % alike: created from
+    there the item gets the category and the photos' coordinates;
+  - *New*: no item.
+
+  A found item can be turned down (*Not this item*); the find is then open again, with its other candidates.
+- **One thing once.** Finds with the same item are one, and so are finds of one sort whose names are the same
+  without the kind's words (the Hungarian and English articles' "Karancs" and "Karancs mountain", "Salgó vára"
+  and "Salgó Castle"); it keeps the name of the one with the item, the others' names shown as *Also*, and their
+  facts joined.
+- **Checked again** when the checks change: the file keeps the version of its checks, and an older one is checked
+  again when the area is opened (the sentences' links read again from the articles; no model is asked).
+- **Created** in one `wbeditentity` edit with the mapper's account: the labels (the name in the text's language,
+  the English name; editable), descriptions if given, the class picked (offered: the sort's own class, then a search
+  for its English kind and its own kind, only those that are classes, with P279), located in the area (P131) and
+  its country (P17), the street address when the text gives it and the mapper keeps it, and the facts ticked.
+  Class, address and facts are referenced as imported from that Wikipedia (P143) with the revision (P4656) and the
+  day (P813). No coordinates and no sitelink: OSM data never goes into Wikidata, and the article is the town's,
+  not the thing's.
+- **Linked on OSM** in task 5: the OSM objects of its sort named like it (up to five, a matching `addr:street`
+  counting extra), for a new item and for a found item they lack, until the analysis finds the item itself. Only
+  objects with no `wikidata` are offered.
+
+### 4.12 House and vehicle types
+
+Task 4. Objects built after one design carry its code: `building:design=*` (OSM wiki, Key:building:design: "the
+nomenclature according to which a building was built", 1 074 uses worldwide; in Hungary 1 130, the house types of
+Wekerletelep, Budapest XIX: `Á.K.III.` on 112 buildings, `F.V.` on 80…). Vehicles on display carry their model,
+`model=*` (§ 4.5). A type's item is linked from each object with the secondary-key pattern of Key:wikidata:
+`model:wikidata` (approved, 6 348 uses) and `building:design:wikidata` (14 uses in Hungary, all pointing at
+Q142179852, the S.E.V. house type; no wiki page yet).
+
+- **Found:** a house type's item is the one most of the area's objects of that design carry in
+  `building:design:wikidata` (a list or a malformed value never counts), else an item naming the tag in P1282
+  (`building:design=S.E.V.` on Q142179852). A vehicle model is looked for by § 4.5 first; vehicles it finds no
+  model for are grouped by `model=*`, and a model other vehicles here carry in `model:wikidata` is offered for the
+  rest.
+- **Linked:** a type with an item gets one row in task 6 (source *the type*) with every object of the type lacking
+  the key; the mapper ticks it once for all of them. Objects that have the key are left alone, as are objects that
+  are not buildings (`building` or `building:part`) or not vehicles on display.
+- **Created** (types with no item, the most objects first; Budapest XIX: 27 house types, `Á.K.III.` on 56 open
+  buildings): in one edit with the mapper's account, the labels and descriptions set (offered: "<code> house type"
+  and "house type in <area>" in English, the code in the area's language). A house type is an *instance of type of
+  building* (Q811102, Wikidata's metaclass for building typology) and a *subclass of building* (Q41176) or a
+  narrower class the mapper picks (house, apartment building), with its OSM tag (P1282) so that the next analysis
+  finds it, located in the area (P131) and its country (P17). Q142179852 has the two the other way round (P31
+  building, P279 type of building); new items follow the metaclass's own description. A vehicle type is an instance
+  of its kind's model class: aircraft model, rolling stock class, combat vehicle model, car model, ship class. The
+  link row appears at once, before Wikidata's query services know the item.
+- **Not copied from OSM:** architects (`architect:wikidata` on the houses), dates and pictures are added on Wikidata
+  from sources. The code and its tag are the type's name and OSM's tagging scheme for it, not data about OSM's
+  objects.
 
 ## 5. Status since the extract
 
@@ -828,3 +1087,13 @@ new row with such an outcome gets its expectation in the same commit.
 | 92 | Q118411872 (Jézus Szíve templom, w372968864) said "Add 0 links" with `wikipedia` ticked (Peter, 10 December) | ticking a box changed the choice but did not draw the detail again, so the button kept the count from when the item was opened, when the Esperanto article was unticked | every tick draws the detail again, keeping its scroll; the count is `decided::linksToAdd` | `tests/decided.test.ts` (`npm test`) |
 | 93 | Q142448337 (Városköszöntő térplasztika, n14475877290) offered `artist:wikidata` again right after it was uploaded (Peter, 10 December) | the analysis was made before the upload and nothing took the saved tags off its "missing"; the "Saved" banner had hidden this until row 91 | tags of a decision saved in this session count as on the objects (`decided::stillMissing`), and adding more to that item keeps them in its decision | `tests/decided.test.ts` (`npm test`) |
 | 94 | Row 89's refinements gave up Domus Áruház, Keleti Városrészi Óvoda and Gosztonyi Lapidarium in Pécs (Peter asked to fix them, 10 December) | own tags only missed a retail building mapped `building=commercial`; "cultural property" counted as a class and stopped the walk; a tie dropped both categories in one building | the inherited tags are tried when the own find nothing; heritage listings are no class; a tie offers each (§ 4.6). Not won back: Corpus 1993 (Veszprém), whose earlier object was another statue ("Ödön, az utcazenész"), and the Three Graces fountain, an unnamed sculpture 15 m from the only camera | `regressions.json` |
+| 95 | Salgótarján's finds offered Jézus (Q302) for "Jézus Szíve főplébánia-templom", the town for "Salgótarjáni Kőszénbánya Rt.", the roe deer (Q122069) for "József lejtősakna", "2015" for a renovation "2013–2015", magyarok for "Magyar-bányai-forrás" (Peter, 11 December) | the sentence's link was taken when its text was inside the name, even inside a word ("őz" in "József"), or its first five letters matched | a link stands in the sentence by whole words and is the name, or holds it, or (two words or more, half the name) is held by it (§ 4.11, § 4.10); the item must also be of the find's sort and here; a company name is left out. Unit tests `finds::tests`, `facts::tests::the_articles_link_names_the_item` (bme check cannot run the model) |
+| 96 | Garzonházak, Zagyvapálfalva vasútállomás, Medves-fennsík and others were under *Check* though Wikidata has them under the same name, many mapped; Karancs szálló, the Karancs and Karancs-patak were given "Karancs út", the castle the Salgó-patak, the station the bus stops on its access road (Peter, 11 December) | a found item always waited for *This is it*; an OSM object needed only a name 80 % alike by `name_similarity`, whose spelling score rates any two names starting alike as close | sorts (§ 4.11): an item with the name, a class of the sort and a place here is the find's item, and the find is *On Wikidata* or *Already mapped*; objects must carry a tag of the sort and be alike by whole words; the area's 69 finds checked again (`bme finds … --recheck`, on the 8 December extract, without the analysis' items): 6 companies left out, 2 merged, of 61 10 already mapped, 7 on Wikidata with OSM objects to link, 4 on Wikidata, 1 to check, 39 new; unit tests `finds::tests` |
+| 97 | Category:Saint Emeric Church (Kalocsa), connected by Peter to Q118411786, was under *Not on OSM* in task 5, though w251031334 has carried `wikidata=Q118411786` and the category for long (Peter, 11 December) | the category's objects were looked for only among objects with no item; and the row linking a connected category's item on OSM was added even when the analysis knew the item | an object carrying an item and the category is the category's object, and its item is offered at score 1 (§ 4.8; four categories in Kalocsa); the linking row is left out when the analysis knows the item (its own row in task 5), and is *Already on OSM* when an object here carries it |
+| 98 | "OpenAI does not offer the model gpt-5-mini to this key: … has been deprecated" (Peter, 12 December) | the app's default model was withdrawn by OpenAI; the dialog had saved it as the chosen one | default `gpt-5.4-mini` (tested with a structured answer on the key); a withdrawn model gives way to the newest mini the key lists, once per call; the old default counts as unset; the dialog lists the key's models (§ 4.10). Unit test `facts::tests::a_withdrawn_model_gives_way_to_the_newest_mini` |
+| 99 | Q142485643 (Hűvösvölgyi út 85) was offered a height of 1912 m from "Építés éve: 1912.", and an architect "Janszky Béla és Szivessy Tibor" with no item (Peter, 12 December) | a quantity was not checked against its quote; the instructions never said one value per person, and no item is two people | a measure's quote must give the number with its unit; item values naming several are given apart by the model (`others`, any language), one fact each (§ 4.10). Unit tests `facts::tests::a_measure_needs_its_unit_in_the_quote`, `several_names_are_several_facts` |
+| 100 | The inception "Épült: 1936." of Pasaréti út 7 (Q121757953), in its image's Commons description, was not offered (Peter, 12 December) | the model gave it, but a quote needed three words, so it was dropped as "not in the text" | two words do when they stand in the text exactly as quoted; the message of a dropped quote shows it (§ 4.10). Unit test `facts::tests::a_short_quote_counts_when_it_stands_as_written`; checked with `gpt-5.4-mini`: inception 1936 and the architect |
+| 101 | No inception was offered for Salgótarján's Lutheran church ("1882-re épült fel"), Üvegfúvók ("Felállítás 1983") or Radnóti Miklós ("Felállítás 1970"); Üvegfúvók was offered its own name as material, a doubted "rézlemez?", and Radnóti another Imre Varga as creator (Peter, 12 December) | the instructions gave inception only for a text saying "completed"; `gpt-5.4-mini` also misses facts at random from reading to reading; a date named without its year was dropped | the single-year rule with examples; years, Commons languages, own names, doubted values, duplicates and values the item has handled as in § 4.10; `gpt-5.5` measured as the reliable reader. Unit tests `facts::tests::a_year_named_without_a_date_is_taken_from_its_quote`, `several_names_are_several_facts`; `tests/facts.test.ts` |
+| 102 | Kövecses-patak (Pásztó) and Šiatorský potok (Salgótarján) unsure: the waterway relation was second to its own ways at the same score (Peter, 14 December) | a waterway relation's main-stream ways were candidates beside it; the chain came first | the relation stands for its main stream (§ 2.8). Unit test `model::tests::a_waterway_relation_stands_for_its_main_stream`, `regressions.json`; Gortva-völgy no longer offered the stream way whose relation carries the stream's item | measured, Pásztó r1417422, Salgótarján |
+| 103 | Q20439881 "Pásztói ciszterci apátság" not recognised as a duplicate of Q867639, which is on the abbey ruins (Peter, 14 December) | duplicates were found by label against `name` only; the ruins are named "Középkori kolostor romjai" | the same Commons category on both items makes them likely duplicates (§ 2.6). `regressions.json` (`twin`, passes once merged) | measured, Pásztó r1417422 |
+| 104 | Keflavík could not be found in the Iceland extract (Peter, 17 December) | the area search listed only boundary and route relations; Keflavík is a `place=town` node inside Reykjanesbær | places mapped only as a node are searched too and analysed as the smallest administrative boundary around them (§ 2.0). Unit test `pbf::tests::places_without_a_boundary_are_offered`; `regressions.json` (Fallóskút, a village node, in Mátraszentimre) | measured, Iceland 2026-12-16 extract |

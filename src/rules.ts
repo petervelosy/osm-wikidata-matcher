@@ -8,6 +8,7 @@ export const RULES: [string, [string, string][]][] = [
     [
       ["With coordinates", "Items whose coordinates lie in the area, widened by 1.5 km for coordinates copied from GeoNames."],
       ["Finding the area", "By name, alt_name, short_name, official_name or a name in another language: Józsefváros is the alt_name of VIII. kerület."],
+      ["Places without a boundary", "A town, village, suburb, quarter or hamlet mapped only as a node is found too: the smallest administrative boundary around it is analysed (Keflavík: Reykjanesbær)."],
       ["Along a route", "A hiking, cycling, riding or ski route can be the area: everything within the chosen distance of its ways (1 km unless set), all its stages included."],
       ["Without coordinates", "Items located in the area or in something in it: bus lines, quarters, companies. Their candidates must lie inside the place that brings them in."],
       ["Point only on Wikipedia", "Items without coordinates whose article in the area's Wikipedia has them, placed at the article's point. Only places count: buildings, ruins, settlements, natural features, protected areas and embassies, not companies, ministries or events. An item with no class is never suggested."],
@@ -29,11 +30,12 @@ export const RULES: [string, [string, string][]][] = [
       ["Same namesake", "An item without coordinates named after (P138) someone whose label of two words or more is in the object's name counts as a near name (0.8), when the type fits."],
       ["Suggested", "A score of at least 0.7 that leads the second by 0.12. Everything else is unsure and left to you. A part inside the best object's outline with a shorter name (the flagpole of a memorial site) is no rival."],
       ["Entered by you", "Any item not yet on OSM, also one made here from a Commons category, can be linked to an object you enter by type and id, or by its openstreetmap.org link. It is read from OSM and shown with its name and distance first."],
-      ["Likely duplicates", "When a same-named object nearby already has another item, Wikidata probably has the thing twice: the match is not suggested and the merge page is linked."],
+      ["Likely duplicates", "When a same-named object nearby already has another item, or one naming the same Commons category, Wikidata probably has the thing twice: the match is not suggested and the merge page is linked."],
       ["Objects already linked", "An object carrying another item is not offered, except a plain building (no amenity, tourism, office…) whose item is what it houses, such as an office: it is offered, never suggested, for the building's own item, and saving moves the office to operator:wikidata."],
       ["Companies", "Linked as operator:wikidata: the company works in the building, it is not the building."],
       ["Lines", "A bus or tram line goes on its route master, even when only its direction routes carry the number; without a master, on its direction routes together."],
       ["Streets", "A street relation stands for its street; its ways get nothing."],
+      ["Waterways", "A waterway relation stands for its main stream: the item goes on the relation, never on its ways. Side streams and ways named otherwise stay candidates of their own."],
       ["Stops", "A stop mapped once per direction gets the item on each direction of the same mode within 200 m. The other directions are ticked and can be left out."],
     ],
   ],
@@ -67,6 +69,35 @@ export const RULES: [string, [string, string][]][] = [
       ["Link Commons categories to Wikidata", "A category without a sitelink is offered to an item that names it as its Commons category (P373), or to an item here within 250 m of its photos with the same street address or a name 75 % alike (never a street for a house), or to the item already on the one object of its class at its photos (Pécs Bus Station), or to an item whose image is in the category, in any language and without coordinates (not when the category holds several items' images). Items with another Commons category are left out. Connecting adds the sitelink and P373 on Wikidata."],
       ["Create items", "The same categories, when their photos lie inside the area, are offered as Wikidata items to create: label from the title, the Commons sitelink and category, the photos' object locations as coordinates (sourced to Commons; camera locations, where a photo was taken from, are never used), the area as location and its country, the street address from the title, the class from the parent categories (P4224). Sets (\"Fountains in Szombathely\"), years, parts and views (\"Interior of …\", \"Pulpit of …\") and parts of objects that have an item are left out. The title goes into the English label; move it when it is the local name. Created on Wikidata by the app with your Wikidata account, in one edit; when Wikidata is busy it waits and tries again. The matched OSM object then gets wikidata and wikimedia_commons. Nothing from OSM goes into Wikidata."],
       ["Vehicles on display", "Aircraft, locomotives, tanks and other vehicles get model:wikidata from model=* or a designation in the name (“MiG-21”, “MÁV 375”), among Wikidata's models of that kind."],
+    ],
+  ],
+  [
+    "Identify mappable things from Wikipedia",
+    [
+      ["On request", "Task 3: the area's article, its parts (OSM's place objects with their article, then Wikidata's), lists and topic articles about it (its sights, economy, quarters: by title, by its links and by its Wikipedia category, without single objects, people, organisations, lines and events) are offered; those you tick are read by an OpenAI model, with your key, which names the things standing there that have a name of their own: buildings, monuments, parks, natural features. Not events, people, streets or the settlement's parts."],
+      ["Checked", "A thing whose sentence is not in the article word for word, or does not name it, is left out, and so is a company (Rt., Kft., Tröszt…): its mines and buildings count, by their own names. Each thing has a sort: church, castle, museum, station, railway, watercourse, lake, spring, landform, cave, mine, monument, park, sports ground, structure, building, settlement or other."],
+      ["Its item", "An item is the thing when its name is the same (by whole words; the kind's words and brackets may be left out), its classes are of the thing's sort (never a person, a species, an event or a year), and it is here: located in the area, linked from the sentence by the thing's whole name, or on an OSM object of the sort named like it. Then it is On Wikidata, or Already mapped when an OSM object here carries it; Not this item turns it down. Other items alike are under Check, with This is it; a Commons category in task 1 points there."],
+      ["One thing once", "Finds with the same item, or of one sort with the same name (the Hungarian and English articles' castle), are one, its other names shown."],
+      ["Created", "With your Wikidata account, in one edit: the labels you set, the class you pick (the sort's own first, then classes found by its kind), located in the area and its country, the address when the text gives it, and the facts you tick. Class, address and facts are referenced as imported from that Wikipedia (P143), with the revision (P4656) and the date (P813). No coordinates: OSM data never goes into Wikidata."],
+      ["Linked on OSM", "OSM objects of its sort named like the thing and without an item (never roads, platforms or boundaries) are offered under Link OSM to Wikidata, for a new item and for a found one OSM lacks."],
+    ],
+  ],
+  [
+    "House and vehicle types",
+    [
+      ["Which types", "Task 4: building:design values on buildings here (the Wekerletelep house types) and model values of vehicles on display that models are not found for. A house type's item is found by its OSM tag (P1282 building:design=…) or by the item other objects of that design carry."],
+      ["Created", "With your Wikidata account, in one edit: your labels and descriptions; a house type is an instance of type of building and a subclass of building (or a narrower class), with its OSM tag (P1282), located in the area and its country; a vehicle type is an instance of its kind of model (aircraft model, rolling stock class, combat vehicle model, car model, ship class). Architects and dates are added from sources on Wikidata: nothing from OSM goes into Wikidata."],
+      ["Linked", "Every object of a type with an item gets building:design:wikidata or model:wikidata under Fill secondary wiki tags on OSM, in one row per type."],
+    ],
+  ],
+  [
+    "Extend Wikidata from text",
+    [
+      ["Which items", "Task 7: the area's items with an article in its language or English, or a Commons description; heritage first. People, works and events are left out; items made from Commons categories are in it."],
+      ["On request", "Its article in the area's language and in English, its Commons category and its image's description are read by an OpenAI model, with your key, which proposes Wikidata statements. Infoboxes are not read: many show Wikidata's own values. The item first shows what it has now (its Wikidata values for these properties, its OSM object's tags) and the texts, with their size, so you can judge whether reading them is worth it."],
+      ["What", "When (inception, opening, demolition, first record, events such as construction or restoration), who (architect, creator, commissioner, founder, builder, owner, operator, occupant, namesake, what it commemorates or is dedicated to, what it depicts), names (official, former with their years, nickname), what it is like (style, material, genre, floors, height, length, width, area, elevation, capacity) and where (religion, part of, physical feature, address). Not identifiers, heritage listings, coordinates or yearly numbers."],
+      ["Checked", "Each fact comes with its sentence; one whose sentence is not in the text is left out. An item value is the article's own link in that sentence, else picked by you from a search. Values Wikidata has are not offered; a different one is shown beside it."],
+      ["Only what you tick", "Nothing is ticked at first. Ticked facts are added in one edit with your Wikidata account, each referenced as imported from that Wikipedia or Commons (P143), with the revision read (P4656) and the date (P813)."],
     ],
   ],
   [

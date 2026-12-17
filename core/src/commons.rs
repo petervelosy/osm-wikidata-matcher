@@ -565,6 +565,7 @@ pub fn category_links(
     let have = category_items(sparql, &titles).unwrap_or_default();
     new_items.retain(|n| created.contains(&n.category) || !have.contains_key(&n.category));
     existing_items(sparql, items, lang, &scorer, &area_words, &mut new_items);
+    carried_with_category(&features.iter().collect::<Vec<_>>(), items, &mut new_items);
     for (i, osm, d, class) in by_type(sparql, &open, &mut new_items, &have, &parents) {
         let n = &mut new_items[i];
         n.objects.push(osm);
@@ -697,6 +698,59 @@ pub struct NewItem {
 /// whose image (P18) is in the category, with or without coordinates, in any
 /// language. Items with another Commons category have their own: this one is
 /// a part or a view.
+/// An OSM object carrying an item and this category (`wikidata`,
+/// `wikimedia_commons=Category:…`): the category is that item's, and the object
+/// its object. Eperföldi Szent Imre-templom in Kalocsa (w251031334) has carried
+/// Q118411786 and "Saint Emeric Church (Kalocsa)" for long; the category was
+/// still shown with no object, as only objects without an item were looked at
+/// (Peter, 11 December).
+fn carried_with_category(features: &[&Feature], items: &[crate::wikidata::WdItem], new_items: &mut [NewItem]) {
+    let mut both: HashMap<&str, Vec<(OsmRef, &str)>> = HashMap::new();
+    for f in features {
+        let (Some(c), Some(q)) = (
+            f.tags.get("wikimedia_commons").and_then(|v| v.strip_prefix("Category:")),
+            f.tags.get("wikidata").filter(|q| is_qid(q)),
+        ) else {
+            continue;
+        };
+        both.entry(c.trim()).or_default().push((f.osm, q.as_str()));
+    }
+    for n in new_items.iter_mut() {
+        let Some(found) = both.get(n.category.as_str()) else { continue };
+        for (osm, q) in found {
+            if !n.objects.contains(osm) {
+                n.objects.push(*osm);
+            }
+            let why = format!("{osm} carries it and this category");
+            match n.existing.iter_mut().find(|e| e.qid == *q) {
+                Some(e) => {
+                    e.score = 1.0;
+                    e.reasons.insert(0, why);
+                }
+                None => {
+                    let it = items.iter().find(|it| it.qid == *q);
+                    n.existing.insert(
+                        0,
+                        crate::secondary::Entity {
+                            qid: q.to_string(),
+                            label: it.and_then(|it| it.label.clone().or_else(|| it.names.first().cloned())).unwrap_or_else(|| q.to_string()),
+                            description: it.and_then(|it| it.description.clone()),
+                            sitelinks: 0,
+                            born: None,
+                            died: None,
+                            human: false,
+                            score: 1.0,
+                            reasons: vec![why],
+                        },
+                    );
+                }
+            }
+        }
+        n.existing.sort_by(|a, b| b.score.total_cmp(&a.score));
+        n.typed.get_or_insert_with(|| "Its OSM object carries this category and an item".into());
+    }
+}
+
 fn existing_items(
     sparql: &Sparql,
     items: &[crate::wikidata::WdItem],

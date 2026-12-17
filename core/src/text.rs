@@ -96,6 +96,37 @@ pub fn name_similarity(a: &str, b: &str) -> f64 {
     NameScorer::default().similarity(a, b)
 }
 
+/// Similarity by whole words only: the share of words the two names have in
+/// common (a near spelling counts), without `name_similarity`'s spelling
+/// score over the whole string, which rates any two names starting alike as
+/// close ("Karancs út" and "Karancs szálló").
+pub fn word_similarity(a: &str, b: &str) -> f64 {
+    let (a, b) = (normalize(a), normalize(b));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    if a.replace(' ', "") == b.replace(' ', "") {
+        return 0.97;
+    }
+    let ta: Vec<&str> = a.split(' ').collect();
+    let tb: Vec<&str> = b.split(' ').collect();
+    let near = |t: &str, u: &str| t == u || (t.chars().count() > 4 && u.chars().count() > 4 && strsim::jaro_winkler(t, u) > 0.93);
+    let shared = |x: &[&str], y: &[&str]| x.iter().filter(|t| y.iter().any(|u| near(t, u))).count();
+    ((shared(&ta, &tb) + shared(&tb, &ta)) as f64 / (ta.len() + tb.len()) as f64).min(0.96)
+}
+
+/// `words` (normalized) stand in `text` (normalized) one after the other,
+/// each at the start of a word there: inflection only adds to a word's end
+/// ("gótikus stílus" in "gótikus stílusban"), and "őz" is not in "József".
+pub fn words_in(words: &str, text: &str) -> bool {
+    let w: Vec<&str> = words.split(' ').filter(|x| !x.is_empty()).collect();
+    let t: Vec<&str> = text.split(' ').collect();
+    !w.is_empty() && t.windows(w.len()).any(|win| win.iter().zip(&w).all(|(x, y)| x.starts_with(y)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +145,16 @@ mod tests {
         assert!(name_similarity("Kecske-templom", "Kecsketemplom") > 0.9);
         assert!(name_similarity("Storno-ház", "Fabricius-ház") < 0.7);
         assert!(name_similarity("Nepomuki Szent János-szobor", "Nepomuki Szent János") > 0.8);
+    }
+
+    #[test]
+    fn whole_words_only() {
+        assert!(word_similarity("Karancs szálló", "Karancs út") < 0.8);
+        assert!(word_similarity("Medves-fennsík", "Medves laposa") < 0.8);
+        assert!(word_similarity("Magyar Géza építész", "Magyar Géza") >= 0.8);
+        assert!(word_similarity("Kecske-templom", "Kecsketemplom") > 0.9);
+        assert!(words_in("gotikus stilus", "1340 kozott gotikus stilusban epitettek"));
+        assert!(!words_in("oz", "az egykori jozsef lejtosakna"));
     }
 
     #[test]

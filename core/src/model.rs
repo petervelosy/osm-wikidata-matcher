@@ -129,6 +129,23 @@ impl BBox {
     }
 }
 
+/// A settlement or district mapped only as a node: no boundary of its own
+/// carries its name or item (Keflavík, n2876969801, lies in Reykjanesbær,
+/// r8467955). It is found by the area search, and the smallest administrative
+/// boundary around it is analysed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaceInfo {
+    /// The node's id.
+    pub id: i64,
+    pub name: String,
+    /// city, town, village, suburb, quarter or hamlet.
+    pub place: String,
+    pub wikidata: Option<String>,
+    #[serde(default)]
+    pub other_names: Vec<String>,
+    pub coord: Coord,
+}
+
 /// An administrative (or place) boundary relation found in the extract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoundaryInfo {
@@ -175,6 +192,11 @@ pub struct Feature {
     /// ways are left alone.
     #[serde(skip)]
     pub street_ways: Vec<i64>,
+    /// The main stream of a waterway relation (type=waterway, roles
+    /// main_stream or none). The waterway's wikidata belongs on the relation
+    /// only (OSM wiki, Relation:waterway); side streams are other branches.
+    #[serde(skip)]
+    pub stream_ways: Vec<i64>,
     /// The routes of a route_master, which the line's item goes on.
     #[serde(skip)]
     pub routes: Vec<i64>,
@@ -185,9 +207,34 @@ impl Feature {
         self.tags.get("name").map(|s| s.as_str())
     }
 
+    /// The ways a street or waterway relation stands for.
+    pub fn whole_ways(&self) -> &[i64] {
+        if self.street_ways.is_empty() { &self.stream_ways } else { &self.street_ways }
+    }
+
     pub fn is_street_relation(&self) -> bool {
         self.osm.t == OsmType::Relation && self.tags.get("type").map(|s| s.as_str()) == Some("street")
     }
+}
+
+/// Way -> the relation (index into `features`) that stands for it: a street
+/// relation for its ways, a waterway relation for its main stream. Such a way
+/// gives way to its relation as a candidate (Kövecses-patak, Pásztó: ten ways
+/// and r15569387 tied, the ways first; Peter, 14 December). A main-stream way
+/// named otherwise than its relation keeps its own place.
+pub fn whole_relations(features: &[Feature]) -> std::collections::HashMap<OsmRef, usize> {
+    let by: std::collections::HashMap<OsmRef, &Feature> = features.iter().map(|f| (f.osm, f)).collect();
+    let mut out = street_relations(features);
+    for (i, f) in features.iter().enumerate() {
+        for &w in &f.stream_ways {
+            let r = OsmRef::way(w);
+            let own = by.get(&r).and_then(|w| w.name());
+            if own.is_none() || own == f.name() {
+                out.entry(r).or_insert(i);
+            }
+        }
+    }
+    out
 }
 
 /// Way -> the street relation (index into `features`) it belongs to.
@@ -306,4 +353,39 @@ pub type ProgressFn<'a> = &'a (dyn Fn(Progress) + Sync);
 
 pub fn report(p: ProgressFn, stage: &str, fraction: Option<f32>) {
     p(Progress { stage: stage.to_string(), fraction });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feature(osm: OsmRef, tags: &[(&str, &str)], stream_ways: Vec<i64>) -> Feature {
+        Feature {
+            osm,
+            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            center: [19.69, 47.91],
+            bbox: BBox::empty(),
+            geom: Geometry::Point([19.69, 47.91]),
+            ends: None,
+            street_ways: Vec::new(),
+            stream_ways,
+            routes: Vec::new(),
+        }
+    }
+
+    /// Kövecses-patak, Pásztó: its ways give way to r15569387; a main-stream
+    /// way named otherwise keeps its own place.
+    #[test]
+    fn a_waterway_relation_stands_for_its_main_stream() {
+        let fs = vec![
+            feature(OsmRef::way(1), &[("waterway", "stream"), ("name", "Kövicses-patak")], vec![]),
+            feature(OsmRef::way(2), &[("waterway", "stream")], vec![]),
+            feature(OsmRef::way(3), &[("waterway", "stream"), ("name", "Malom-árok")], vec![]),
+            feature(OsmRef::relation(9), &[("type", "waterway"), ("waterway", "stream"), ("name", "Kövicses-patak")], vec![1, 2, 3]),
+        ];
+        let of = whole_relations(&fs);
+        assert_eq!(of.get(&OsmRef::way(1)), Some(&3));
+        assert_eq!(of.get(&OsmRef::way(2)), Some(&3));
+        assert_eq!(of.get(&OsmRef::way(3)), None);
+    }
 }
