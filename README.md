@@ -18,8 +18,8 @@ the area's name at the top left brings it back. On a phone it is a screen of its
 own.
 
 1. **Open OSM extract…** and pick a `.osm.pbf` file. The first time you open a file,
-   the app indexes its boundaries and every existing `wikidata=*` tag (under a
-   second for Hungary). The index is cached.
+   the app indexes its boundaries, the places mapped only as a node and every
+   existing `wikidata=*` tag (under a second for Hungary). The index is cached.
 2. Type a town, district or county, pick its boundary, then press **Find
    matches** (about 5 s for a town). A town, village, suburb, quarter or
    hamlet mapped only as a node is found too (Keflavík, inside Reykjanesbær):
@@ -53,15 +53,22 @@ own.
    3. **Identify mappable things from Wikipedia:** **Read the area's
       articles…** lets an OpenAI model read the town's article, its quarters'
       and lists about it (you tick which), and lists the named things standing
-      here: buildings, monuments, parks, natural features. A thing whose item
-      Wikidata has (same name, same sort of thing, here) is done at once:
-      *On Wikidata* (its OSM objects are offered under task 5) or *Already
-      mapped*; **Not this item** (`N`) turns the item down. To do: *Check* (an
-      item or a Commons category may be it: **This is it**) and *New*. Set the
-      labels and pick the class, tick the facts from the text that are right,
-      and **Create on Wikidata** (`L`), or **Not an item** (`N`). The item is
-      located in the area, its class, address and facts referenced to the
-      article. OSM objects named like it are offered in task 5.
+      here: buildings, monuments, parks, natural features. People, companies
+      and the town itself are left out. Each thing is checked by its sort
+      (building, monument, park, water…), its name and its place: an item is
+      it only with the same name (kind words such as "templom" aside), a class
+      of that sort and a place here, never on the name alone. A thing whose
+      item Wikidata has is done at once: *Already mapped* (an OSM object
+      carries the item), *On Wikidata* (an object named like it has no
+      `wikidata` yet: it is offered under task 5) or on Wikidata only; **Not
+      this item** (`N`) turns the item down. To do: *Check* (an item or a
+      Commons category may be it: **This is it**) and *New*. *Check* comes
+      first, so nothing is created twice. Set the labels and pick the class,
+      tick the facts from the text that are right, and **Create on Wikidata**
+      (`L`), or **Not an item** (`N`). The item is located in the area, its
+      class, address and facts referenced to the article. OSM objects named
+      like it are offered in task 5. Saved finds are checked again when the
+      area is opened, without asking OpenAI again.
    4. **Create items for house and vehicle types:** `building:design` values
       here (the Wekerletelep house types: `Á.K.III.`, `F.V.`…) and models of
       vehicles on display that have no Wikidata item. Set the labels and
@@ -74,18 +81,34 @@ own.
    5. **Link OSM to Wikidata:** Wikidata items no OSM object carries yet.
       *Likely match* (one object clearly fits) and *Check*; under them *Not on
       OSM* and *Not mappable* (people, events, things that are gone). Items
-      made or connected in tasks 1, 2 and 3 come here too, marked *new*.
+      made or connected in tasks 1, 2 and 3 come here too, marked *new*. An
+      item not yet on OSM can also be linked to an object you enter by type and
+      id, or by its openstreetmap.org link.
    6. **Fill secondary wiki tags on OSM:** links missing on objects already
       linked (Wikipedia, Commons…), and the people, saints and models named
       in OSM names and tags (`name:etymology:wikidata`, `subject:wikidata`,
       `model:wikidata`, `building:design:wikidata`…).
    7. **Extend Wikidata from text:** items with an article or a Commons
-      description. The item shows *the texts* first, with their size, so
-      you see what there is to read. **Read with OpenAI** (`R`; your key, under ⋯ → *OpenAI
-      key…*) proposes statements from them: dates, architect, creator, style,
-      material, size, former names… each with the sentence it comes from.
-      Tick the right ones and **Add N statements** (`L`), each referenced as
-      imported from that Wikipedia or Commons, or **Nothing to add** (`N`).
+      description, including those made from Commons categories in task 1
+      (each shows its category). Before anything is read, the item shows
+      *what is there now*: its statements on Wikidata and its OSM object's
+      tags, and *the texts* (the Wikipedia articles and the Commons
+      description), with their size, so you can judge whether a reading can
+      add anything. **Extend it from its text** in the other tasks jumps here.
+      **Read with OpenAI** (`R`; your key and model, under ⋯ → *OpenAI key…*)
+      proposes statements from them: dates, architect, creator, style,
+      material, size, address, former names… each with the sentence it comes
+      from. Several people or materials become one statement each; a value
+      the item already has is shown as present and preselected. Tick the right
+      ones and **Add N statements** (`L`), each referenced as imported from
+      that Wikipedia or Commons, or **Nothing to add** (`N`).
+      - **Model:** `gpt-5.4-mini` by default. It misses facts from one reading
+        to the next; `gpt-5.5` found every fact in the measured cases, at a
+        higher price. A model OpenAI has withdrawn gives way to the newest
+        `gpt-X.Y-mini` the key offers, and the dialog lists the key's models.
+      - **Checks:** a measure counts only with its unit in the quote, a date
+        named without its year takes the quote's year, and the thing's own
+        name or a value the text doubts ("rézlemez?") is never offered.
 
    Categories opened in QuickStatements by an earlier version stay *Opened*:
    **Check Wikidata now** (`C`) asks Wikidata which item has the category as
@@ -367,7 +390,17 @@ cargo build --release -p matcher-cli
 ./target/release/bme export hungary-latest.osm.pbf 1491393 out.osm --secondary   # sure tags from OSM names
 ./target/release/bme match hungary-latest.osm.pbf 1491393 --tags                 # list tags from OSM names
 ./target/release/bme check hungary-latest.osm.pbf                                # past fixes still hold (regressions.json)
+./target/release/bme status hungary-latest.osm.pbf                               # OSM edits since the extract
+./target/release/bme streets hungary-latest.osm.pbf 1606101                      # street relations and their ways' tags
+./target/release/bme articles hungary-latest.osm.pbf 1491393 [--lang hu]         # articles in the area without an item
+./target/release/bme finds hungary-latest.osm.pbf 1372090 [--read "Title"]       # task 3: the articles, what one names
+./target/release/bme finds hungary-latest.osm.pbf 1372090 --recheck finds.json   # the app's saved finds checked again
+./target/release/bme facts Q118411873 [--lang hu] [--model gpt-5.5]              # task 7: the texts, what is there now, the facts read
+./target/release/bme commons "File:Example.jpg"                                  # an image's visible Commons categories
 ```
+
+`finds --read` and `facts` read with OpenAI, with the key in `OPENAI_API_KEY`;
+without it `facts` shows only the texts and what the item has now.
 
 Note that `export` takes the top suggestions without review; use it only to
 test the export.
@@ -378,10 +411,19 @@ Requirements: Rust (rustup) and Node 22.
 
 ```
 npm install
-npm run tauri dev          # development
-npx tauri build            # release .app and .dmg in target/release/bundle
-cargo test -p matcher-core
+npm run tauri dev                    # development
+npx tauri build                      # release .app and .dmg in target/release/bundle
+scripts/install-mac.sh               # build and install in /Applications, replacing every older copy
+cargo test --release -p matcher-core
+npx tsc --noEmit
+npm test                             # the UI's logic kept out of main.ts (src/decided.ts, src/facts.ts)
+./target/release/bme check <pbf>     # before every commit
 ```
+
+The version and the App Store build number are set in one place, the root
+`Cargo.toml` (`[workspace.package] version`, `[workspace.metadata.app] build`).
+The crates, Tauri, the User-Agent and, through `scripts/bundle-version.sh`, the
+macOS and iOS bundles read them from there. Raise the build for every upload.
 
 ### Mac App Store and TestFlight
 
@@ -391,7 +433,7 @@ its one build phase (`macos/build-rust.sh`) runs
 into the app; Xcode adds the icon, the sandbox entitlements and the signature.
 Archive and upload it like any Mac app (Product → Archive → Distribute App).
 The project is generated from `macos/project.yml` with `xcodegen`; the
-version is set there. The sandboxed app keeps its data in
+version comes from `Cargo.toml`. The sandboxed app keeps its data in
 `~/Library/Containers/com.basilical.mapenricher`.
 
 ### iPhone and iPad
@@ -401,8 +443,8 @@ version is set there. The sandboxed app keeps its data in
 phase (`src-tauri/gen/apple/build-rust.sh`) builds the web UI and the Rust
 library for the device or the simulator, so Xcode archives it on its own:
 choose "Any iOS Device", then Product → Archive → Distribute App. The project is
-generated from `src-tauri/gen/apple/project.yml` with `xcodegen`; the build
-number is `CFBundleVersion` there. The bundle ID is the Mac app's, so both are
+generated from `src-tauri/gen/apple/project.yml` with `xcodegen`; the version
+and build number come from `Cargo.toml`. The bundle ID is the Mac app's, so both are
 one App Store Connect record.
 
 On iPhone and iPad:
@@ -422,12 +464,20 @@ On iPhone and iPad:
 icon sets are an interim icon drawn from the same layers on green.
 
 Linux and Windows builds use the same code. `.github/workflows/build.yml`
-builds all three platforms once the repo is pushed to GitHub.
+builds all three platforms on GitHub.
 
 ## Layout
 
-- `core/`: the matching library. It covers PBF reading (`pbf.rs`), Wikidata
-  (`wikidata.rs`), scoring (`matching.rs`), saving and uploading (`export.rs`) and the OSM login (`oauth.rs`).
-- `cli/`: the `bme` command.
+- `core/`: the matching library.
+  - Reading and matching: PBF reading and the index (`pbf.rs`), Wikidata (`wikidata.rs`), scoring
+    (`matching.rs`), tags from OSM names (`secondary.rs`, name words per language in `names.json`).
+  - Commons and Wikidata edits: Commons categories (`commons.rs`), creating and editing items
+    (`wikimedia.rs`), house and vehicle types (`designs.rs`, `models.rs`).
+  - Reading texts with OpenAI: things named in articles (`finds.rs`), facts from texts (`facts.rs`).
+  - OSM: edits since the extract (`status.rs`, `live.rs`), saving and uploading (`export.rs`) and
+    the OSM login (`oauth.rs`).
+- `cli/`: the `bme` command; `check.rs` runs `regressions.json`.
 - `src-tauri/`: the app's Tauri commands and decision storage.
-- `src/`: the UI, written in TypeScript with MapLibre (basemap from OpenFreeMap).
+- `src/`: the UI, written in TypeScript with MapLibre (basemap from OpenFreeMap). `rules.ts` is the
+  Rules table; `decided.ts` and `facts.ts` hold logic tested in `tests/`.
+- `docs/BUSINESS-LOGIC.md`: every rule with its reason, Peter's decisions and the anomaly catalogue.

@@ -5,7 +5,7 @@
 //!   bme features <file.pbf> <relation id> key=value
 //!   bme commons <file name>
 //!   bme finds <file.pbf> <relation id> [--lang hu] [--read "Title"]   (the area's articles; with OPENAI_API_KEY, what one names)
-//!   bme facts <Q-id> [--lang hu] [--model gpt-5-mini]   (OPENAI_API_KEY; without it only the texts read)
+//!   bme facts <Q-id> [--lang hu] [--model gpt-5.5]   (OPENAI_API_KEY; without it only the texts read)
 //!   bme match <file.pbf> <relation id> [--lang hu] [--by-name] [--tags] [--json out.json] [--radius 1000]
 //!   (a route relation instead of a boundary: the strip --radius metres either side)
 //!   bme export <file.pbf> <relation id> <out.osm> [--min-score 0.85] [--limit N] [--enrich | --secondary]
