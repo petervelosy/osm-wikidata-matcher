@@ -1,10 +1,10 @@
 # Basilical Map Enricher
 
-A desktop app that finds Wikidata items in a settlement and matches them with
-OpenStreetMap objects. You review each match, then review every change before
-saving: it either writes a JOSM file or uploads the changes to OSM itself. It
-adds only links: `wikidata`, `wikipedia`, `wikimedia_commons` and the
-`*:wikidata` keys.
+A desktop app that finds Wikidata items in a settlement (or other boundary
+relation) and matches them with OpenStreetMap objects. You review each match,
+then review every change before saving: it either writes a JOSM file or uploads
+the changes to OSM itself. It adds only links: `wikidata`, `wikipedia`,
+`wikimedia_commons` and the `*:wikidata` keys.
 
 It does the same job as [osm.wikidata.link](https://osm.wikidata.link) without
 Overpass. OSM data comes from a local `.osm.pbf` extract (Geofabrik or planet).
